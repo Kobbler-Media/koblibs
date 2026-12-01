@@ -6790,6 +6790,10 @@ pub struct QueueSnapshot {
     /// call — cheap enough for a 10 s snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_locked: Option<String>,
+    /// Job kinds that still start while `box_locked` is set (their service is on
+    /// the exclusive mode's allow-list). Empty = nothing queued can run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub box_open: Vec<JobKind>,
 }
 
 /// Move a job. Exactly one of the fields is honoured, checked in this order.
