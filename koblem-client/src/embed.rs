@@ -1,14 +1,23 @@
-//! Embedding wire types and EmbeddingGemma-2 prompt rules, shared by koblem (which
-//! serves embeddings) and its callers (kobbler, which may also talk to a
-//! llama-server directly).
+//! Embedding wire types and prompt rules, shared by koblem (which serves
+//! embeddings) and its callers (kobbler, which may also talk to a llama-server
+//! directly).
+//!
+//! koblem serves two models:
+//! - EmbeddingGemma-2 ([`EG2_MODEL`]) on `/v1/embeddings` and the classify
+//!   endpoints. Text and image vectors share one space, which is what pairing a
+//!   prompt with a frame or poster needs.
+//! - jina v5 nano retrieval ([`TEXT_MODEL`]) on `/v1/text_embeddings`: the
+//!   always-on, text-only retrieval encoder. Its vectors are not comparable with
+//!   EG2's.
 //!
 //! The wire shape is the OpenAI `/v1/embeddings` one that llama-server speaks:
 //! `input` is a list whose items are either plain strings or `{content: [...]}`
-//! arrays mixing text and images. Text and image vectors share one space.
+//! arrays mixing text and images.
 //!
-//! EmbeddingGemma-2 expects a task prefix on text, written by the caller — the
-//! server embeds exactly the string it is given. [`eg2_text`] is the one place
-//! those prefixes live. Images take no prefix.
+//! Both models expect a task prefix on text, and llama-server embeds exactly the
+//! string it is given. Callers send an [`EmbedTask`]; [`eg2_text`] and
+//! [`jina_text`] are the one place each model's prefixes live. Images take no
+//! prefix.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +25,11 @@ use serde::{Deserialize, Serialize};
 pub const EG2_MODEL: &str = "google/embeddinggemma-2";
 /// Native output width (Matryoshka-truncatable to 512/256/128, then renormalise).
 pub const EG2_DIM: usize = 768;
+
+/// Model id of `/v1/text_embeddings`, recorded next to stored vectors.
+pub const TEXT_MODEL: &str = "jinaai/jina-embeddings-v5-text-nano-retrieval";
+/// Its output width (Matryoshka-truncatable to 512/256/128/64/32, then renormalise).
+pub const TEXT_DIM: usize = 768;
 
 /// What a text is for, which selects its prompt prefix. Queries and documents
 /// must be embedded with matching conventions or retrieval quietly degrades.
@@ -55,6 +69,28 @@ pub fn eg2_text(task: EmbedTask, title: Option<&str>, text: &str) -> String {
         EmbedTask::Clustering => query("clustering"),
         EmbedTask::Similarity => query("sentence similarity"),
         EmbedTask::CodeRetrieval => query("code retrieval"),
+        EmbedTask::Raw => text.to_string(),
+    }
+}
+
+/// The string to embed for `text` under `task` on [`TEXT_MODEL`]. The retrieval
+/// variant knows two prefixes only: `Query: ` for the asking side, and
+/// `Document: ` for stored text. Symmetric tasks (classification, clustering,
+/// similarity) embed both sides as documents. A title, when given, leads the
+/// document text on its own line.
+pub fn jina_text(task: EmbedTask, title: Option<&str>, text: &str) -> String {
+    match task {
+        EmbedTask::Query
+        | EmbedTask::QuestionAnswering
+        | EmbedTask::FactChecking
+        | EmbedTask::CodeRetrieval => format!("Query: {text}"),
+        EmbedTask::Document
+        | EmbedTask::Classification
+        | EmbedTask::Clustering
+        | EmbedTask::Similarity => match title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(title) => format!("Document: {title}\n{text}"),
+            None => format!("Document: {text}"),
+        },
         EmbedTask::Raw => text.to_string(),
     }
 }
@@ -185,6 +221,31 @@ mod tests {
             "title: none | text: x"
         );
         assert_eq!(eg2_text(EmbedTask::Raw, None, "as is"), "as is");
+    }
+
+    #[test]
+    fn jina_prefixes_match_the_model_card() {
+        assert_eq!(
+            jina_text(EmbedTask::Query, None, "heist movie"),
+            "Query: heist movie"
+        );
+        assert_eq!(
+            jina_text(EmbedTask::Document, None, "A crew meets a lifeform."),
+            "Document: A crew meets a lifeform."
+        );
+        assert_eq!(
+            jina_text(
+                EmbedTask::Document,
+                Some("Alien"),
+                "A crew meets a lifeform."
+            ),
+            "Document: Alien\nA crew meets a lifeform."
+        );
+        assert_eq!(
+            jina_text(EmbedTask::Similarity, Some("  "), "x"),
+            "Document: x"
+        );
+        assert_eq!(jina_text(EmbedTask::Raw, None, "as is"), "as is");
     }
 
     #[test]

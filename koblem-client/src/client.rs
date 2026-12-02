@@ -132,7 +132,7 @@ impl KoblemClient {
     }
 
     /// Embed texts under a task (`/v1/text_embeddings`), served by koblem's
-    /// always-on text instance. A 413 (too long, no `chunk`) arrives as
+    /// always-on text instance ([`crate::embed::TEXT_MODEL`], not EG2's space). A 413 (too long, no `chunk`) arrives as
     /// `Error::Upstream(413, body)` with a `TextTooLongError` body.
     pub async fn embed_texts(
         &self,

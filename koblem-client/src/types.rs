@@ -1561,7 +1561,7 @@ pub struct ChunkOptions {
 pub struct TextEmbeddingsResponse {
     /// One vector per input. With `chunk`, the vector of that input's FIRST chunk.
     pub embeddings: Vec<Vec<f32>>,
-    /// [`crate::embed::EG2_MODEL`]. Store it next to the vectors.
+    /// [`crate::embed::TEXT_MODEL`]. Store it next to the vectors.
     pub model: String,
     pub dim: usize,
     /// Present only when the request set `chunk`: every chunk of every input.
@@ -1569,8 +1569,8 @@ pub struct TextEmbeddingsResponse {
     pub chunks: Option<Vec<TextEmbeddingChunk>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Only when the GPU fallback served the request (the always-on text
-    /// instance was down): time spent waiting on the gate.
+    /// Time spent waiting on the GPU gate. The text instance is ungated and has
+    /// no fallback, so koblem no longer sets it; kept for older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
