@@ -182,6 +182,21 @@ impl HybridIo {
                 "HTTP {status} opening stream at byte {pos}"
             )));
         }
+        // An origin that ignores Range sends the file from byte 0 with a 200; read as the
+        // bytes asked for, it hands ffmpeg the wrong part of the file.
+        let starts_at = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().strip_prefix("bytes "))
+            .and_then(|v| v.split('-').next())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if pos > 0 && (status != reqwest::StatusCode::PARTIAL_CONTENT || starts_at != Some(pos)) {
+            warn!(target: "kob_ffmpeg::hybrid_io", pos, %status, ?starts_at, "HybridIo: answer does not start at the requested byte");
+            return Err(std::io::Error::other(format!(
+                "HTTP {status} from {starts_at:?} for a stream at byte {pos}"
+            )));
+        }
         // Debrid sources don't always report a filesize up front. Without a
         // total we can't answer AVSEEK_SIZE, and a short cache file is
         // indistinguishable from a real EOF — so learn it from the response.

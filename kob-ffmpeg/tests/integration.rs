@@ -1102,6 +1102,43 @@ fn test_hybrid_io_short_cache_falls_back_to_http() {
     assert_eq!(io.read(&mut buf), kob_ffmpeg::ffi::AVERROR_EOF);
 }
 
+/// An origin that ignores Range answers a seek with the whole file from byte 0. Read as
+/// the bytes that were asked for, it hands ffmpeg the wrong part of the file.
+#[test]
+fn test_hybrid_io_refuses_a_whole_file_answer_to_a_range() {
+    use kob_ffmpeg::format::io_context::IoCallbacks;
+    use kob_ffmpeg::hybrid_io::{DownloadProgress, HybridIo};
+    use std::sync::Arc;
+
+    const TOTAL: usize = 8192;
+    const FROM: usize = 4096;
+    let data: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let url = format!("http://{addr}/file.bin");
+    let body = data.clone();
+    let _server_handle = std::thread::spawn(move || {
+        while let Ok(request) = server.recv() {
+            let _ = request.respond(tiny_http::Response::from_data(body.clone()));
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("cache.bin");
+    std::fs::write(&local_path, b"").unwrap();
+    let progress = Arc::new(DownloadProgress::new(Some(TOTAL as u64)));
+
+    let mut io = HybridIo::new(&local_path, &url, progress);
+    assert_eq!(io.seek(FROM as i64, 0 /* SEEK_SET */), FROM as i64);
+    let mut buf = vec![0u8; 1024];
+    let n = io.read(&mut buf);
+    assert!(
+        n <= 0 || buf[..n as usize] == data[FROM..FROM + n as usize],
+        "read {n} bytes at {FROM} that are the file's first bytes"
+    );
+}
+
 #[test]
 #[ignore]
 fn test_hybrid_io_progressive_download() {
