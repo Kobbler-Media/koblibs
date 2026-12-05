@@ -200,7 +200,7 @@ fn probe_bytes(dir: &Path, bytes: &[u8]) -> (PathBuf, kob_ffmpeg::ProbeResult) {
 }
 
 #[test]
-fn fmp4_stream_copies_video_and_encodes_the_chosen_audio_to_stereo_aac() {
+fn fmp4_stream_copies_video_and_encodes_the_chosen_audio_to_aac() {
     let dir = tempfile::tempdir().unwrap();
     // Stream 1 is quiet, stream 2 loud: the loudness of the output says which was taken.
     let input = InputContext::open_path(&fixtures::dubbed_mkv()).unwrap();
@@ -213,7 +213,8 @@ fn fmp4_stream_copies_video_and_encodes_the_chosen_audio_to_stereo_aac() {
     assert_eq!(probe.video_streams[0].codec, "h264");
     assert_eq!(probe.audio_streams.len(), 1);
     assert_eq!(probe.audio_streams[0].codec, "aac");
-    assert_eq!(probe.audio_streams[0].channels, 2);
+    // The dub tracks are mono, and stay so.
+    assert_eq!(probe.audio_streams[0].channels, 1);
     let duration = probe.format.duration_seconds.unwrap();
     assert!((duration - 4.0).abs() < 0.3, "duration {duration}");
 
@@ -241,9 +242,48 @@ fn fmp4_stream_follows_an_ac3_track_that_changes_layout() {
     result.unwrap();
     let (_, probe) = probe_bytes(dir.path(), &bytes);
     assert_eq!(probe.audio_streams.len(), 1);
-    assert_eq!(probe.audio_streams[0].channels, 2);
     let duration = probe.format.duration_seconds.unwrap();
     assert!(duration > 1.5, "duration {duration}");
+}
+
+/// 5.1 as AC3 and E-AC3 carry it: side surrounds, which the native AAC encoder writes
+/// with a program config element.
+#[test]
+fn fmp4_stream_keeps_5_1_surround() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("surround.mkv");
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=160x120:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2:sample_rate=48000",
+            "-filter_complex",
+            "[1:a]pan=5.1(side)|FL=c0|FR=c0|FC=c0|LFE=c0|SL=c0|SR=c0[a]",
+            "-map",
+            "0:v",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "ac3",
+            "-shortest",
+        ],
+        &input,
+    );
+    let (result, bytes) = collect_fmp4(InputContext::open_path(&input).unwrap(), None);
+    result.unwrap();
+    let (_, probe) = probe_bytes(dir.path(), &bytes);
+    assert_eq!(probe.audio_streams.len(), 1);
+    assert_eq!(probe.audio_streams[0].codec, "aac");
+    assert_eq!(probe.audio_streams[0].channels, 6);
 }
 
 #[test]
@@ -296,4 +336,24 @@ fn frames_come_from_an_input_the_caller_opened() {
     assert!(frames[0].timestamp_secs >= 0.9 - 1e-9);
     assert_eq!(frames[0].width, 160);
     assert_eq!(&frames[0].jpeg_data[..2], &[0xFF, 0xD8]);
+}
+
+#[test]
+fn encoder_layout_is_the_source_or_its_nearest_supported() {
+    use kob_ffmpeg::codec::encoder::audio_layout_for;
+    use kob_ffmpeg::types::ChannelLayout;
+    let surround = ChannelLayout::default_for(6);
+    // Native AAC lists no layouts and writes any it is given.
+    assert!(
+        audio_layout_for("aac", &surround)
+            .unwrap()
+            .same_as(&surround)
+    );
+    // MP2 takes mono and stereo only: six channels fall back to stereo, mono stays.
+    assert_eq!(audio_layout_for("mp2", &surround).unwrap().channels(), 2);
+    let mono = ChannelLayout::mono();
+    assert!(audio_layout_for("mp2", &mono).unwrap().same_as(&mono));
+    // A source with no layout is encoded as stereo.
+    let unknown = ChannelLayout::default_for(0);
+    assert_eq!(audio_layout_for("aac", &unknown).unwrap().channels(), 2);
 }

@@ -194,13 +194,16 @@ pub fn remux_to_fragmented_mp4(
     Ok(())
 }
 
-/// Bitrate of the stereo AAC track [`remux_to_fmp4_stream`] writes.
-const STREAM_AAC_BITRATE: i64 = 192_000;
+/// Bitrate of the AAC track [`remux_to_fmp4_stream`] writes: per channel, with a floor
+/// for mono and stereo.
+const STREAM_AAC_BITRATE_PER_CHANNEL: i64 = 64_000;
+const STREAM_AAC_MIN_BITRATE: i64 = 192_000;
 
 /// Remux for a browser, streamed: the best video stream copied, one audio stream
-/// re-encoded to stereo AAC, out as fragmented MP4 that plays as it arrives. Muxed bytes
-/// go to `sink` as they are written; a sink that blocks slows the remux to the reader's
-/// pace, and one that returns `false` stops it with an error.
+/// re-encoded to AAC in its own channel layout (5.1 stays 5.1), out as fragmented MP4
+/// that plays as it arrives. Muxed bytes go to `sink` as they are written; a sink that
+/// blocks slows the remux to the reader's pace, and one that returns `false` stops it
+/// with an error.
 ///
 /// `audio_stream` picks the audio stream by index; `None`, or an index that is not audio,
 /// takes the best one. A source with no audio is sent as video alone.
@@ -290,8 +293,8 @@ pub fn remux_to_fmp4_stream(
     Ok(())
 }
 
-/// One audio stream decoded, downmixed to stereo and encoded as AAC into an output
-/// stream. The filter graph is built from the first decoded frame, not the container's
+/// One audio stream decoded and encoded as AAC into an output stream, in the stream's own
+/// channel layout or the nearest one the encoder takes. The filter graph is built from the first decoded frame, not the container's
 /// claims, and rebuilt when the frames change shape: AC3 commonly declares 5.1 and opens
 /// with stereo frames.
 struct AacTrack {
@@ -317,9 +320,13 @@ impl AacTrack {
         held_packets: &mut VecDeque<Packet>,
         held_frames: &mut VecDeque<Frame>,
     ) -> Result<Self> {
-        let (mut dec, in_tb) = {
+        let (mut dec, in_tb, declared) = {
             let stream = in_ctx.stream(idx).unwrap();
-            (stream.decoder()?, stream.time_base())
+            (
+                stream.decoder()?,
+                stream.time_base(),
+                stream.channel_layout(),
+            )
         };
         let sample_rate = crate::audio::probe_audio_sample_rate(
             in_ctx,
@@ -328,20 +335,32 @@ impl AacTrack {
             held_packets,
             held_frames,
         )?;
+        // A stream whose container gives no layout (LATM AAC in MPEG-TS) has one in the
+        // frames decoded while finding its rate.
+        let source = match held_frames.front() {
+            Some(frame) if declared.channels() <= 0 => {
+                crate::types::ChannelLayout::from_raw(unsafe { (*frame.as_ptr()).ch_layout })
+            }
+            _ => declared,
+        };
+        let layout = crate::codec::encoder::audio_layout_for("aac", &source)?;
+        let bit_rate =
+            (STREAM_AAC_BITRATE_PER_CHANNEL * layout.channels() as i64).max(STREAM_AAC_MIN_BITRATE);
         let sample_format = crate::codec::encoder::default_audio_sample_format("aac")?;
         let enc = Encoder::audio(AudioEncoderConfig {
             codec_name: "aac".to_string(),
             sample_rate,
-            channel_layout: crate::types::ChannelLayout::stereo(),
+            channel_layout: layout.clone(),
             sample_format,
-            bit_rate: Some(STREAM_AAC_BITRATE),
+            bit_rate: Some(bit_rate),
             time_base: crate::types::TimeBase::new(1, sample_rate),
             global_header: out_ctx.requires_global_header(),
         })?;
         let filter_desc = format!(
-            "aformat=sample_fmts={}:sample_rates={}:channel_layouts=stereo,asetnsamples=n={}:p=0",
+            "aformat=sample_fmts={}:sample_rates={}:channel_layouts={},asetnsamples=n={}:p=0",
             sample_format.name(),
             sample_rate,
+            layout.describe(),
             enc.frame_size().max(1024),
         );
         let out_idx = out_ctx.add_stream_from_encoder(&enc)?;

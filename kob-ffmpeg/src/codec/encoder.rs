@@ -52,6 +52,58 @@ pub fn default_audio_sample_format(codec_name: &str) -> Result<crate::types::Sam
     }
 }
 
+/// The channel layout to encode `source` as with `codec_name`: `source` itself when the
+/// encoder takes it, else one of the encoder's layouts with as many channels (the native
+/// AAC encoder takes 5.1 but not 5.1(side)), else stereo. An encoder that lists no layouts
+/// takes any, and a source with no known layout is encoded as stereo.
+pub fn audio_layout_for(
+    codec_name: &str,
+    source: &crate::types::ChannelLayout,
+) -> Result<crate::types::ChannelLayout> {
+    use crate::types::ChannelLayout;
+    if source.channels() <= 0 {
+        return Ok(ChannelLayout::stereo());
+    }
+    let c_name = CString::new(codec_name).map_err(|_| {
+        crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "codec name contains null byte")
+    })?;
+    unsafe {
+        let codec = ffi::avcodec_find_encoder_by_name(c_name.as_ptr());
+        if codec.is_null() {
+            return Err(crate::error::FfmpegError::new(
+                ffi::AVERROR_ENCODER_NOT_FOUND,
+                format!("audio encoder not found: {codec_name}"),
+            ));
+        }
+        // A list ended by a zeroed layout, as AVCodec.ch_layouts was.
+        let mut layouts: *const ffi::AVChannelLayout = ptr::null();
+        let ret = ffi::avcodec_get_supported_config(
+            ptr::null(),
+            codec,
+            ffi::AV_CODEC_CONFIG_CHANNEL_LAYOUT,
+            0,
+            &mut layouts as *mut *const ffi::AVChannelLayout as *mut *const std::ffi::c_void,
+            ptr::null_mut(),
+        );
+        if ret < 0 || layouts.is_null() {
+            return Ok(source.clone());
+        }
+        let mut supported = Vec::new();
+        let mut i = 0;
+        while (*layouts.add(i)).nb_channels != 0 {
+            supported.push(ChannelLayout::from_raw(*layouts.add(i)));
+            i += 1;
+        }
+        if supported.iter().any(|l| l.same_as(source)) {
+            return Ok(source.clone());
+        }
+        Ok(supported
+            .into_iter()
+            .find(|l| l.channels() == source.channels())
+            .unwrap_or_else(ChannelLayout::stereo))
+    }
+}
+
 /// Owns an `AVCodecContext` configured for encoding.
 ///
 /// `Send` but not `Sync` — encoder contexts are not thread-safe.

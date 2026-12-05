@@ -135,6 +135,24 @@ impl ChannelLayout {
     pub(crate) fn raw(&self) -> &ffi::AVChannelLayout {
         &self.0
     }
+
+    /// FFmpeg's name for the layout (`"stereo"`, `"5.1"`, `"5.1(side)"`), as filters
+    /// such as `aformat` take it.
+    pub fn describe(&self) -> String {
+        let mut buf = [0 as std::ffi::c_char; 128];
+        let ret = unsafe { ffi::av_channel_layout_describe(&self.0, buf.as_mut_ptr(), buf.len()) };
+        if ret < 0 {
+            return String::new();
+        }
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Whether two layouts are the same channels in the same order.
+    pub fn same_as(&self, other: &ChannelLayout) -> bool {
+        unsafe { ffi::av_channel_layout_compare(&self.0, &other.0) == 0 }
+    }
 }
 
 impl Clone for ChannelLayout {
