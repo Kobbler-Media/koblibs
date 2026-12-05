@@ -69,3 +69,10 @@ void kff_fmt_set_max_delay(AVFormatContext *ctx, int val);
 // --- AVIOContext ---
 int kff_avio_error(const AVIOContext *ctx);
 int kff_avio_eof_reached(const AVIOContext *ctx);
+
+// --- Writable tags, disposition and chapters, for muxing ---
+AVDictionary **kff_fmt_metadata_ptr(AVFormatContext *ctx);
+AVDictionary **kff_stream_metadata_ptr(AVStream *st);
+void kff_stream_set_disposition(AVStream *st, int disposition);
+int kff_fmt_add_chapter(AVFormatContext *ctx, int64_t id, AVRational time_base, int64_t start,
+                        int64_t end, const char *title);

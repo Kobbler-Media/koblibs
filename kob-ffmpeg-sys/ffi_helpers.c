@@ -6,6 +6,7 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+#include <libavutil/mem.h>
 
 // --- AVFormatContext accessors ---
 
@@ -79,3 +80,34 @@ void kff_fmt_set_max_delay(AVFormatContext *ctx, int val) { ctx->max_delay = val
 
 int kff_avio_error(const AVIOContext *ctx) { return ctx->error; }
 int kff_avio_eof_reached(const AVIOContext *ctx) { return ctx->eof_reached; }
+
+// --- Writable tags, disposition and chapters, for muxing ---
+
+AVDictionary **kff_fmt_metadata_ptr(AVFormatContext *ctx) { return &ctx->metadata; }
+AVDictionary **kff_stream_metadata_ptr(AVStream *st) { return &st->metadata; }
+void kff_stream_set_disposition(AVStream *st, int disposition) { st->disposition = disposition; }
+
+// avpriv_new_chapter is private to libavformat; a muxer only reads ctx->chapters, so an
+// output context's chapters are built here the way the demuxers build theirs.
+// avformat_free_context frees them along with their metadata.
+int kff_fmt_add_chapter(AVFormatContext *ctx, int64_t id, AVRational time_base, int64_t start,
+                        int64_t end, const char *title) {
+    AVChapter *ch = av_mallocz(sizeof(*ch));
+    if (!ch)
+        return AVERROR(ENOMEM);
+    ch->id = id;
+    ch->time_base = time_base;
+    ch->start = start;
+    ch->end = end;
+    if (title && av_dict_set(&ch->metadata, "title", title, 0) < 0) {
+        av_free(ch);
+        return AVERROR(ENOMEM);
+    }
+    int ret = av_dynarray_add_nofree(&ctx->chapters, (int *)&ctx->nb_chapters, ch);
+    if (ret < 0) {
+        av_dict_free(&ch->metadata);
+        av_free(ch);
+        return ret;
+    }
+    return 0;
+}

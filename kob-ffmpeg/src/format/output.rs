@@ -172,9 +172,30 @@ impl OutputContext {
     ///
     /// Instead of writing to a file, muxed output is sent as `Vec<u8>` chunks
     /// through the provided `mpsc::Sender`. This enables streaming remux pipelines.
+    /// The channel is unbounded: a consumer slower than the muxer buffers without limit,
+    /// so a reader that can fall behind wants [`create_to_sink`](Self::create_to_sink).
     pub fn create_to_channel(
         format_name: &str,
         tx: std::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::create_with_writer(format_name, Box::new(tx))
+    }
+
+    /// Create an output context that hands muxed data to `sink` as it is written.
+    ///
+    /// The muxer waits for `sink` to return, so a sink that blocks (a bounded channel's
+    /// send, say) slows muxing to the consumer's pace. Returning `false` fails the write,
+    /// which ends a remux with an error: the way for a consumer that has gone away to
+    /// stop it.
+    pub fn create_to_sink(format_name: &str, sink: ByteSink) -> Result<Self> {
+        Self::create_with_writer(format_name, Box::new(SinkWriter(sink)))
+    }
+
+    /// `writer` is what [`write_callback`] hands each buffer to: a channel sender or a
+    /// [`SinkWriter`].
+    fn create_with_writer(
+        format_name: &str,
+        writer: Box<dyn std::any::Any + Send>,
     ) -> Result<Self> {
         crate::init();
         let c_format = CString::new(format_name).map_err(|_| {
@@ -213,13 +234,12 @@ impl OutputContext {
             ));
         }
 
-        // Double-box the sender: Box<Box<dyn Any + Send>> gives us a stable thin pointer
-        let opaque: Box<dyn std::any::Any + Send> = Box::new(tx);
-        let opaque = Box::new(opaque);
-        // SAFETY: opaque.as_ref() returns a reference into the heap-allocated outer Box,
-        // which is stored in custom_io and lives for the lifetime of OutputContext.
+        // Double-box the writer: Box<Box<dyn Any + Send>> gives us a stable thin pointer
+        let mut opaque = Box::new(writer);
+        // SAFETY: points into the heap-allocated outer Box, which is stored in custom_io and
+        // lives for the lifetime of OutputContext. Mutable, as a sink is called by &mut.
         let opaque_ptr =
-            opaque.as_ref() as *const Box<dyn std::any::Any + Send> as *mut std::ffi::c_void;
+            opaque.as_mut() as *mut Box<dyn std::any::Any + Send> as *mut std::ffi::c_void;
 
         let avio_ctx = unsafe {
             ffi::avio_alloc_context(
@@ -227,9 +247,9 @@ impl OutputContext {
                 AVIO_BUFFER_SIZE as i32,
                 1, // write mode
                 opaque_ptr,
-                None,                         // no read
-                Some(channel_write_callback), // write
-                None,                         // no seek
+                None,                 // no read
+                Some(write_callback), // write
+                None,                 // no seek
             )
         };
 
@@ -588,6 +608,90 @@ impl OutputContext {
         Ok(())
     }
 
+    /// Set a container tag (`title`, `artist`, ...). Call before
+    /// [`write_header`](Self::write_header), which is when muxers write tags.
+    pub fn set_tag(&mut self, key: &str, value: &str) -> Result<()> {
+        let c_key = CString::new(key).map_err(|_| {
+            crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "tag key contains null byte")
+        })?;
+        let c_value = CString::new(value).map_err(|_| {
+            crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "tag value contains null byte")
+        })?;
+        unsafe {
+            ff_check!(
+                ffi::av_dict_set(
+                    ffi::kff_fmt_metadata_ptr(self.ptr),
+                    c_key.as_ptr(),
+                    c_value.as_ptr(),
+                    0
+                ),
+                "setting tag {}",
+                key
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Copy every container tag of `input` onto this output, as `ffmpeg` does by default.
+    pub fn copy_tags_from(&mut self, input: &crate::format::input::InputContext) -> Result<()> {
+        unsafe {
+            ff_check!(
+                ffi::av_dict_copy(
+                    ffi::kff_fmt_metadata_ptr(self.ptr),
+                    ffi::kff_fmt_metadata(input.as_ptr()),
+                    0
+                ),
+                "copying container tags"
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Copy `stream`'s tags and disposition onto output stream `out_idx`. An attached
+    /// picture (an MP3's or M4A's cover) is only written as one with its disposition.
+    pub fn copy_stream_tags_from(
+        &mut self,
+        out_idx: i32,
+        stream: &crate::format::input::Stream<'_>,
+    ) -> Result<()> {
+        unsafe {
+            let out_stream = *ffi::kff_fmt_streams(self.ptr).add(out_idx as usize);
+            ff_check!(
+                ffi::av_dict_copy(
+                    ffi::kff_stream_metadata_ptr(out_stream),
+                    ffi::kff_stream_metadata(stream.as_ptr()),
+                    0
+                ),
+                "copying stream tags"
+            )?;
+            ffi::kff_stream_set_disposition(out_stream, stream.disposition());
+        }
+        Ok(())
+    }
+
+    /// Add a chapter, `start` and `end` in `time_base` units. Call before
+    /// [`write_header`](Self::write_header).
+    pub fn add_chapter(
+        &mut self,
+        id: i64,
+        time_base: ffi::AVRational,
+        start: i64,
+        end: i64,
+        title: &str,
+    ) -> Result<()> {
+        let c_title = CString::new(title).map_err(|_| {
+            crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "chapter title contains null byte")
+        })?;
+        unsafe {
+            ff_check!(
+                ffi::kff_fmt_add_chapter(self.ptr, id, time_base, start, end, c_title.as_ptr()),
+                "adding chapter {}",
+                id
+            )?;
+        }
+        Ok(())
+    }
+
     /// Whether this output format requires global headers (e.g., MKV, MP4).
     /// If true, encoders must set `AV_CODEC_FLAG_GLOBAL_HEADER` before opening.
     pub fn requires_global_header(&self) -> bool {
@@ -641,7 +745,13 @@ impl Drop for OutputContext {
 }
 
 /// C callback for writing muxed data to the channel sender.
-unsafe extern "C" fn channel_write_callback(
+/// Takes muxed bytes for [`OutputContext::create_to_sink`]. Returning `false` fails the
+/// write.
+pub type ByteSink = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
+struct SinkWriter(ByteSink);
+
+unsafe extern "C" fn write_callback(
     opaque: *mut std::ffi::c_void,
     buf: *const u8,
     buf_size: std::ffi::c_int,
@@ -649,15 +759,24 @@ unsafe extern "C" fn channel_write_callback(
     if buf.is_null() || buf_size <= 0 {
         return ffi::AVERROR_EINVAL;
     }
-    let sender_box = unsafe { &*(opaque as *const Box<dyn std::any::Any + Send>) };
-    let Some(tx) = sender_box.downcast_ref::<std::sync::mpsc::Sender<Vec<u8>>>() else {
-        return ffi::AVERROR_EINVAL;
-    };
+    // SAFETY: `opaque` is the writer box `create_with_writer` stored in `custom_io`, and
+    // FFmpeg calls back on the one thread that is muxing.
+    let writer = unsafe { &mut *(opaque as *mut Box<dyn std::any::Any + Send>) };
     let data = unsafe { std::slice::from_raw_parts(buf, buf_size as usize) };
-    match tx.send(data.to_vec()) {
-        Ok(()) => buf_size,
-        Err(_) => ffi::AVERROR_EOF,
+    if let Some(tx) = writer.downcast_ref::<std::sync::mpsc::Sender<Vec<u8>>>() {
+        return match tx.send(data.to_vec()) {
+            Ok(()) => buf_size,
+            Err(_) => ffi::AVERROR_EOF,
+        };
     }
+    if let Some(SinkWriter(sink)) = writer.downcast_mut::<SinkWriter>() {
+        return if sink(data) {
+            buf_size
+        } else {
+            ffi::AVERROR_EOF
+        };
+    }
+    ffi::AVERROR_EINVAL
 }
 
 #[cfg(test)]

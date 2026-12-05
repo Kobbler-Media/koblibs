@@ -79,11 +79,34 @@ pub fn extract_frames_sequential_with_hw(
     hw_device: Option<&crate::hw::device::HwDeviceContext>,
 ) -> Result<Vec<JpegFrame>> {
     crate::init();
+    extract_frames_sequential_from(
+        InputContext::open_path(path)?,
+        start_secs,
+        duration_secs,
+        fps,
+        scale_width,
+        jpeg_quality,
+        fast_decode,
+        hw_device,
+    )
+}
 
+/// [`extract_frames_sequential_with_hw`] from an input the caller opened: a URL with
+/// network options (`rw_timeout`, say), or a custom I/O source.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_frames_sequential_from(
+    mut ctx: InputContext,
+    start_secs: f64,
+    duration_secs: f64,
+    fps: f64,
+    scale_width: Option<i32>,
+    jpeg_quality: i32,
+    fast_decode: bool,
+    hw_device: Option<&crate::hw::device::HwDeviceContext>,
+) -> Result<Vec<JpegFrame>> {
     let end_secs = start_secs + duration_secs;
     let mut grid = TargetFpsGrid::new(fps, start_secs);
 
-    let mut ctx = InputContext::open_path(path)?;
     ctx.find_stream_info()?;
 
     let video_idx = ctx.find_best_stream(MediaType::Video).ok_or_else(|| {
