@@ -176,12 +176,17 @@ fn remux_with_copy_tags_keeps_an_mp3s_id3_tags_and_cover() {
     );
 }
 
-fn collect_fmp4(input: InputContext, audio: Option<u32>) -> (kob_ffmpeg::Result<()>, Vec<u8>) {
+fn collect_fmp4_with(
+    input: InputContext,
+    audio: Option<u32>,
+    encoder: &str,
+) -> (kob_ffmpeg::Result<()>, Vec<u8>) {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let sink_bytes = bytes.clone();
     let result = remux_to_fmp4_stream(
         input,
         audio,
+        encoder,
         Box::new(move |chunk| {
             sink_bytes.lock().unwrap().extend_from_slice(chunk);
             true
@@ -190,6 +195,10 @@ fn collect_fmp4(input: InputContext, audio: Option<u32>) -> (kob_ffmpeg::Result<
     );
     let bytes = std::mem::take(&mut *bytes.lock().unwrap());
     (result, bytes)
+}
+
+fn collect_fmp4(input: InputContext, audio: Option<u32>) -> (kob_ffmpeg::Result<()>, Vec<u8>) {
+    collect_fmp4_with(input, audio, "aac")
 }
 
 fn probe_bytes(dir: &Path, bytes: &[u8]) -> (PathBuf, kob_ffmpeg::ProbeResult) {
@@ -278,12 +287,20 @@ fn fmp4_stream_keeps_5_1_surround() {
         ],
         &input,
     );
-    let (result, bytes) = collect_fmp4(InputContext::open_path(&input).unwrap(), None);
-    result.unwrap();
-    let (_, probe) = probe_bytes(dir.path(), &bytes);
-    assert_eq!(probe.audio_streams.len(), 1);
-    assert_eq!(probe.audio_streams[0].codec, "aac");
-    assert_eq!(probe.audio_streams[0].channels, 6);
+    // Every AAC encoder this FFmpeg has: kobbler asks for libfdk_aac where it is built in.
+    let encoders: Vec<&str> = ["aac", "libfdk_aac"]
+        .into_iter()
+        .filter(|e| kob_ffmpeg::detect::encoder_available(e))
+        .collect();
+    for encoder in encoders {
+        let (result, bytes) =
+            collect_fmp4_with(InputContext::open_path(&input).unwrap(), None, encoder);
+        result.unwrap_or_else(|e| panic!("{encoder}: {e}"));
+        let (_, probe) = probe_bytes(dir.path(), &bytes);
+        assert_eq!(probe.audio_streams.len(), 1, "{encoder}");
+        assert_eq!(probe.audio_streams[0].codec, "aac", "{encoder}");
+        assert_eq!(probe.audio_streams[0].channels, 6, "{encoder}");
+    }
 }
 
 #[test]
@@ -304,6 +321,7 @@ fn fmp4_stream_stops_when_the_sink_refuses() {
     let result = remux_to_fmp4_stream(
         input,
         None,
+        "aac",
         Box::new(move |chunk| {
             let mut n = counter.lock().unwrap();
             *n += chunk.len();
@@ -342,7 +360,8 @@ fn frames_come_from_an_input_the_caller_opened() {
 fn encoder_layout_is_the_source_or_its_nearest_supported() {
     use kob_ffmpeg::codec::encoder::audio_layout_for;
     use kob_ffmpeg::types::ChannelLayout;
-    let surround = ChannelLayout::default_for(6);
+    let surround = ChannelLayout::from_name("5.1(side)").unwrap();
+    assert_eq!(surround.describe(), "5.1(side)");
     // Native AAC lists no layouts and writes any it is given.
     assert!(
         audio_layout_for("aac", &surround)
@@ -353,6 +372,12 @@ fn encoder_layout_is_the_source_or_its_nearest_supported() {
     assert_eq!(audio_layout_for("mp2", &surround).unwrap().channels(), 2);
     let mono = ChannelLayout::mono();
     assert!(audio_layout_for("mp2", &mono).unwrap().same_as(&mono));
+    // libfdk_aac lists 5.1 but not the side-surround 5.1 AC3 carries: same channel count.
+    if kob_ffmpeg::detect::encoder_available("libfdk_aac") {
+        let side = audio_layout_for("libfdk_aac", &surround).unwrap();
+        assert_eq!(side.channels(), 6);
+        assert_eq!(side.describe(), "5.1");
+    }
     // A source with no layout is encoded as stereo.
     let unknown = ChannelLayout::default_for(0);
     assert_eq!(audio_layout_for("aac", &unknown).unwrap().channels(), 2);

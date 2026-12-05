@@ -208,11 +208,16 @@ const STREAM_AAC_MIN_BITRATE: i64 = 192_000;
 /// `audio_stream` picks the audio stream by index; `None`, or an index that is not audio,
 /// takes the best one. A source with no audio is sent as video alone.
 ///
+/// `audio_encoder` names the AAC encoder (`"libfdk_aac"`, or the native `"aac"`). Where
+/// it does not take the source's layout, the track gets the nearest it does: libfdk_aac
+/// writes 5.1(side) as 5.1.
+///
 /// Replaces: `ffmpeg -i IN -map 0:v:0 -map 0:<audio> -c:v copy -c:a aac -f mp4
 /// -movflags frag_keyframe+empty_moov pipe:1`
 pub fn remux_to_fmp4_stream(
     mut in_ctx: InputContext,
     audio_stream: Option<u32>,
+    audio_encoder: &str,
     sink: ByteSink,
     run: Option<&crate::progress::RunContext>,
 ) -> Result<()> {
@@ -241,6 +246,7 @@ pub fn remux_to_fmp4_stream(
         Some(idx) => Some(AacTrack::open(
             &mut in_ctx,
             idx,
+            audio_encoder,
             &mut out_ctx,
             &mut held_packets,
             &mut held_frames,
@@ -293,7 +299,7 @@ pub fn remux_to_fmp4_stream(
     Ok(())
 }
 
-/// One audio stream decoded and encoded as AAC into an output stream, in the stream's own
+/// One audio stream decoded and encoded as AAC (by the named encoder) into an output stream, in the stream's own
 /// channel layout or the nearest one the encoder takes. The filter graph is built from the first decoded frame, not the container's
 /// claims, and rebuilt when the frames change shape: AC3 commonly declares 5.1 and opens
 /// with stereo frames.
@@ -316,6 +322,7 @@ impl AacTrack {
     fn open(
         in_ctx: &mut InputContext,
         idx: u32,
+        codec_name: &str,
         out_ctx: &mut OutputContext,
         held_packets: &mut VecDeque<Packet>,
         held_frames: &mut VecDeque<Frame>,
@@ -343,12 +350,12 @@ impl AacTrack {
             }
             _ => declared,
         };
-        let layout = crate::codec::encoder::audio_layout_for("aac", &source)?;
+        let layout = crate::codec::encoder::audio_layout_for(codec_name, &source)?;
         let bit_rate =
             (STREAM_AAC_BITRATE_PER_CHANNEL * layout.channels() as i64).max(STREAM_AAC_MIN_BITRATE);
-        let sample_format = crate::codec::encoder::default_audio_sample_format("aac")?;
+        let sample_format = crate::codec::encoder::default_audio_sample_format(codec_name)?;
         let enc = Encoder::audio(AudioEncoderConfig {
-            codec_name: "aac".to_string(),
+            codec_name: codec_name.to_string(),
             sample_rate,
             channel_layout: layout.clone(),
             sample_format,

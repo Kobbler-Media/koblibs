@@ -120,6 +120,15 @@ impl ChannelLayout {
         Self(layout)
     }
 
+    /// A layout by FFmpeg's name for it (`"stereo"`, `"5.1(side)"`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let c_name = std::ffi::CString::new(name).ok()?;
+        let mut layout = ffi::AVChannelLayout::default();
+        let ret = unsafe { ffi::av_channel_layout_from_string(&mut layout, c_name.as_ptr()) };
+        let layout = Self(layout);
+        (ret >= 0).then_some(layout)
+    }
+
     /// Wrap a raw AVChannelLayout by making a proper copy.
     pub fn from_raw(raw: ffi::AVChannelLayout) -> Self {
         let mut layout = ffi::AVChannelLayout::default();
