@@ -316,6 +316,38 @@ pub struct TranscodeSession {
     overlay_handles: Mutex<Vec<OverlayHandle>>,
 }
 
+/// Refreshes a [`TranscodeSession`]'s segment state from disk; see
+/// [`TranscodeSession::segment_refresher`].
+#[derive(Clone)]
+pub struct SegmentRefresher {
+    state: Arc<Mutex<SessionState>>,
+    output_dir: PathBuf,
+}
+
+impl SegmentRefresher {
+    pub fn update(&self) {
+        let generations: Vec<u32> = match self.state.lock() {
+            Ok(s) => s.runs.keys().copied().collect(),
+            Err(_) => return,
+        };
+
+        for generation in generations {
+            let Some((durations, bytes)) = read_generation(&self.output_dir, generation) else {
+                continue;
+            };
+            let wrote_range = self
+                .output_dir
+                .join(format!("gen_{generation}"))
+                .join(EOF_MARKER)
+                .exists();
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            fill_run(&mut state, generation, durations, bytes, wrote_range);
+        }
+    }
+}
+
 struct OverlayHandle {
     cmd_tx: std::sync::mpsc::Sender<SessionCommand>,
     join: std::thread::JoinHandle<Result<()>>,
@@ -745,24 +777,16 @@ impl TranscodeSession {
     /// Call this periodically (e.g., on each playlist request) to pick up
     /// newly written segments.
     pub fn update_segments(&self) {
-        let generations: Vec<u32> = match self.state.lock() {
-            Ok(s) => s.runs.keys().copied().collect(),
-            Err(_) => return,
-        };
+        self.segment_refresher().update();
+    }
 
-        for generation in generations {
-            let Some((durations, bytes)) = read_generation(&self.output_dir, generation) else {
-                continue;
-            };
-            let wrote_range = self
-                .output_dir
-                .join(format!("gen_{generation}"))
-                .join(EOF_MARKER)
-                .exists();
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            fill_run(&mut state, generation, durations, bytes, wrote_range);
+    /// A detached [`update_segments`](Self::update_segments), to run where the caller
+    /// chooses: it reads each generation's playlist and stats its segments, which an async
+    /// caller should keep off its runtime workers.
+    pub fn segment_refresher(&self) -> SegmentRefresher {
+        SegmentRefresher {
+            state: self.state.clone(),
+            output_dir: self.output_dir.clone(),
         }
     }
 
@@ -815,9 +839,14 @@ impl TranscodeSession {
 
             state.runs.remove(&evict_gen);
 
-            // Delete files (non-blocking — best effort)
+            // Best effort, on a thread of its own: a generation is hundreds of segment
+            // files, and the caller may be an async runtime worker holding a lock.
             let dir = state.base_dir.join(format!("gen_{evict_gen}"));
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::thread::Builder::new()
+                .name("evict-generation".into())
+                .spawn(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
 
             tracing::info!(
                 generation = evict_gen,
@@ -977,8 +1006,22 @@ impl TranscodeSession {
         self.output_dir.join(format!("gen_{generation}"))
     }
 
+    /// Stops the primary encode and every overlay generation.
     pub fn cancel(&self) {
         let _ = self.cmd_tx.send(SessionCommand::Cancel);
+        if let Ok(overlays) = self.overlay_handles.lock() {
+            for ov in overlays.iter() {
+                let _ = ov.cmd_tx.send(SessionCommand::Cancel);
+            }
+        }
+    }
+
+    /// Whether an overlay generation's thread is still running. Overlays hold decoder
+    /// and encoder sessions just as the primary does.
+    pub fn overlays_running(&self) -> bool {
+        self.overlay_handles
+            .lock()
+            .is_ok_and(|overlays| overlays.iter().any(|ov| !ov.join.is_finished()))
     }
 
     pub fn is_running(&self) -> bool {
