@@ -1169,6 +1169,11 @@ impl Pool {
                         .iter()
                         .any(|w| busy(w) && w.lane.load(Ordering::Relaxed) == lane.0)
                 });
+                // A request counts as its job holding nothing only while it does. Counted past
+                // that, the job's own backlog holds back every job, itself included.
+                if holds_some {
+                    lane_waiting = None;
+                }
                 let lets_lane_in = depth_capped
                     && outranked
                     && holds_some
@@ -2566,6 +2571,67 @@ mod tests {
             "the second job got no connection"
         );
         drop((backlog, job, held));
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn a_job_that_got_its_connection_no_longer_holds_back_the_others() {
+        let server = crate::vendor::testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::vendor::nntp::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 16,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(64)).unwrap();
+        let (first, second) = (Some(Lane::reader(1)), Some(Lane::reader(2)));
+        let mut held: Vec<Option<Load>> = saturate(&pool, Workload::Queue, first, 28)
+            .await
+            .into_iter()
+            .map(Some)
+            .collect();
+        let (mut a_flight, mut b_flight) = (Flight::default(), Flight::default());
+        let mut a = Box::pin(pool.worker(Workload::Queue, false, None, second, &mut a_flight));
+        pending(&mut a).await;
+        let mut b = Box::pin(pool.worker(Workload::Queue, false, None, second, &mut b_flight));
+        pending(&mut b).await;
+        held[14] = None;
+        held[0] = None;
+        let Ok(Ok(Some((_, second_holds, _, _, _)))) =
+            timeout(Duration::from_secs(1), &mut a).await
+        else {
+            panic!("the second job got no connection");
+        };
+        // The first job drains to one connection: the rest sit idle.
+        for load in held.iter_mut().skip(2) {
+            *load = None;
+        }
+        let taken = timeout(Duration::from_secs(1), &mut b).await;
+        assert!(
+            matches!(taken, Ok(Ok(Some(_)))),
+            "the second job's next request waits beside idle connections"
+        );
+        let mut more = Flight::default();
+        let taken = timeout(
+            Duration::from_secs(1),
+            pool.worker(Workload::Queue, false, None, first, &mut more),
+        )
+        .await;
+        assert!(
+            matches!(taken, Ok(Ok(Some(_)))),
+            "the first job waits beside idle connections"
+        );
+        drop((a, b, held, second_holds));
         pool.abort();
     }
 

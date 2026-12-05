@@ -83,8 +83,9 @@ which drives upstream's database-backed queue service.
 | 49 | A loopback server can send part of a body and hold the rest until released, at several points | ours, test only |
 | 50 | Imports record each posted file's `=ybegin name=` as a CRC (blob version 6) | ours, for 51's header check |
 | 51 | Strict playback streams articles of 1.5 MiB or more as they arrive when the layout measured their geometry: the `=ybegin`/`=ypart` headers must name the expected part, offsets, file size and name first, and the raw lines keep yEnc's structure while streaming. The last byte of the article and of the caller's range waits for the CRC. A copy that fails after bytes were served ends the read in an error, counts as a corrupt miss even when the reader has gone, and its article is fetched whole and verified for the next five minutes. Other workloads, small articles and joined flights stay verified | ours |
+| 52 | A request of a job holding no connection stops counting as that job waiting once the job holds one, so two jobs on a large pool no longer each run one request at a time beside idle connections | ours, fixes 41 |
 
-Patches 5–51 are candidates to offer upstream.
+Patches 5–52 are candidates to offer upstream.
 
 ## Monthly sync
 

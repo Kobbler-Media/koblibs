@@ -122,3 +122,27 @@ async fn saturating_downloads_outrank_warm_and_health_work_with_a_backup_tier() 
     within("prewarm import", prewarm).await.unwrap().unwrap();
     assert_eq!(rig.backup_bodies(), 0, "the backup only serves misses");
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_jobs_together_keep_a_large_pool_busy() {
+    const CONNECTIONS: usize = 49;
+    let _serial = crate::rig::serial().await;
+    let rig = Loaded::sized(Vec::new(), 256 * 1024, 600).await;
+    let engine = rig
+        .engine_configured(CONNECTIONS, |c| c.min_connections = 4)
+        .await;
+    rig.start_downloads(&engine, 2).await;
+    let started = Instant::now();
+    let (mut samples, mut in_flight) = (0, 0);
+    while started.elapsed() < Duration::from_secs(2) {
+        in_flight += engine.stats().iter().map(|p| p.busy).sum::<usize>();
+        samples += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let average = in_flight / samples;
+    assert!(
+        average >= CONNECTIONS,
+        "two jobs kept {average} requests in flight on {CONNECTIONS} connections"
+    );
+}
