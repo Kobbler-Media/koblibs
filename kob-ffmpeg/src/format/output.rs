@@ -654,6 +654,20 @@ impl OutputContext {
         out_idx: i32,
         stream: &crate::format::input::Stream<'_>,
     ) -> Result<()> {
+        self.copy_stream_metadata_from(out_idx, stream)?;
+        unsafe {
+            let out_stream = *ffi::kff_fmt_streams(self.ptr).add(out_idx as usize);
+            ffi::kff_stream_set_disposition(out_stream, stream.disposition());
+        }
+        Ok(())
+    }
+
+    /// Copy `stream`'s tags (language, title, ...) onto output stream `out_idx`.
+    pub fn copy_stream_metadata_from(
+        &mut self,
+        out_idx: i32,
+        stream: &crate::format::input::Stream<'_>,
+    ) -> Result<()> {
         unsafe {
             let out_stream = *ffi::kff_fmt_streams(self.ptr).add(out_idx as usize);
             ff_check!(
@@ -664,7 +678,6 @@ impl OutputContext {
                 ),
                 "copying stream tags"
             )?;
-            ffi::kff_stream_set_disposition(out_stream, stream.disposition());
         }
         Ok(())
     }

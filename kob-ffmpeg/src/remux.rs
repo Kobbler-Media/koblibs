@@ -235,7 +235,9 @@ pub fn remux_to_fmp4_stream(
     let mut out_ctx = OutputContext::create_to_sink("mp4", sink)?;
     let video_out = {
         let stream = in_ctx.stream(video_idx).unwrap();
-        out_ctx.add_stream_copy(&stream)?
+        let out_idx = out_ctx.add_stream_copy(&stream)?;
+        out_ctx.copy_stream_metadata_from(out_idx, &stream)?;
+        out_idx
     };
 
     // Packets of other streams read while finding the audio's sample rate, and the
@@ -371,6 +373,7 @@ impl AacTrack {
             enc.frame_size().max(1024),
         );
         let out_idx = out_ctx.add_stream_from_encoder(&enc)?;
+        out_ctx.copy_stream_metadata_from(out_idx, &in_ctx.stream(idx).unwrap())?;
         Ok(Self {
             dec,
             enc,

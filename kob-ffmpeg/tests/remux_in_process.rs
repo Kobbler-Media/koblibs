@@ -244,6 +244,50 @@ fn fmp4_stream_copies_video_and_encodes_the_chosen_audio_to_aac() {
 }
 
 #[test]
+fn fmp4_stream_keeps_the_chosen_audio_track_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("dubbed.mkv");
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=1:size=160x120:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-metadata:s:a:0",
+            "language=ita",
+            "-metadata:s:a:1",
+            "language=eng",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "ac3",
+        ],
+        &input,
+    );
+    let (result, bytes) = collect_fmp4(InputContext::open_path(&input).unwrap(), Some(2));
+    result.unwrap();
+    let (_, probe) = probe_bytes(dir.path(), &bytes);
+    assert_eq!(probe.audio_streams.len(), 1);
+    assert_eq!(probe.audio_streams[0].language.as_deref(), Some("eng"));
+}
+
+#[test]
 fn fmp4_stream_follows_an_ac3_track_that_changes_layout() {
     let dir = tempfile::tempdir().unwrap();
     let input = InputContext::open_path(&fixtures::ac3_channel_change_with_video_mkv()).unwrap();
