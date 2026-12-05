@@ -44,10 +44,11 @@ pub fn of(meta: &FileMeta, numbered: bool) -> Vec<Piece> {
             let size = file.segments.size();
             span(&file.segments, 0, 0..size, 0, numbered)
         }
-        FileMeta::Multipart(file) => {
+        // Encrypted files are downloaded raw, so a sliced one is never laid out here.
+        FileMeta::Multipart(_) | FileMeta::Sliced(_) => {
             let mut at = 0;
             let mut pieces = Vec::new();
-            for part in &file.parts {
+            for part in meta.file_parts() {
                 let data = part.data.start..part.data.end;
                 pieces.extend(span(&part.segments, part.offset, data, at, false));
                 at += part.data.len();

@@ -284,7 +284,8 @@ async fn a_second_command_goes_out_while_the_first_body_is_being_read() {
                 .contains(&a.message_id)
         );
         let (head, tail) = a.wire.split_at(a.wire.len() / 2);
-        write.write_all(b"222 0 <a> body\r\n").await.unwrap();
+        let reply = format!("222 0 <{}> body\r\n", a.message_id);
+        write.write_all(reply.as_bytes()).await.unwrap();
         write.write_all(head).await.unwrap();
         let next = timeout(Duration::from_secs(1), lines.next_line())
             .await
@@ -293,7 +294,8 @@ async fn a_second_command_goes_out_while_the_first_body_is_being_read() {
             .unwrap();
         assert!(next.contains(&b.message_id));
         write.write_all(tail).await.unwrap();
-        write.write_all(b"222 0 <b> body\r\n").await.unwrap();
+        let reply = format!("222 0 <{}> body\r\n", b.message_id);
+        write.write_all(reply.as_bytes()).await.unwrap();
         write.write_all(&b.wire).await.unwrap();
         let _ = lines.next_line().await;
     });

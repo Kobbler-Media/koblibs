@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 24 Nov 2026 00:13:34 +1100
+Subject: [PATCH 34/51] An inspection reports the files the block list dropped
+
+---
+ crates/queue/src/import.rs         |  6 +++++-
+ crates/queue/src/import/inspect.rs | 29 ++++++++++++++++++++++++++++-
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
+index e378577e..992ece72 100644
+--- a/crates/queue/src/import.rs
++++ b/crates/queue/src/import.rs
+@@ -504,7 +504,11 @@ struct Job {
+ 
+ impl Job {
+     fn blocks(&self, name: &str) -> bool {
+-        names::is_blocked(name, &self.blocklist)
++        let blocked = names::is_blocked(name, &self.blocklist);
++        if blocked {
++            self.note_blocked(name);
++        }
++        blocked
+     }
+ 
+     /// The bodies. One the segment cache has let go of is cut when it is read
+diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
+index 56d9eb8e..cebaf565 100644
+--- a/crates/queue/src/import/inspect.rs
++++ b/crates/queue/src/import/inspect.rs
+@@ -1,7 +1,7 @@
+ //! Inspection: the planner run on an NZB that is never imported, and the report of what
+ //! it saw.
+ 
+-use std::collections::HashSet;
++use std::collections::{BTreeSet, HashSet};
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+@@ -81,6 +81,10 @@ struct Notes {
+     opaque: bool,
+     /// A limit was reached; stays set whatever became of the error.
+     exceeded: bool,
++    /// Files and members the block list dropped.
++    blocked: BTreeSet<String>,
++    /// Filtering left nothing to import.
++    emptied: bool,
+ }
+ 
+ struct Unread {
+@@ -293,6 +297,11 @@ pub struct Inspection {
+     pub limit_exceeded: bool,
+     /// An archive inside an archive stayed a file, so its members are not listed.
+     pub nested_archive_opaque: bool,
++    /// Files and members the block list dropped, which [`Self::files`] leaves out.
++    pub blocked: Vec<String>,
++    /// Every name was read and the block list dropped all of them, so an import finds
++    /// nothing; [`Self::manifest_complete`] is false for that failure.
++    pub only_blocked: bool,
+     pub failure: Option<Failure>,
+     pub timings: Timings,
+     /// Article requests the planner issued for every NZB read; failover inside the client
+@@ -324,6 +333,18 @@ impl Job {
+             .is_some_and(|run| run.notes().failure.is_some())
+     }
+ 
++    pub(super) fn note_blocked(&self, name: &str) {
++        let Some(run) = &self.inspection else {
++            return;
++        };
++        let mut notes = run.notes();
++        if notes.blocked.len() < run.limits.reported {
++            notes.blocked.insert(name.to_owned());
++        } else if !notes.blocked.contains(name) {
++            notes.exceeded = true;
++        }
++    }
++
+     fn over(&self, why: &'static str) -> Error {
+         if let Some(run) = &self.inspection {
+             run.notes().exceeded = true;
+@@ -606,6 +627,11 @@ impl Inspector {
+             .collect();
+         Level::Report(Inspection {
+             manifest_complete: listed && !notes.opaque && !notes.exceeded,
++            only_blocked: notes.emptied
++                && !notes.opaque
++                && !notes.exceeded
++                && !notes.blocked.is_empty(),
++            blocked: std::mem::take(&mut notes.blocked).into_iter().collect(),
+             files,
+             password_not_validated: notes
+                 .sets
+@@ -632,6 +658,7 @@ impl Inspector {
+         let listing = async {
+             let outputs = filter(outputs, job);
+             if outputs.is_empty() && self.run.notes().unread.is_empty() {
++                self.run.notes().emptied = true;
+                 return Err(failed("No importable files found."));
+             }
+             let limit = self.run.limits.reported;

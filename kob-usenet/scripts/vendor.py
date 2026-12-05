@@ -69,10 +69,14 @@ for m in MODS:
 
 q = vendor / "queue"
 q.mkdir()
-for f in ["nzb.rs", "names.rs", "import.rs", "import/inspect.rs"]:
+import_dir = src_root / "queue/src/import"
+for f in ["nzb.rs", "names.rs", "import.rs", *sorted(f"import/{p.name}" for p in import_dir.glob("*.rs"))]:
     out = q / f
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(rewrite((src_root / "queue/src" / f).read_text(), "queue", CRATE_MAP))
+    t = (src_root / "queue/src" / f).read_text()
+    if f == "import/tests.rs":
+        t = replaced(t, '"{}/../archive/tests/fixtures/{name}"', '"{}/tests/vendor/fixtures/archive/{name}"')
+    out.write_text(rewrite(t, "queue", CRATE_MAP))
 (q / "mod.rs").write_text("pub mod import;\npub mod names;\npub mod nzb;\n")
 (vendor / "stubs.rs").write_text("#[derive(Clone, Debug, PartialEq, Eq)]\npub struct FirstCheck;\n")
 
@@ -83,6 +87,39 @@ v_reader = (src_root / "vfs/src/reader.rs").read_text()
 (v / "mod.rs").write_text("""pub mod reader;
 
 pub use reader::Reader;
+
+/// Upstream's database-backed reader of files still importing; never built here.
+pub mod live {
+    use std::io::{self, SeekFrom};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+
+    pub enum LiveReader {}
+
+    impl LiveReader {
+        pub fn set_end(&mut self, _: u64) {
+            match *self {}
+        }
+    }
+
+    impl AsyncRead for LiveReader {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            match *self {}
+        }
+    }
+
+    impl AsyncSeek for LiveReader {
+        fn start_seek(self: Pin<&mut Self>, _: SeekFrom) -> io::Result<()> {
+            match *self {}
+        }
+
+        fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<u64>> {
+            match *self {}
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -100,7 +137,7 @@ tests.mkdir(parents=True)
 for m in ["nntp", "stream", "archive", "par2", "queue"]:
     tdir = src_root / m / "tests"
     for p in sorted(tdir.glob("*.rs")):
-        if (m, p.name) == ("queue", "import.rs"):
+        if m == "queue" and p.name in ("import.rs", "import_logs.rs", "repair.rs"):
             continue
         out = tests / f"{m}_{p.name}"
         t = rewrite(p.read_text(), None, TEST_MAP)

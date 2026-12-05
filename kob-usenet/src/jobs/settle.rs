@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use crate::jobs::failure::Failure;
 use crate::jobs::run::Job;
 use crate::jobs::store::Plan;
 use crate::repair::{self, Budget, Control, OnDisk, RepairError, proof_damage};
-use crate::vendor::core::{FileMeta, NzbFile};
+use crate::vendor::core::{FileMeta, NzbFile, Par2Proof};
 use crate::vendor::yenc::crc32;
 
 pub enum Settled {
@@ -72,7 +73,7 @@ pub async fn settle(
                 path: path.clone(),
                 damaged: matches!(check, Check::Repairable),
             }),
-            FileMeta::Multipart(_) => None,
+            FileMeta::Multipart(_) | FileMeta::Sliced(_) => None,
         })
         .collect();
     let control = Control::new(Arc::clone(&shared.solving), Arc::clone(job.slot));
@@ -90,9 +91,9 @@ pub async fn settle(
     )
     .await;
     match repaired {
-        Ok(slices) => {
+        Ok(repair::Repaired { slices, proofs }) => {
             let (plan, paths) = (plan.clone(), paths.clone());
-            tokio::task::spawn_blocking(move || still_damaged(&plan, &paths))
+            tokio::task::spawn_blocking(move || still_damaged(&plan, &paths, &proofs))
                 .await
                 .map_err(|e| Failure::io("verifying", e))?
                 .map_err(|e| Failure::io("verifying", e))?
@@ -112,13 +113,21 @@ pub async fn settle(
     }
 }
 
-fn still_damaged(plan: &Plan, paths: &[PathBuf]) -> std::io::Result<Option<String>> {
+fn still_damaged(
+    plan: &Plan,
+    paths: &[PathBuf],
+    kept: &HashMap<PathBuf, Par2Proof>,
+) -> std::io::Result<Option<String>> {
     for (output, path) in plan.outputs.iter().zip(paths) {
-        let FileMeta::Nzb(NzbFile {
-            proof: Some(proof), ..
-        }) = &output.meta
-        else {
-            continue;
+        let proof = match (kept.get(path), &output.meta) {
+            (Some(proof), _)
+            | (
+                None,
+                FileMeta::Nzb(NzbFile {
+                    proof: Some(proof), ..
+                }),
+            ) => proof,
+            _ => continue,
         };
         if !proof_damage(path, proof)?.is_empty() {
             return Ok(Some(output.path.clone()));
@@ -153,7 +162,7 @@ fn check(
         .map(|((output, damaged), path)| {
             let proof = match &output.meta {
                 FileMeta::Nzb(f) => f.proof.as_ref(),
-                FileMeta::Multipart(_) => None,
+                FileMeta::Multipart(_) | FileMeta::Sliced(_) => None,
             };
             if output.member {
                 if !damaged.is_empty() {

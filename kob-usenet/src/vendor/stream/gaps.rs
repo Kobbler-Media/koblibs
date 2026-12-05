@@ -17,6 +17,9 @@ const IN_A_ROW_WINDOW: Duration = Duration::from_secs(30);
 const EXPIRY: Duration = Duration::from_mins(5);
 /// One fill or alignment warning per file this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// Segments that fit nowhere before a file's untrusted layout stops being checked: past
+/// this the layout is the likelier culprit, and each check costs a provider sweep.
+const PAUSE_AFTER: usize = 3;
 
 #[derive(Debug, Default)]
 pub struct Gaps {
@@ -29,6 +32,12 @@ struct State {
     known: BTreeSet<usize>,
     /// Holes playback found that the metadata did not record when opened.
     found: BTreeSet<usize>,
+    /// Recorded holes playback filled, counted even when a repair may still fill them.
+    filled: BTreeSet<usize>,
+    /// Recorded holes served by a repair or provider for this read version.
+    served: BTreeSet<usize>,
+    /// Segments no provider has a copy of that fits the untrusted layout.
+    unresolved: BTreeSet<usize>,
     /// Damage is capped as health caps a `degraded` file.
     budget: bool,
     in_a_row: Vec<Instant>,
@@ -40,19 +49,22 @@ struct State {
 impl Gaps {
     /// Takes the file's recorded holes (flat segment indices) as of this open; `budget`
     /// when the file may play with damage up to health's caps.
-    pub fn refresh(&self, known: BTreeSet<usize>, budget: bool) {
+    pub fn refresh(&self, mut known: BTreeSet<usize>, budget: bool) {
         let mut state = self.lock();
         state.expire();
-        state.found.retain(|i| !known.contains(i));
+        known.retain(|i| !state.served.contains(i));
+        let State { found, filled, .. } = &mut *state;
+        filled.extend(found.intersection(&known));
+        filled.retain(|i| known.contains(i));
+        found.retain(|i| !known.contains(i));
         state.known = known;
         state.budget = budget;
     }
 
     /// Nothing happened for so long that the state may be dropped.
     pub fn stale(&self) -> bool {
-        self.lock()
-            .last_event
-            .is_none_or(|at| at.elapsed() >= EXPIRY)
+        let state = self.lock();
+        state.served.is_empty() && state.last_event.is_none_or(|at| at.elapsed() >= EXPIRY)
     }
 
     /// A hole providers need not be asked about again.
@@ -68,6 +80,40 @@ impl Gaps {
         state.last_event = Some(Instant::now());
     }
 
+    pub(crate) fn repaired(&self, index: usize) {
+        self.served(index);
+    }
+
+    /// A provider served this hole, so later reads ask providers again.
+    pub(crate) fn served(&self, index: usize) {
+        let mut state = self.lock();
+        if state.known.contains(&index) || state.found.contains(&index) {
+            state.served.insert(index);
+        }
+        state.known.remove(&index);
+        state.found.remove(&index);
+        state.filled.remove(&index);
+    }
+
+    /// Whether a read of segment `index` still checks where its copy is posted against
+    /// the file's untrusted layout.
+    pub(crate) fn validates(&self, index: usize) -> bool {
+        let mut state = self.lock();
+        state.expire();
+        state.unresolved.len() < PAUSE_AFTER && !state.unresolved.contains(&index)
+    }
+
+    /// No provider has a copy of segment `index` that fits the untrusted layout; `true`
+    /// when this stops the file's checks.
+    pub(crate) fn unresolved(&self, index: usize) -> bool {
+        let mut state = self.lock();
+        state.expire();
+        let before = state.unresolved.len();
+        state.unresolved.insert(index);
+        state.last_event = Some(Instant::now());
+        before < PAUSE_AFTER && state.unresolved.len() == PAUSE_AFTER
+    }
+
     /// The reader moved onto a good segment.
     pub(crate) fn good(&self) {
         let mut state = self.lock();
@@ -76,8 +122,14 @@ impl Gaps {
     }
 
     /// The reader moved onto the filled segment `index` of a file with segment `sizes`;
-    /// fails once the file has more damage than playback should paper over.
-    pub(crate) fn filled(&self, index: usize, sizes: impl FnOnce() -> Vec<u64>) -> io::Result<()> {
+    /// fails once the file has more damage than playback should paper over. Recorded
+    /// holes that `may_repair` are not counted until playback fills them.
+    pub(crate) fn filled(
+        &self,
+        index: usize,
+        sizes: impl FnOnce() -> Vec<u64>,
+        may_repair: impl Fn(usize) -> bool,
+    ) -> io::Result<()> {
         let mut state = self.lock();
         state.expire();
         let now = Instant::now();
@@ -99,7 +151,16 @@ impl Gaps {
             )));
         }
         if state.budget {
-            let damaged: Vec<usize> = state.known.union(&state.found).copied().collect();
+            let (found, filled) = (&state.found, &state.filled);
+            let damaged: Vec<usize> = state
+                .known
+                .iter()
+                .filter(|&&i| found.contains(&i) || filled.contains(&i) || !may_repair(i))
+                .chain(found)
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             drop(state);
             if let Err(exceeded) = media::within_caps(&damaged, &sizes()) {
                 let reason = match exceeded {
@@ -138,6 +199,8 @@ impl State {
     fn expire(&mut self) {
         if self.last_event.is_some_and(|at| at.elapsed() >= EXPIRY) {
             self.found.clear();
+            self.filled.clear();
+            self.unresolved.clear();
             self.in_a_row.clear();
             self.last_event = None;
         }
@@ -150,20 +213,33 @@ mod tests {
 
     const SIZES: fn() -> Vec<u64> = || vec![10; 10_000];
 
+    #[test]
+    fn reopening_does_not_restore_a_provider_served_hole() {
+        let gaps = Gaps::default();
+        gaps.refresh([5].into(), false);
+        gaps.served(5);
+        assert!(!gaps.stale());
+        gaps.refresh([5].into(), false);
+        assert!(!gaps.is_hole(5));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fails_fills_in_a_row_until_a_good_read_or_expiry() {
         let gaps = Gaps::default();
         gaps.refresh(BTreeSet::new(), false);
-        assert!(gaps.filled(5, SIZES).is_ok());
-        assert!(gaps.filled(9, SIZES).is_ok());
+        assert!(gaps.filled(5, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(9, SIZES, |_| false).is_ok());
         gaps.good();
-        assert!(gaps.filled(20, SIZES).is_ok());
-        assert!(gaps.filled(21, SIZES).is_ok());
-        assert!(gaps.filled(22, SIZES).is_err(), "third in a row");
+        assert!(gaps.filled(20, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(21, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(22, SIZES, |_| false).is_err(), "third in a row");
         assert!(gaps.is_hole(22));
 
         tokio::time::advance(IN_A_ROW_WINDOW).await;
-        assert!(gaps.filled(23, SIZES).is_ok(), "older fills left the run");
+        assert!(
+            gaps.filled(23, SIZES, |_| false).is_ok(),
+            "older fills left the run"
+        );
         tokio::time::advance(EXPIRY).await;
         assert!(gaps.stale());
         gaps.refresh(BTreeSet::new(), false);
@@ -171,17 +247,98 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stops_checking_a_layout_that_fits_nowhere_until_expiry() {
+        let gaps = Gaps::default();
+        assert!(gaps.validates(4));
+        assert!(!gaps.unresolved(4));
+        assert!(
+            !gaps.validates(4),
+            "a segment that fit nowhere is asked once"
+        );
+        assert!(gaps.validates(5));
+        assert!(!gaps.unresolved(5));
+        assert!(gaps.unresolved(9), "the third pauses the file");
+        assert!(!gaps.validates(20));
+        assert!(!gaps.unresolved(21), "pausing is reported once");
+
+        tokio::time::advance(EXPIRY).await;
+        assert!(gaps.validates(4), "checks resume once the file is idle");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn caps_damage_like_health_when_budgeted() {
         let gaps = Gaps::default();
         gaps.refresh((1..=63).map(|i| i * 10).collect(), true);
         assert!(
-            gaps.filled(700, SIZES).is_ok(),
+            gaps.filled(700, SIZES, |_| false).is_ok(),
             "64 holes are within the cap"
         );
         gaps.good();
-        assert!(gaps.filled(710, SIZES).is_err(), "65 are not");
+        assert!(gaps.filled(710, SIZES, |_| false).is_err(), "65 are not");
 
         gaps.refresh(BTreeSet::new(), true);
-        assert!(gaps.filled(0, SIZES).is_err(), "the first segment");
+        assert!(
+            gaps.filled(0, SIZES, |_| false).is_err(),
+            "the first segment"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repairable_holes_count_only_once_playback_fills_them() {
+        // 100 equal segments: three holes are 3 %, over the 2 % byte cap.
+        let sizes = || vec![10; 100];
+        let gaps = Gaps::default();
+        gaps.refresh([5, 50, 70].into(), true);
+        let repairable = |i| i == 50 || i == 70;
+        assert!(gaps.filled(5, sizes, repairable).is_ok());
+        gaps.good();
+        assert!(gaps.filled(50, sizes, repairable).is_ok());
+        gaps.good();
+        assert!(
+            gaps.filled(70, sizes, repairable).is_err(),
+            "repairs that are not there count once filled"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_found_hole_metadata_records_and_then_clears_is_asked_about_again() {
+        let gaps = Gaps::default();
+        gaps.refresh(BTreeSet::new(), false);
+        assert!(gaps.filled(5, SIZES, |_| false).is_ok());
+        gaps.refresh([5].into(), false);
+        assert!(gaps.is_hole(5));
+        gaps.refresh(BTreeSet::new(), false);
+        assert!(
+            !gaps.is_hole(5),
+            "providers are asked once health clears it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_filled_repairable_hole_stays_counted_once_metadata_records_it() {
+        let sizes = || vec![10; 100];
+        let gaps = Gaps::default();
+        gaps.refresh(BTreeSet::new(), true);
+        assert!(gaps.filled(50, sizes, |_| true).is_ok());
+        gaps.good();
+        gaps.refresh([50, 70].into(), true);
+        assert!(gaps.filled(5, sizes, |_| true).is_ok());
+        gaps.good();
+        assert!(
+            gaps.filled(70, sizes, |_| true).is_err(),
+            "the hole filled before the refresh still counts"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_same_version_refresh_keeps_repaired_holes_out() {
+        let sizes = || vec![10; 100];
+        let gaps = Gaps::default();
+        gaps.refresh([0, 50].into(), true);
+        gaps.repaired(0);
+        // A second open of the same revision still reads both holes from metadata.
+        gaps.refresh([0, 50].into(), true);
+        assert!(!gaps.is_hole(0));
+        assert!(gaps.filled(50, sizes, |_| false).is_ok());
     }
 }

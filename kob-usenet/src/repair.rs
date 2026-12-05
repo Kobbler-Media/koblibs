@@ -13,10 +13,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::jobs::fetch::Fetcher;
+use crate::vendor::core::Par2Proof;
 use crate::vendor::nntp;
 use crate::vendor::par2::{self, Id};
 use crate::vendor::queue::nzb::Nzb;
-pub use check::{damaged_slices, proof_damage};
+pub use check::{damaged_slices, proof, proof_damage};
 pub use control::Control;
 use control::Ticket;
 use recovery::{Collected, Par2s};
@@ -26,6 +27,12 @@ use solve::solve;
 pub use spool::Spool;
 
 const DEPENDENT_ROWS: usize = 3;
+
+pub struct Repaired {
+    pub slices: usize,
+    /// For files rival sets described, the proof of the claim the repair kept.
+    pub proofs: HashMap<PathBuf, Par2Proof>,
+}
 
 pub struct OnDisk {
     pub id: Option<Id>,
@@ -100,7 +107,7 @@ pub async fn repair(
     staging: &Path,
     budget: Budget,
     control: &Control,
-) -> Result<usize, RepairError> {
+) -> Result<Repaired, RepairError> {
     let mut collected = par2
         .index(fetcher, nzb, Spool::on_disk(staging)?, |reader| {
             covered(reader, files)
@@ -112,14 +119,19 @@ pub async fn repair(
         return Err(RepairError::NoPar2);
     }
     let rivals = rivals::contested(collected.spool().critical(), files);
-    if !rivals.is_empty() {
+    let pins = if rivals.is_empty() {
+        Vec::new()
+    } else {
         let ticket = control.ticket();
-        if let Some(name) = blocking(move || rivals::undecidable(&rivals, &ticket)).await?? {
-            return Err(RepairError::Failed(format!(
-                "PAR2 sets describe different content for {name}"
-            )));
+        match blocking(move || rivals::decide(&rivals, &ticket)).await?? {
+            rivals::Verdict::Pinned(pins) => pins,
+            rivals::Verdict::Undecidable(name) => {
+                return Err(RepairError::Failed(format!(
+                    "PAR2 sets describe different content for {name}"
+                )));
+            }
         }
-    }
+    };
     let mut open: HashSet<usize> = (0..files.len()).filter(|&i| files[i].damaged).collect();
     let (mut agreed, mut failed) = (HashSet::new(), HashSet::new());
     let mut first_error = None;
@@ -129,6 +141,14 @@ pub async fn repair(
         .enumerate()
         .filter_map(|(at, file)| Some((at, file.hash?)))
         .collect();
+    // Over the import's proof too: one the damaged bytes satisfy describes the hole.
+    let mut proofs = HashMap::new();
+    for (at, claim, slice_size) in pins {
+        pinned.insert(at, claim.hash);
+        if let Some(proof) = proof(slice_size, &claim) {
+            proofs.insert(files[at].path.clone(), proof);
+        }
+    }
     for set in order {
         let Some(plan) = usable(collected.spool().critical(), set) else {
             continue;
@@ -192,7 +212,10 @@ pub async fn repair(
     {
         return Err(first_error.unwrap_or(RepairError::NoPar2));
     }
-    Ok(repaired)
+    Ok(Repaired {
+        slices: repaired,
+        proofs,
+    })
 }
 
 #[allow(

@@ -6,7 +6,7 @@ use crate::jobs::failure::Failure;
 use crate::jobs::fetch::Fetcher;
 use crate::jobs::store::Plan;
 use crate::repair::recovery::Par2s;
-use crate::vendor::core::{FileMeta, Segments};
+use crate::vendor::core::FileMeta;
 use crate::vendor::queue::nzb::Nzb;
 
 const ALL_BELOW: usize = 200;
@@ -93,20 +93,16 @@ pub async fn hopeless(
 }
 
 fn segments(meta: &FileMeta) -> Vec<(&str, u32)> {
-    let spans: Vec<&Segments> = match meta {
-        FileMeta::Nzb(f) => vec![&f.segments],
-        FileMeta::Multipart(m) => m.parts.iter().map(|p| &p.segments).collect(),
-    };
-    spans
+    meta.segment_lists()
         .into_iter()
         .flat_map(|s| s.items.iter().map(|s| (s.id.as_str(), s.size)))
         .collect()
 }
 
 fn slice_size(meta: &FileMeta) -> Option<u64> {
-    let proof = match meta {
-        FileMeta::Nzb(f) => f.proof.as_ref(),
-        FileMeta::Multipart(m) => m.parts.iter().find_map(|p| p.proof.as_ref()),
-    };
-    proof.map(|p| u64::from(p.slice_size)).filter(|&s| s > 0)
+    meta.runs()
+        .iter()
+        .find_map(|r| r.proof)
+        .map(|p| u64::from(p.slice_size))
+        .filter(|&s| s > 0)
 }

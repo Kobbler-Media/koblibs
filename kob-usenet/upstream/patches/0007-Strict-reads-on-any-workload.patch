@@ -1,7 +1,7 @@
-From 3117070b7554dbe7dc2dd89d68f39bbb19bcb101 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 00:09:57 +1100
-Subject: [PATCH 07/13] Strict reads on any workload
+Subject: [PATCH 07/51] Strict reads on any workload
 
 Strict mode was tied to background analysis: a strict SegmentReader always
 fetched on Health or Warm, and playback could only fill gaps with zeros or TS
@@ -12,16 +12,16 @@ posted, serves bodies only once whole (so a CRC failure is never streamed out),
 and asks providers for known holes. Playback keeps prewarm, hedges and the
 on-demand refetch of a failed head; health and warming reads keep none.
 ---
- crates/stream/src/lib.rs      | 97 +++++++++++++++++++++++------------
- crates/stream/tests/reader.rs | 48 ++++++++++++++++-
- crates/vfs/src/reader.rs      | 58 ++++++++++-----------
- 3 files changed, 138 insertions(+), 65 deletions(-)
+ crates/stream/src/lib.rs      | 91 +++++++++++++++++++++++------------
+ crates/stream/tests/reader.rs | 47 ++++++++++++++++++
+ crates/vfs/src/reader.rs      | 80 +++++++++++-------------------
+ 3 files changed, 135 insertions(+), 83 deletions(-)
 
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 6f0641c6..7e7383ca 100644
+index 32ba8cac..fc3c9246 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -328,9 +328,9 @@ pub struct SegmentReader {
+@@ -436,9 +436,9 @@ pub struct SegmentReader {
      layout: Arc<Layout>,
      prefetch: usize,
      prewarm: bool,
@@ -33,7 +33,7 @@ index 6f0641c6..7e7383ca 100644
      warm_floor: usize,
      budget: Option<Budget>,
      cache: Option<Arc<Cache>>,
-@@ -384,7 +384,7 @@ impl SegmentReader {
+@@ -498,7 +498,7 @@ impl SegmentReader {
              prefetch,
              prewarm: true,
              strict: false,
@@ -42,7 +42,7 @@ index 6f0641c6..7e7383ca 100644
              warm_floor: 2,
              budget: None,
              cache: None,
-@@ -426,6 +426,24 @@ impl SegmentReader {
+@@ -543,6 +543,24 @@ impl SegmentReader {
      pub const fn with_strict(mut self) -> Self {
          self.strict = true;
          self.prewarm = false;
@@ -67,7 +67,7 @@ index 6f0641c6..7e7383ca 100644
          self
      }
  
-@@ -440,7 +458,7 @@ impl SegmentReader {
+@@ -557,7 +575,7 @@ impl SegmentReader {
      pub const fn with_warming_floor(mut self, floor: usize) -> Self {
          self.strict = true;
          self.prewarm = false;
@@ -76,7 +76,7 @@ index 6f0641c6..7e7383ca 100644
          self.prefetch = 128;
          self.initial = 2;
          self.warm_floor = floor;
-@@ -617,7 +635,7 @@ impl SegmentReader {
+@@ -752,7 +770,7 @@ impl SegmentReader {
      /// Segments to keep in flight ahead of the reader. Large articles grow the window by
      /// the opening size per segment read, so an open does not queue the whole prefetch.
      fn ahead(&self) -> usize {
@@ -85,7 +85,7 @@ index 6f0641c6..7e7383ca 100644
              return self.client.warming_window(self.warm_floor);
          }
          if self.bounded {
-@@ -644,14 +662,14 @@ impl SegmentReader {
+@@ -779,14 +797,14 @@ impl SegmentReader {
          // The segment being read is always fetched, even past the range end.
          let end = self.end.max(read_index + 1).min(self.layout.segments.len());
          while self.next < end && self.next - self.head < ahead {
@@ -100,9 +100,19 @@ index 6f0641c6..7e7383ca 100644
 -                self.background,
 +                self.workload,
              );
-             if !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index)) {
-                 let size = usize::try_from(layout.segments[index].size).unwrap_or(0);
-@@ -687,7 +705,8 @@ impl SegmentReader {
+             if !strict
+                 && !client.may_repair(match &hole.omitted {
+@@ -804,7 +822,8 @@ impl SegmentReader {
+                             None,
+                             None,
+                             &hole,
+-                            None,
++                            workload,
++                            false,
+                         )
+                         .await?;
+                         Ok(((data, None, filled), Duration::ZERO))
+@@ -836,7 +855,8 @@ impl SegmentReader {
                          watch: self.watch.clone(),
                      }
                  });
@@ -112,7 +122,7 @@ index 6f0641c6..7e7383ca 100644
              let probe = self.probe(index, wait.clone(), false);
              probe.step(Step::Queued);
              // Bodies stream in once armed below, so a segment is readable before it
-@@ -732,7 +751,8 @@ impl SegmentReader {
+@@ -880,7 +900,8 @@ impl SegmentReader {
                          Some(&probe),
                          progress,
                          &hole,
@@ -122,7 +132,7 @@ index 6f0641c6..7e7383ca 100644
                      )
                      .await?;
                      Ok(((data, permit, filled), started.elapsed()))
-@@ -788,24 +808,36 @@ impl SegmentReader {
+@@ -936,24 +957,31 @@ impl SegmentReader {
              })
      }
  
@@ -158,16 +168,11 @@ index 6f0641c6..7e7383ca 100644
 +                tx,
 +                wanted: Arc::clone(&wanted),
 +            };
-+            let partial = Partial {
-+                rx,
-+                data: Vec::new(),
-+                wanted,
-+            };
-+            (Some(progress), Some(partial))
++            (Some(progress), Some(Partial::new(rx, wanted)))
          };
          let task = tokio::spawn(async move {
              probe.step(Step::Bypassed);
-@@ -819,9 +851,10 @@ impl SegmentReader {
+@@ -967,9 +995,10 @@ impl SegmentReader {
                  source,
                  &layout.segments[index],
                  Some(&probe),
@@ -180,20 +185,16 @@ index 6f0641c6..7e7383ca 100644
              )
              .await?;
              Ok(((data, None, filled), started.elapsed()))
-@@ -839,11 +872,7 @@ impl SegmentReader {
+@@ -987,7 +1016,7 @@ impl SegmentReader {
              task,
              started: Instant::now(),
              waited: true,
--            partial: Some(Partial {
--                rx,
--                data: Vec::new(),
--                wanted,
--            }),
+-            partial: Some(Partial::new(rx, wanted)),
 +            partial,
              urgent: None,
              wait,
          };
-@@ -872,7 +901,7 @@ impl SegmentReader {
+@@ -1016,7 +1045,7 @@ impl SegmentReader {
          if let Poll::Ready(result) = Pin::new(&mut head.task).poll(cx) {
              // Read-ahead that failed while nobody waited gets one fetch on demand.
              if first
@@ -202,7 +203,7 @@ index 6f0641c6..7e7383ca 100644
                  && let Ok(Err(error)) = &result
                  && is_transient(error)
              {
-@@ -892,7 +921,7 @@ impl SegmentReader {
+@@ -1037,7 +1066,7 @@ impl SegmentReader {
              }
              return Poll::Ready(Ok(fetched));
          }
@@ -211,7 +212,7 @@ index 6f0641c6..7e7383ca 100644
              return Poll::Pending;
          }
          if let Some(hedge) = &mut self.hedge {
-@@ -925,12 +954,13 @@ impl SegmentReader {
+@@ -1074,12 +1103,13 @@ impl SegmentReader {
                          u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
                      )))
          {
@@ -226,7 +227,7 @@ index 6f0641c6..7e7383ca 100644
              );
              tracing::debug!(segment = index, "hedging slow segment");
              self.note(Event::Hedge {
-@@ -946,7 +976,8 @@ impl SegmentReader {
+@@ -1095,7 +1125,8 @@ impl SegmentReader {
                      Some(&probe),
                      None,
                      &hole,
@@ -236,7 +237,7 @@ index 6f0641c6..7e7383ca 100644
                  )
                  .await
              }));
-@@ -1141,6 +1172,7 @@ struct Hole {
+@@ -1336,6 +1367,7 @@ struct Hole {
  /// Body sized exactly to the segment. Articles unusable on every provider are filled
  /// so playback continues and later offsets stay right, and reported with their layout
  /// index; `strict` fails instead.
@@ -244,7 +245,7 @@ index 6f0641c6..7e7383ca 100644
  async fn fetch(
      client: &Arc<Client>,
      source: Source<'_>,
-@@ -1148,13 +1180,12 @@ async fn fetch(
+@@ -1343,9 +1375,9 @@ async fn fetch(
      probe: Option<&Probe>,
      progress: Option<Progress>,
      hole: &Hole,
@@ -252,24 +253,28 @@ index 6f0641c6..7e7383ca 100644
 +    workload: Workload,
 +    strict: bool,
  ) -> io::Result<(Bytes, bool)> {
-     let size = usize::try_from(segment.size)
-         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
-     let (id, expected) = (&segment.message_id, segment.expected);
 -    let strict = background.is_some();
+     if let Some(access) = &hole.access {
+         access(&segment.message_id).await?;
+     }
+@@ -1397,7 +1429,6 @@ async fn fetch(
+     if local.is_none() && !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index)) {
+         return Ok((hole.filler.fill(hole.at, size).into(), true));
+     }
 -    let workload = background.unwrap_or(Workload::Stream);
-     let body = match source {
-         Source::Direct => client
-             .body_expecting(id, workload, probe, progress.as_ref(), expected)
-@@ -1176,7 +1207,7 @@ async fn fetch(
-     match body {
-         Ok(data) if data.len() == size => Ok((data, false)),
-         Ok(_) if strict => {
+     let cached = matches!(source, Source::Shared(_) | Source::Hedge(Some(_)));
+     let body = if id.is_empty() {
+         Err(Arc::new(Error::NotFound))
+@@ -1507,7 +1538,7 @@ async fn fetch(
+             Ok((resized(&data, size), false))
+         }
+         Ok((data, _)) => {
 -            if background == Some(Workload::Warm)
 +            if workload == Workload::Warm
                  && let Some(report) = &hole.report
              {
                  report(hole.index, Fault::Corrupt);
-@@ -1233,7 +1264,7 @@ async fn fetch(
+@@ -1547,7 +1578,7 @@ async fn fetch(
              Ok((hole.filler.fill(hole.at, size).into(), true))
          }
          Err(error) => {
@@ -277,21 +282,20 @@ index 6f0641c6..7e7383ca 100644
 +            if workload == Workload::Warm
                  && matches!(
                      *error,
-                     Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
+                     Error::NotFound
 diff --git a/crates/stream/tests/reader.rs b/crates/stream/tests/reader.rs
-index 04d06c61..1c76d862 100644
+index dd3bf1bc..53e29f11 100644
 --- a/crates/stream/tests/reader.rs
 +++ b/crates/stream/tests/reader.rs
-@@ -7,7 +7,7 @@ use std::time::Duration;
- use infinidysk_core::trace::{Event, Step, Trace};
+@@ -8,6 +8,7 @@ use infinidysk_core::trace::{Event, Step, Trace};
  use infinidysk_core::wait::{Stage, Watch};
  use infinidysk_nntp::{
--    BodyExpectation, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode,
-+    BodyExpectation, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload,
+     BodyExpectation, Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode,
++    Workload,
  };
  use infinidysk_stream::{
      Budget, Cache, CacheConfig, DiskConfig, Fault, Filler, Gaps, Layout, Report, Segment,
-@@ -74,6 +74,52 @@ async fn reads_and_seeks_across_segments_zero_filling_missing_ones() {
+@@ -390,6 +391,52 @@ async fn reads_and_seeks_across_segments_zero_filling_missing_ones() {
      assert_eq!(all[..gap], corpus.data[..gap]);
  }
  
@@ -345,55 +349,87 @@ index 04d06c61..1c76d862 100644
  async fn known_holes_skip_providers_and_too_many_in_a_row_fail() {
      let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
 diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
-index 949595b0..a1fecdad 100644
+index 2934c94e..a340a386 100644
 --- a/crates/vfs/src/reader.rs
 +++ b/crates/vfs/src/reader.rs
-@@ -9,7 +9,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher};
+@@ -10,7 +10,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher};
  use infinidysk_core::trace::Trace;
  use infinidysk_core::wait::Watch;
- use infinidysk_core::{FileMeta, Segments};
--use infinidysk_nntp::{BodyExpectation, Client};
-+use infinidysk_nntp::{BodyExpectation, Client, Workload};
- use infinidysk_stream::{Budget, Cache, Filler, Gaps, Layout, Report, Segment, SegmentReader};
- use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
- 
-@@ -160,55 +160,51 @@ impl Reader {
+ use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segments, repair::Omitted};
+-use infinidysk_nntp::{BodyExpectation, Client, Expect};
++use infinidysk_nntp::{BodyExpectation, Client, Expect, Workload};
+ use infinidysk_stream::{
+     Access, Budget, Cache, Filler, Gaps, Layout, Report, Segment, SegmentReader,
+ };
+@@ -274,87 +274,61 @@ impl Reader {
          }
      }
  
--    /// Shares `gaps` with the file's other readers; analysis readers stay without.
--    #[must_use]
--    pub(crate) fn with_gaps(self, gaps: Arc<Gaps>) -> Self {
+-    pub(crate) fn with_access(self, access: Access) -> Self {
 +    /// Applies `f` to the segment reader underneath, if any.
 +    fn map_segments(self, f: impl FnOnce(SegmentReader) -> SegmentReader) -> Self {
          match self {
-             Self::Memory(_) => self,
--            Self::Segments(r) => Self::Segments(r.with_gaps(gaps)),
+             Self::Memory(_) | Self::Live(_) => self,
+-            Self::Segments(r) => Self::Segments(r.with_access(access)),
 +            Self::Segments(r) => Self::Segments(f(r)),
              Self::Parts(mut r) => {
--                r.inner = r.inner.with_gaps(gaps);
+-                r.inner = r.inner.with_access(access);
 +                r.inner = f(r.inner);
                  Self::Parts(r)
              }
              Self::Crypt(mut r) => {
--                r.inner.inner = r.inner.inner.with_gaps(gaps);
+-                r.inner.inner = r.inner.inner.with_access(access);
 +                r.inner.inner = f(r.inner.inner);
                  Self::Crypt(r)
              }
          }
      }
  
-+    /// Shares `gaps` with the file's other readers; analysis readers stay without.
-+    #[must_use]
-+    pub(crate) fn with_gaps(self, gaps: Arc<Gaps>) -> Self {
-+        self.map_segments(|r| r.with_gaps(gaps))
++    pub(crate) fn with_access(self, access: Access) -> Self {
++        self.map_segments(|r| r.with_access(access))
 +    }
 +
+     /// Shares `gaps` with the file's other readers; analysis readers stay without.
+     #[must_use]
+     pub(crate) fn with_gaps(self, gaps: Arc<Gaps>) -> Self {
+-        match self {
+-            Self::Memory(_) | Self::Live(_) => self,
+-            Self::Segments(r) => Self::Segments(r.with_gaps(gaps)),
+-            Self::Parts(mut r) => {
+-                r.inner = r.inner.with_gaps(gaps);
+-                Self::Parts(r)
+-            }
+-            Self::Crypt(mut r) => {
+-                r.inner.inner = r.inner.inner.with_gaps(gaps);
+-                Self::Crypt(r)
+-            }
+-        }
++        self.map_segments(|r| r.with_gaps(gaps))
+     }
+ 
+     /// Names the library item read in warnings.
+     #[must_use]
+     pub(crate) fn with_item(self, item: impl std::fmt::Display + Copy) -> Self {
+-        match self {
+-            Self::Memory(_) | Self::Live(_) => self,
+-            Self::Segments(r) => Self::Segments(r.with_item(item)),
+-            Self::Parts(mut r) => {
+-                r.inner = r.inner.with_item(item);
+-                Self::Parts(r)
+-            }
+-            Self::Crypt(mut r) => {
+-                r.inner.inner = r.inner.inner.with_item(item);
+-                Self::Crypt(r)
+-            }
+-        }
++        self.map_segments(|r| r.with_item(item))
+     }
+ 
      /// Keeps `watch` up to date with what the reader is blocked on.
      #[must_use]
      pub(crate) fn with_watch(self, watch: Arc<Watch>) -> Self {
 -        match self {
--            Self::Memory(_) => self,
+-            Self::Memory(_) | Self::Live(_) => self,
 -            Self::Segments(r) => Self::Segments(r.with_watch(watch)),
 -            Self::Parts(mut r) => {
 -                r.inner = r.inner.with_watch(watch);
@@ -411,7 +447,7 @@ index 949595b0..a1fecdad 100644
      #[must_use]
      pub(crate) fn into_strict(self) -> Self {
 -        match self {
--            Self::Memory(_) => self,
+-            Self::Memory(_) | Self::Live(_) => self,
 -            Self::Segments(r) => Self::Segments(r.with_strict()),
 -            Self::Parts(mut r) => {
 -                r.inner = r.inner.with_strict();

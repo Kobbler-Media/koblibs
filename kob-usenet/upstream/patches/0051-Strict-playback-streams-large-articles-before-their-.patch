@@ -1,0 +1,1005 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 24 Nov 2026 16:35:00 +1100
+Subject: [PATCH 51/51] Strict playback streams large articles before their CRC
+ is checked, behind header and line-structure checks
+
+Strict reads served bodies only once whole. Playback's own fetch of an article of
+1.5 MB or more whose geometry the import measured now streams, so a seek's first
+bytes do not wait for the whole article. Bytes are published only when the yEnc
+headers name exactly the article the layout expects (offset, length, file size,
+part, the part number equal-sized parts imply, and the posted name's CRC), and a
+copy whose raw lines break yEnc's structure fails as soon as that shows. The last
+byte of the segment and of the caller's range waits for the CRC. A strict copy that
+fails remembers its article, which is then fetched whole until the entry expires.
+Upstream's streamed-body comparison ends a read whose served bytes the final body
+does not hold.
+---
+ crates/nntp/src/article.rs        |  30 +++++
+ crates/nntp/src/client.rs         |  14 ++-
+ crates/nntp/src/connection.rs     |  52 ++++++++-
+ crates/nntp/src/lib.rs            |   1 +
+ crates/nntp/src/lines.rs          | 165 +++++++++++++++++++++++++++
+ crates/nntp/src/missing.rs        |   2 +
+ crates/nntp/src/pool.rs           |  15 +++
+ crates/nntp/tests/client.rs       |   3 +
+ crates/nntp/tests/reply_id.rs     |   1 +
+ crates/stream/src/lib.rs          |  98 +++++++++++-----
+ crates/stream/tests/unverified.rs | 178 ++++++++++++++++++++++++++++++
+ crates/vfs/src/reader.rs          |  23 +++-
+ 12 files changed, 551 insertions(+), 31 deletions(-)
+ create mode 100644 crates/nntp/src/lines.rs
+ create mode 100644 crates/stream/tests/unverified.rs
+
+diff --git a/crates/nntp/src/article.rs b/crates/nntp/src/article.rs
+index a3ba5715..d35f0528 100644
+--- a/crates/nntp/src/article.rs
++++ b/crates/nntp/src/article.rs
+@@ -155,6 +155,11 @@ pub struct BodyExpectation {
+     /// When the article was posted, in Unix seconds. Not checked against the body:
+     /// providers whose retention it is past are not asked.
+     pub posted: Option<i64>,
++    /// CRC-32 of the `=ybegin name=`; checked only before a body streams.
++    pub name_crc: Option<u32>,
++    /// Part number the layout's equal-sized parts imply; checked only before a body
++    /// streams, since a poster's numbering may disagree with a layout that sums right.
++    pub layout_part: Option<u32>,
+ }
+ impl BodyExpectation {
+     /// Nothing known: every body passes.
+@@ -165,6 +170,8 @@ impl BodyExpectation {
+         offset: None,
+         decoded_len: None,
+         posted: None,
++        name_crc: None,
++        layout_part: None,
+     };
+ 
+     /// Only the expected `=ypart` offset, when known.
+@@ -184,6 +191,29 @@ impl BodyExpectation {
+                 .is_some_and(|v| part.is_some_and(|actual| actual != v))
+     }
+ 
++    /// Whether the `=ybegin` and `=ypart` (`range`, as offset and length) headers name
++    /// exactly the article the layout places here, so its bytes may stream before the
++    /// CRC is checked. Needs `expect` to be the layout's exact offset and length.
++    pub(crate) fn admits_stream(
++        self,
++        expect: Option<Expect>,
++        file_size: u64,
++        part: Option<u32>,
++        name_crc: Option<u32>,
++        range: Option<(u64, usize)>,
++    ) -> bool {
++        let (begin, len) = match (part, range) {
++            (_, Some(range)) => range,
++            (None, None) => (0, usize::try_from(file_size).unwrap_or(usize::MAX)),
++            (Some(_), None) => return false,
++        };
++        u32::try_from(len).is_ok_and(|len| expect == Some(Expect::exact(begin, len)))
++            && self.file_size.is_none_or(|v| v == file_size)
++            && self.part.is_none_or(|v| part == Some(v))
++            && self.layout_part.is_none_or(|v| part == Some(v))
++            && self.name_crc.is_none_or(|v| name_crc == Some(v))
++    }
++
+     pub(crate) fn validate(self, body: &Body) -> Result<(), crate::Error> {
+         let regular = match body.part {
+             Some(1) if body.offset == 0 => Some(body.data.len() as u64),
+diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
+index 3ba1ffbc..903cfdab 100644
+--- a/crates/nntp/src/client.rs
++++ b/crates/nntp/src/client.rs
+@@ -12,7 +12,7 @@ use crate::article::{Body, Expect, Placement};
+ use crate::breaker::{Breaker, Outcome};
+ use crate::connection::validate_message_id;
+ use crate::downloads::Downloads;
+-use crate::missing::Missing;
++use crate::missing::{Missing, UNSTREAMABLE};
+ use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
+ use crate::stages::{StageClock, StageMetrics};
+ use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
+@@ -85,6 +85,9 @@ pub struct Client {
+     /// Every provider ever configured; the index is its id.
+     known: Mutex<Vec<Known>>,
+     missing: Missing,
++    /// Articles a provider sent damaged while they streamed: they are fetched whole and
++    /// verified until the entry expires, so the next request fails over before serving.
++    unstreamable: Arc<Missing>,
+     sink: Arc<OnceLock<BodySink>>,
+     repairs: OnceLock<RepairLookup>,
+     /// Rare (a miss followed by a hit), so a lock is fine.
+@@ -170,6 +173,7 @@ impl Client {
+             providers: RwLock::new(Arc::new([])),
+             known: Mutex::default(),
+             missing: Missing::default(),
++            unstreamable: Arc::default(),
+             sink: Arc::default(),
+             repairs: OnceLock::new(),
+             rescues: Mutex::default(),
+@@ -476,6 +480,13 @@ impl Client {
+         self.foreground.load(Ordering::Acquire) > 0
+     }
+ 
++    /// Whether `message_id` may be served as it arrives: no streamed copy of it failed
++    /// recently.
++    #[must_use]
++    pub fn streams(&self, message_id: &str) -> bool {
++        !self.unstreamable.contains(UNSTREAMABLE, message_id)
++    }
++
+     /// Connection limit of the first priority level.
+     #[must_use]
+     pub fn max_connections(&self) -> usize {
+@@ -1159,6 +1170,7 @@ impl Client {
+                         provider: entry.id,
+                         stats: Some(Arc::clone(&entry.stats)),
+                         sink: Some(Arc::clone(&self.sink)),
++                        unstreamable: Some(Arc::clone(&self.unstreamable)),
+                         ..base.clone()
+                     };
+                     let result = entry.provider.pool.fetch(command, message_id, &tag).await;
+diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
+index 3eb6b48c..5658f357 100644
+--- a/crates/nntp/src/connection.rs
++++ b/crates/nntp/src/connection.rs
+@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
+ use crate::article::{
+     Body, BodyExpectation, Expect, MAX_DECODED_LEN, MISMATCH, Placement, crc_field, field, name_crc,
+ };
++use crate::lines::{BROKEN, Lines};
+ use crate::socks::{self, Proxy};
+ use crate::stages::ConnectTimes;
+ use crate::{Bandwidth, Credentials, Error, Usage, resolve, tls};
+@@ -404,6 +405,11 @@ pub struct Progress {
+     /// Set by the reader once it may read this body before the whole article is in.
+     /// Never cleared.
+     pub wanted: Arc<AtomicBool>,
++    /// For a reader that must not take a damaged copy's bytes as verified: a copy whose
++    /// headers name another article than the layout expects fails before any byte is
++    /// published, and one whose raw lines break yEnc's structure is marked
++    /// [`Streamed::is_broken`] as soon as that shows.
++    pub strict: bool,
+ }
+ 
+ /// One response's decode buffer, shared with a reader while it fills, so the reader
+@@ -420,6 +426,8 @@ struct Shared {
+     done: Option<Bytes>,
+     /// Leading bytes the reader may take.
+     published: usize,
++    /// The raw lines broke yEnc's structure; the response drains before it fails.
++    broken: bool,
+ }
+ 
+ impl Streamed {
+@@ -432,6 +440,11 @@ impl Streamed {
+         self.len() == 0
+     }
+ 
++    /// Whether this copy is already known to be damaged, before its response ends.
++    pub fn is_broken(&self) -> bool {
++        self.lock().broken
++    }
++
+     /// Calls `f` with the bytes published so far. The decoder waits meanwhile, so `f`
+     /// must be short.
+     pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+@@ -477,6 +490,7 @@ impl Sink {
+                     filling: std::mem::take(data),
+                     done: None,
+                     published: 0,
++                    broken: false,
+                 })));
+                 *self = Self::Shared(Arc::clone(&streamed));
+                 streamed
+@@ -486,6 +500,14 @@ impl Sink {
+         streamed
+     }
+ 
++    /// Marks a shared body damaged and wakes its reader.
++    fn break_off(&self, progress: Option<&Progress>) {
++        if let (Self::Shared(streamed), Some(progress)) = (self, progress) {
++            streamed.lock().broken = true;
++            let _ = progress.tx.send(Arc::clone(streamed));
++        }
++    }
++
+     /// The whole body; a shared one stays readable as it was published.
+     fn finish(self) -> Bytes {
+         match self {
+@@ -1063,6 +1085,8 @@ impl Connection {
+         expected: BodyExpectation,
+         replied: impl FnOnce(),
+     ) -> Result<Body, Error> {
++        let geometry = expected;
++        let strict = progress.is_some_and(|p| p.strict);
+         let requested = self.take_pending()?;
+         self.timing = Timing::default();
+         let code = self.read_status().await?;
+@@ -1080,7 +1104,7 @@ impl Connection {
+             code => return Err(self.unexpected(code)),
+         }
+ 
+-        let (file_size, part, total, name) = loop {
++        let (file_size, part, total, name, line) = loop {
+             self.read_line().await?;
+             if is_terminator(&self.line) {
+                 return Err(Error::Yenc("missing =ybegin"));
+@@ -1091,6 +1115,7 @@ impl Connection {
+                     field::<u32>(&self.line, b"part"),
+                     field::<u32>(&self.line, b"total"),
+                     name_crc(&self.line),
++                    field::<usize>(&self.line, b"line"),
+                 );
+             }
+         };
+@@ -1144,6 +1169,7 @@ impl Connection {
+         let (mut len, mut sent) = (0, 0);
+         let mut state = DecoderState::default();
+         let mut crc = 0;
++        let mut lines = Lines::new(line);
+         // A misplaced article found mid-data: decoded to its end and discarded, so the
+         // connection stays in step without draining from inside an encoded line.
+         let mut wrong = false;
+@@ -1179,10 +1205,29 @@ impl Connection {
+                 len = data.len();
+                 (used, end)
+             });
++            let broken = strict && !wrong && (lines.scan(&buf[..used]).is_err() || len > expected);
+             self.timing.decode += started.elapsed();
+             self.stream.consume(used);
++            if broken {
++                sink.break_off(progress);
++                return self.fail_drained(BROKEN).await;
++            }
++            // A strict reader's bytes stream only from the exact article its layout names;
++            // any other copy fails, so the next provider's is tried.
++            let admitted = !strict
++                || geometry.admits_stream(
++                    expect,
++                    file_size,
++                    part,
++                    name,
++                    ranged.then_some((offset, expected)),
++                );
++            if checked && !wrong && !admitted {
++                return self.fail_drained(MISMATCH).await;
++            }
+             if !wrong
+                 && !misplaced(offset, expected)
++                && admitted
+                 && let Some(progress) = progress
+                 && len > sent
+                 && progress.wanted.load(Ordering::Relaxed)
+@@ -1210,6 +1255,7 @@ impl Connection {
+                     // Rest of a `=y…` line; data resumes at a line start.
+                     self.read_line().await?;
+                     state = DecoderState::default();
++                    lines.control();
+                     if wrong {
+                         if self.line.starts_with(b"end") {
+                             self.drain().await?;
+@@ -1238,6 +1284,10 @@ impl Connection {
+                     } else if self.line.starts_with(b"end") {
+                         let key: &[u8] = if part.is_some() { b"pcrc32" } else { b"crc32" };
+                         let posted = crc_field(&self.line, key);
++                        // Strict geometry is exact, so any other length fails too.
++                        if strict && (posted.is_some_and(|p| p != crc) || len != expected) {
++                            sink.break_off(progress);
++                        }
+                         self.drain().await?;
+                         if !checked && wrong_offset(offset) {
+                             return Err(placement(offset, expected, None));
+diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
+index 5bd976ab..f6c810ee 100644
+--- a/crates/nntp/src/lib.rs
++++ b/crates/nntp/src/lib.rs
+@@ -8,6 +8,7 @@ mod client;
+ mod connection;
+ mod downloads;
+ mod keep_warm;
++mod lines;
+ mod missing;
+ mod pace;
+ pub mod patch;
+diff --git a/crates/nntp/src/lines.rs b/crates/nntp/src/lines.rs
+new file mode 100644
+index 00000000..5f00852e
+--- /dev/null
++++ b/crates/nntp/src/lines.rs
+@@ -0,0 +1,165 @@
++//! Structural checks on a streaming yEnc body's raw lines, so a damaged copy stops
++//! being served before its CRC can be checked at `=yend`.
++
++use crate::Error;
++
++pub(crate) const BROKEN: Error = Error::Yenc("article breaks yEnc line structure");
++
++/// Raw data lines of one article, fed in the chunks the decoder consumed. Lines are
++/// `line=` characters, or one more when an escape pair crosses that length; only a
++/// line before `=yend` or the terminator may be shorter, by more than one.
++pub(crate) struct Lines {
++    line: Option<usize>,
++    /// Raw bytes on the current line, the stuffed dot included.
++    raw: usize,
++    /// Characters on the current line, the stuffed dot excluded.
++    col: usize,
++    lead: u8,
++    /// The last character opened an escape pair.
++    escape: bool,
++    cr: bool,
++    /// The previous line was short, so this one must be a control line or the terminator.
++    short: bool,
++}
++
++impl Lines {
++    pub(crate) const fn new(line: Option<usize>) -> Self {
++        Self {
++            line,
++            raw: 0,
++            col: 0,
++            lead: 0,
++            escape: false,
++            cr: false,
++            short: false,
++        }
++    }
++
++    /// After a `=y` control line, data resumes at a line start.
++    pub(crate) const fn control(&mut self) {
++        *self = Self::new(self.line);
++    }
++
++    pub(crate) fn scan(&mut self, raw: &[u8]) -> Result<(), Error> {
++        for &byte in raw {
++            if self.cr {
++                self.cr = false;
++                if byte != b'\n' {
++                    return Err(BROKEN);
++                }
++                self.end_line()?;
++                continue;
++            }
++            match byte {
++                b'\r' => self.cr = true,
++                b'\n' => self.end_line()?,
++                0 => return Err(BROKEN),
++                byte => self.char(byte)?,
++            }
++        }
++        Ok(())
++    }
++
++    fn char(&mut self, byte: u8) -> Result<(), Error> {
++        let raw = self.raw;
++        self.raw += 1;
++        if raw == 0 {
++            self.lead = byte;
++            if self.short && byte != b'=' && byte != b'.' {
++                return Err(BROKEN);
++            }
++        } else if raw == 1 {
++            if self.short && !(self.lead == b'=' && byte == b'y') {
++                return Err(BROKEN);
++            }
++            if self.lead == b'.' && byte == b'.' {
++                return Ok(());
++            }
++        }
++        if let Some(line) = self.line
++            && (self.col > line || (self.col == line && !self.escape))
++        {
++            return Err(BROKEN);
++        }
++        self.col += 1;
++        self.escape = !self.escape && byte == b'=';
++        Ok(())
++    }
++
++    fn end_line(&mut self) -> Result<(), Error> {
++        let terminator = self.raw == 1 && self.lead == b'.';
++        if self.short && !terminator {
++            return Err(BROKEN);
++        }
++        self.short = self.line.is_some_and(|line| self.col + 1 < line);
++        (self.raw, self.col, self.escape) = (0, 0, false);
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use infinidysk_yenc::encode;
++
++    fn stuffed(data: &[u8], line: u16) -> Vec<u8> {
++        let mut out = Vec::new();
++        let mut start = true;
++        for &b in &encode(data, line) {
++            if start && b == b'.' {
++                out.push(b'.');
++            }
++            out.push(b);
++            start = b == b'\n';
++        }
++        out.extend_from_slice(b"\r\n");
++        out
++    }
++
++    #[test]
++    fn real_encoder_output_passes_in_any_chunking() {
++        let critical: Vec<u8> = [0u8, 10, 13, 19, 214, 224, 227, 4]
++            .iter()
++            .copied()
++            .cycle()
++            .take(5000)
++            .collect();
++        let mixed: Vec<u8> = (0..20_000u32).map(|i| (i * 7919 % 251) as u8).collect();
++        for data in [critical, mixed] {
++            for line in [128u16, 64, 3] {
++                let wire = stuffed(&data, line);
++                for chunk in [1, 7, 4096] {
++                    let mut lines = Lines::new(Some(usize::from(line)));
++                    for part in wire.chunks(chunk) {
++                        lines.scan(part).unwrap();
++                    }
++                    lines.scan(b"=y").unwrap();
++                    lines.control();
++                    lines.scan(b".\r\n").unwrap();
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn damage_is_found_at_the_byte_that_shows_it() {
++        let wire = stuffed(&[7u8; 1000], 128);
++        let cases: [(&str, fn(&mut Vec<u8>)); 5] = [
++            ("nul", |w| w[300] = 0),
++            ("bare cr", |w| w[300] = b'\r'),
++            ("short line", |w| {
++                w.drain(200..203);
++            }),
++            ("long line", |w| {
++                w.splice(200..200, *b"xx");
++            }),
++            ("bare lf mid-line", |w| w[300] = b'\n'),
++        ];
++        for (case, damage) in cases {
++            let mut wire = wire.clone();
++            damage(&mut wire);
++            let mut lines = Lines::new(Some(128));
++            assert!(lines.scan(&wire).is_err(), "{case}");
++        }
++    }
++}
+diff --git a/crates/nntp/src/missing.rs b/crates/nntp/src/missing.rs
+index 5407983d..ed0928e9 100644
+--- a/crates/nntp/src/missing.rs
++++ b/crates/nntp/src/missing.rs
+@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+ const TTL: Duration = Duration::from_secs(300);
++/// The group for articles that must not stream; not a provider key.
++pub(crate) const UNSTREAMABLE: &str = "";
+ const MAX_ENTRIES: usize = 10_000;
+ 
+ #[derive(Default)]
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index cc55a1f1..832ab63e 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -15,6 +15,7 @@ use crate::client::{BodySink, Lane};
+ use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
+ use crate::downloads::{Downloads, Permit};
+ use crate::keep_warm::{KEEP_WARM_CONNECTIONS, KEEP_WARM_EVERY, KeepWarm};
++use crate::missing::{Missing, UNSTREAMABLE};
+ use crate::pace::{CacheTurns, Flight, Pace};
+ use crate::stages::{Assigned, ConnectTimes, LoadAtAssign, ReplyTimes, RequestTrace, StageClock};
+ use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
+@@ -422,6 +423,8 @@ pub(crate) struct Tag {
+     pub(crate) expected: crate::BodyExpectation,
+     /// Gets bodies whose caller left before they arrived.
+     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
++    /// Remembers an article whose streamed copy came damaged; see `Client::streams`.
++    pub(crate) unstreamable: Option<Arc<Missing>>,
+     /// Waits for a connection with nothing in flight rather than pipeline behind
+     /// another request: a hedge queued behind a slow article is as slow as it.
+     pub(crate) fresh: bool,
+@@ -444,6 +447,7 @@ impl Tag {
+         expect: None,
+         expected: crate::BodyExpectation::NONE,
+         sink: None,
++        unstreamable: None,
+         fresh: false,
+         remember: true,
+         lane: None,
+@@ -482,7 +486,18 @@ impl Request {
+             Ok(Some(body)) => u32::try_from(body.data.len()).unwrap_or(u32::MAX),
+             _ => 0,
+         };
++        // A strict reader may have been served part of a damaged copy, so the copy counts
++        // against the provider and its article stops streaming, even without its caller.
++        let damaged = self.tag.progress.as_ref().is_some_and(|p| p.strict)
++            && matches!(
++                result,
++                Err(Error::CrcMismatch { .. } | Error::Yenc(_) | Error::TooLarge)
++            );
++        if damaged && let Some(unstreamable) = &self.tag.unstreamable {
++            unstreamable.insert(UNSTREAMABLE, &self.message_id);
++        }
+         let ended = match &result {
++            Err(error) if damaged => outcome(error),
+             // The caller stopped waiting; the reply was drained anyway.
+             _ if reply.as_ref().is_none_or(oneshot::Sender::is_closed) => Outcome::Cancelled,
+             Ok(_) => Outcome::Retrieved,
+diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
+index 10db0187..ee06d0d2 100644
+--- a/crates/nntp/tests/client.rs
++++ b/crates/nntp/tests/client.rs
+@@ -687,6 +687,7 @@ async fn another_files_first_part_fails_over_before_any_byte_streams() {
+     let progress = Progress {
+         tx,
+         wanted: Arc::new(AtomicBool::new(true)),
++        strict: false,
+     };
+ 
+     let result = only_wrong
+@@ -854,6 +855,7 @@ async fn check_identity(chunks: Vec<Vec<u8>>, data: &[u8], right: Expect, wrong:
+     let progress = Progress {
+         tx,
+         wanted: Arc::new(AtomicBool::new(true)),
++        strict: false,
+     };
+     let fetch = |expect| {
+         client.body_with(
+@@ -1122,6 +1124,7 @@ async fn progress_shares_nothing_until_wanted_then_the_whole_buffer() {
+     let progress = Progress {
+         tx,
+         wanted: Arc::new(AtomicBool::new(false)),
++        strict: false,
+     };
+     let id = &corpus.articles[0].message_id;
+ 
+diff --git a/crates/nntp/tests/reply_id.rs b/crates/nntp/tests/reply_id.rs
+index eccd8454..1054e849 100644
+--- a/crates/nntp/tests/reply_id.rs
++++ b/crates/nntp/tests/reply_id.rs
+@@ -69,6 +69,7 @@ async fn a_body_naming_another_article_fails_before_any_byte_is_published() {
+     let progress = Progress {
+         tx,
+         wanted: Arc::new(AtomicBool::new(true)),
++        strict: false,
+     };
+     let mut replied = false;
+     let result = conn
+diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
+index 589e520b..cb857bb0 100644
+--- a/crates/stream/src/lib.rs
++++ b/crates/stream/src/lib.rs
+@@ -59,6 +59,11 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+ /// whole: streaming them too would hold a second copy of each body, outside the
+ /// budget, until it is read.
+ const STREAMED_FETCHES: usize = 2;
++/// Strict playback streams articles at least this large before their CRC is checked. At
++/// the 3.4 MB/s a provider connection gives at 210 ms RTT, the last byte of one this
++/// size lands about 0.45 s after the first, a third of the 1.5 s seek target; smaller
++/// ones (posters' usual 384-768 KB) keep the fully verified path, which meets it.
++const UNVERIFIED_FROM: u64 = 3 << 19;
+ /// Reader ids; `0` means none, so the first is 1.
+ static NEXT_READER: AtomicU64 = AtomicU64::new(1);
+ 
+@@ -372,6 +377,18 @@ struct Partial {
+ }
+ 
+ impl Partial {
++    /// A fetch's [`Progress`] and the reader's end of it.
++    fn streamed(wanted: bool, strict: bool) -> (Progress, Self) {
++        let wanted = Arc::new(AtomicBool::new(wanted));
++        let (tx, rx) = mpsc::unbounded_channel();
++        let progress = Progress {
++            tx,
++            wanted: Arc::clone(&wanted),
++            strict,
++        };
++        (progress, Self::new(rx, wanted))
++    }
++
+     fn new(rx: mpsc::UnboundedReceiver<Arc<Streamed>>, wanted: Arc<AtomicBool>) -> Self {
+         Self {
+             rx,
+@@ -401,12 +418,17 @@ impl Partial {
+     /// Bytes received so far that may be served, as last polled.
+     fn received(&self) -> usize {
+         // Bytes the reader has not taken came from a copy that may have failed.
+-        if self.stopped {
++        if self.stopped || self.body.as_ref().is_some_and(|body| body.is_broken()) {
+             return 0;
+         }
+         self.polled
+     }
+ 
++    /// The reader took bytes of a copy already known to be damaged.
++    fn failed(&self) -> bool {
++        !self.served.is_empty() && self.body.as_ref().is_some_and(|body| body.is_broken())
++    }
++
+     /// Records that the reader took `range` of the streamed bytes.
+     fn serve(&mut self, range: std::ops::Range<usize>) {
+         self.served.push(range);
+@@ -443,7 +465,8 @@ pub struct SegmentReader {
+     layout: Arc<Layout>,
+     prefetch: usize,
+     prewarm: bool,
+-    /// Fails instead of filling, padding or cutting, and serves bodies only once whole.
++    /// Fails instead of filling, padding or cutting, and serves bodies only once whole,
++    /// except large articles playback fetches itself (see [`UNVERIFIED_FROM`]).
+     strict: bool,
+     workload: Workload,
+     /// When the file was posted, in Unix seconds; see [`BodyExpectation::posted`].
+@@ -453,6 +476,8 @@ pub struct SegmentReader {
+     cache: Option<Arc<Cache>>,
+     /// Segments from here on are fetched only when read: the caller's range ends before.
+     end: usize,
++    /// Byte offset where the caller's range ends.
++    range_end: u64,
+     /// The caller's range ends before the file does, so it is read whole: the window
+     /// opens fully at once.
+     bounded: bool,
+@@ -498,6 +523,7 @@ pub struct SegmentReader {
+ impl SegmentReader {
+     pub fn new(client: Arc<Client>, layout: Arc<Layout>, prefetch: usize) -> Self {
+         let end = layout.segments.len();
++        let range_end = layout.len();
+         let prefetch = prefetch.max(1);
+         let initial = client
+             .max_connections()
+@@ -516,6 +542,7 @@ impl SegmentReader {
+             budget: None,
+             cache: None,
+             end,
++            range_end,
+             bounded: false,
+             acquired: None,
+             pos: 0,
+@@ -617,9 +644,23 @@ impl SegmentReader {
+         self
+     }
+ 
++    /// Whether segment `index`'s bytes may be served as they arrive. A strict read
++    /// allows it only for playback's own fetch of a large article whose geometry the
++    /// import measured, so its headers can be checked first.
++    fn streams(&self, index: usize) -> bool {
++        let segment = &self.layout.segments[index];
++        !self.strict
++            || (self.workload == Workload::Stream
++                && segment.size >= UNVERIFIED_FROM
++                && segment.trusted
++                && segment.expect.is_some_and(|e| e.min_len == e.max_len)
++                && self.client.streams(&segment.message_id))
++    }
++
+     /// Limits read-ahead to bytes before `end`, where the caller's range stops. Reads
+     /// past it still work, one segment at a time.
+     pub fn set_end(&mut self, end: u64) {
++        self.range_end = end;
+         self.bounded = end < self.layout.len();
+         self.end = match end.min(self.layout.len()) {
+             0 => 0,
+@@ -894,17 +935,12 @@ impl SegmentReader {
+             let probe = self.probe(index, wait.clone(), false);
+             probe.step(Step::Queued);
+             // Bodies stream in once armed below, so a segment is readable before it
+-            // fully arrives; strict reads never stream.
+-            let (progress, partial) = if strict {
+-                (None, None)
++            // fully arrives.
++            let (progress, partial) = if self.streams(index) {
++                let (progress, partial) = Partial::streamed(false, strict);
++                (Some(progress), Some(partial))
+             } else {
+-                let wanted = Arc::new(AtomicBool::new(false));
+-                let (tx, rx) = mpsc::unbounded_channel();
+-                let progress = Progress {
+-                    tx,
+-                    wanted: Arc::clone(&wanted),
+-                };
+-                (Some(progress), Some(Partial::new(rx, wanted)))
++                (None, None)
+             };
+             self.pending.push_back(Fetch {
+                 task: tokio::spawn(async move {
+@@ -992,8 +1028,8 @@ impl SegmentReader {
+             })
+     }
+ 
+-    /// Replaces the head fetch with a new one that skips the budget and, unless strict,
+-    /// streams in, as a fetch the reader waits on may.
++    /// Replaces the head fetch with a new one that skips the budget and streams in where
++    /// [`streams`](Self::streams) allows, as a fetch the reader waits on may.
+     fn refetch_head(&mut self) {
+         let (client, layout, cache, hole, index, workload, strict, posted) = (
+             Arc::clone(&self.client),
+@@ -1008,16 +1044,11 @@ impl SegmentReader {
+         let wait = Some(Arc::new(Wait::default()));
+         let probe = self.probe(index, wait.clone(), false);
+         probe.step(Step::Queued);
+-        let (progress, partial) = if strict {
+-            (None, None)
++        let (progress, partial) = if self.streams(index) {
++            let (progress, partial) = Partial::streamed(true, strict);
++            (Some(progress), Some(partial))
+         } else {
+-            let wanted = Arc::new(AtomicBool::new(true));
+-            let (tx, rx) = mpsc::unbounded_channel();
+-            let progress = Progress {
+-                tx,
+-                wanted: Arc::clone(&wanted),
+-            };
+-            (Some(progress), Some(Partial::new(rx, wanted)))
++            (None, None)
+         };
+         let task = tokio::spawn(async move {
+             probe.step(Step::Bypassed);
+@@ -1224,6 +1255,17 @@ impl SegmentReader {
+                         }
+                         return Poll::Ready(Ok(()));
+                     }
++                    if self
++                        .pending
++                        .front()
++                        .and_then(|f| f.partial.as_ref())
++                        .is_some_and(Partial::failed)
++                    {
++                        return Poll::Ready(Err(io::Error::new(
++                            io::ErrorKind::InvalidData,
++                            "a streamed copy of the segment is damaged",
++                        )));
++                    }
+                     if self.trace.is_some() && self.waiting.is_none_or(|(at, _)| at != index) {
+                         // Sampled first so the summary finds it at or before the stall.
+                         self.sampled = None;
+@@ -1304,8 +1346,14 @@ impl SegmentReader {
+         let offset = usize::try_from(self.pos - self.layout.start(index))
+             .expect("offset lies within a segment held in memory");
+         // The last byte waits for the whole article, so the reader cannot finish a
+-        // segment whose copy may still fail and be replaced.
+-        let available = received.min(size.saturating_sub(1));
++        // segment whose copy may still fail and be replaced. A strict read also keeps
++        // back the last byte of the caller's range, so the range cannot end unverified.
++        let start = self.layout.start(index);
++        let limit = match usize::try_from(self.range_end.saturating_sub(start)) {
++            Ok(range) if self.strict && range > offset => size.min(range),
++            _ => size,
++        };
++        let available = received.min(limit.saturating_sub(1));
+         let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
+             return false;
+         };
+diff --git a/crates/stream/tests/unverified.rs b/crates/stream/tests/unverified.rs
+new file mode 100644
+index 00000000..af24b66a
+--- /dev/null
++++ b/crates/stream/tests/unverified.rs
+@@ -0,0 +1,178 @@
++#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
++
++use std::io::SeekFrom;
++use std::sync::Arc;
++use std::time::Duration;
++
++use infinidysk_nntp::{
++    BodyExpectation, Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode,
++    Workload,
++};
++use infinidysk_stream::{Layout, Segment, SegmentReader};
++use infinidysk_testkit::{Corpus, LoopbackServer};
++use tokio::io::{AsyncReadExt, AsyncSeekExt};
++
++const SIZE: usize = 2 << 20;
++
++#[tokio::test]
++async fn only_playback_reads_a_large_article_before_it_is_verified() {
++    let corpus = Corpus::generate(1025, 3, SIZE);
++    let target = &corpus.articles[1];
++    for workload in Workload::ALL {
++        let server = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        let (_, release) = server.hold_article_after(&target.message_id, target.wire.len() / 2);
++        let mut reader = SegmentReader::new(client(&server), measured(&corpus), 2)
++            .with_workload(workload)
++            .strict(true);
++        reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
++
++        let mut head = vec![0; 64 * 1024];
++        let early = tokio::time::timeout(
++            Duration::from_millis(if workload == Workload::Stream {
++                3000
++            } else {
++                400
++            }),
++            reader.read_exact(&mut head),
++        )
++        .await;
++        assert_eq!(early.is_ok(), workload == Workload::Stream, "{workload:?}");
++        release.send(()).unwrap();
++        if early.is_err() {
++            reader.read_exact(&mut head).await.unwrap();
++        }
++        assert_eq!(head, corpus.data[SIZE..SIZE + head.len()], "{workload:?}");
++    }
++}
++
++#[tokio::test]
++async fn a_streamed_article_keeps_its_last_byte_and_the_range_end_until_verified() {
++    let corpus = Corpus::generate(1025, 3, SIZE);
++    let target = &corpus.articles[1];
++    let range_end = SIZE + SIZE / 2;
++    for (end, held) in [
++        (corpus.data.len(), 2 * SIZE - 1),
++        (range_end, range_end - 1),
++    ] {
++        let server = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        let (_, release) = server.hold_article_after(&target.message_id, target.wire.len() - 40);
++        let mut reader = SegmentReader::new(client(&server), measured(&corpus), 2)
++            .with_workload(Workload::Stream)
++            .strict(true);
++        reader.set_end(end as u64);
++        reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
++
++        let mut got = vec![0; held - SIZE];
++        reader.read_exact(&mut got).await.unwrap();
++        let last = tokio::time::timeout(Duration::from_millis(400), reader.read(&mut [0; 1])).await;
++        assert!(last.is_err(), "the byte before {end} waits for the CRC");
++        release.send(()).unwrap();
++        let mut byte = [0; 1];
++        reader.read_exact(&mut byte).await.unwrap();
++        assert_eq!(byte[0], corpus.data[held]);
++    }
++}
++
++#[tokio::test]
++async fn a_copy_whose_headers_name_another_file_never_streams_and_fails() {
++    let corpus = Corpus::generate(1025, 3, SIZE);
++    let target = &corpus.articles[1];
++    let server = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    let (_, release) = server.hold_article_after(&target.message_id, target.wire.len() / 2);
++    let mut reader = SegmentReader::new(client(&server), named(&corpus, Some(0xDEAD_BEEF)), 2)
++        .with_workload(Workload::Stream)
++        .strict(true);
++    reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
++
++    let mut head = vec![0; 64 * 1024];
++    let early =
++        tokio::time::timeout(Duration::from_millis(400), reader.read_exact(&mut head)).await;
++    assert!(early.is_err(), "no byte of the copy streams");
++    release.send(()).unwrap();
++    let read = reader.read_exact(&mut head).await;
++    assert!(read.is_err(), "the only provider's copy is refused: {read:?}");
++}
++
++#[tokio::test]
++async fn a_copy_that_fails_after_streaming_stops_its_article_streaming() {
++    let corpus = Corpus::generate(1025, 3, SIZE);
++    let mut articles = corpus.articles.clone();
++    let id = articles[1].message_id.clone();
++    // One data byte changed in the middle: the lines keep their structure, the CRC fails.
++    let wire = &mut articles[1].wire;
++    let at = wire.len() / 2
++        + wire[wire.len() / 2..]
++            .iter()
++            .position(u8::is_ascii_alphabetic)
++            .unwrap();
++    wire[at] = if wire[at] == b'a' { b'b' } else { b'a' };
++    for strict in [false, true] {
++        let server = LoopbackServer::start(articles.clone()).await.unwrap();
++        let client = client(&server);
++        let mut reader = SegmentReader::new(Arc::clone(&client), measured(&corpus), 2)
++            .with_workload(Workload::Stream)
++            .strict(strict);
++        reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
++        let mut rest = vec![0; SIZE];
++        let _ = reader.read_exact(&mut rest).await;
++        assert_eq!(client.streams(&id), !strict, "strict={strict}");
++    }
++}
++
++fn client(server: &LoopbackServer) -> Arc<Client> {
++    // One connection: a hedge needs another, and would fetch the held article whole.
++    let config = PoolConfig {
++        max_connections: 1,
++        pipeline_depth: 4,
++        idle_timeout: Duration::from_secs(5),
++        min_connections: 0,
++    };
++    let endpoint = Endpoint::new(
++        "127.0.0.1",
++        server.addr().port(),
++        TlsMode::Plain,
++        None,
++        Duration::from_secs(5),
++    )
++    .unwrap();
++    Arc::new(Client::new([Provider {
++        pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
++        key: "p0".to_owned(),
++        name: String::new(),
++        priority: 0,
++        backbone: None,
++    }]))
++}
++
++/// The corpus's layout with the geometry an import measures.
++fn measured(corpus: &Corpus) -> Arc<Layout> {
++    named(corpus, None)
++}
++
++/// [`measured`], expecting the posted file's `=ybegin name=` to have CRC `name_crc`.
++fn named(corpus: &Corpus, name_crc: Option<u32>) -> Arc<Layout> {
++    Arc::new(Layout::new(
++        corpus
++            .articles
++            .iter()
++            .enumerate()
++            .map(|(i, a)| Segment {
++                message_id: a.message_id.clone(),
++                size: SIZE as u64,
++                expect: Some(Expect::exact((i * SIZE) as u64, SIZE as u32)),
++                trusted: true,
++                expected: BodyExpectation {
++                    file_size: Some(corpus.data.len() as u64),
++                    name_crc,
++                    ..BodyExpectation::NONE
++                },
++            })
++            .collect(),
++    ))
++}
+diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
+index b229fb94..d27b5951 100644
+--- a/crates/vfs/src/reader.rs
++++ b/crates/vfs/src/reader.rs
+@@ -233,11 +233,18 @@ fn append_layout(
+     source: Option<(BlobId, i64)>,
+ ) -> Result<(), Error> {
+     let expects = Expect::for_run(segments, at, data);
+-    let expected = BodyExpectation {
+-        file_size: (segments.sizes_trusted && whole).then(|| segments.posted_size()),
+-        ..BodyExpectation::NONE
+-    };
++    let file_size = (segments.sizes_trusted && whole).then(|| segments.posted_size());
++    let part_size = part_size(segments);
+     for (s, expect) in segments.items.iter().zip(expects) {
++        let expected = BodyExpectation {
++            file_size,
++            name_crc: segments.name_crc,
++            // Equal-sized parts give each one's number, counted from the posted file's start.
++            layout_part: part_size
++                .filter(|&size| whole && at.is_multiple_of(size))
++                .and_then(|size| u32::try_from(at / size + 1).ok()),
++            ..BodyExpectation::NONE
++        };
+         let end = at
+             .checked_add(u64::from(s.size))
+             .ok_or(Error::Corrupt("segment range overflow"))?;
+@@ -259,6 +266,14 @@ fn append_layout(
+     Ok(())
+ }
+ 
++/// The size every part but the last was posted at, when trusted sizes show one.
++fn part_size(segments: &Segments) -> Option<u64> {
++    let (last, rest) = segments.items.split_last()?;
++    let size = rest.first()?.size;
++    (segments.sizes_trusted && size > 0 && last.size <= size && rest.iter().all(|s| s.size == size))
++        .then_some(u64::from(size))
++}
++
+ impl Reader {
+     /// Fills unavailable segments of the file `name` with its container's filler.
+     #[must_use]

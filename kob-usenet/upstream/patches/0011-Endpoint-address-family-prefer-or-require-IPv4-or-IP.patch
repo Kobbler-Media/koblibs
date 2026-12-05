@@ -1,25 +1,25 @@
-From 926c43de86a1abc90701ee9397f4cd94b6b038d7 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 00:34:36 +1100
-Subject: [PATCH 11/13] Endpoint address family: prefer or require IPv4 or IPv6
+Subject: [PATCH 11/51] Endpoint address family: prefer or require IPv4 or IPv6
 
 Endpoint::with_family(Family) filters and orders the resolved addresses before
 connect_addresses tries them: Any (resolver order), PreferV4, PreferV6 (one
 family first, the resolver's order kept within each), V4Only and V6Only. A
 required family with no address fails the connect.
 ---
- crates/nntp/src/connection.rs | 95 +++++++++++++++++++++++++++++++++--
+ crates/nntp/src/connection.rs | 93 +++++++++++++++++++++++++++++++++++
  crates/nntp/src/lib.rs        |  4 +-
- 2 files changed, 95 insertions(+), 4 deletions(-)
+ 2 files changed, 95 insertions(+), 2 deletions(-)
 
 diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
-index 65ba1b34..89bb59fb 100644
+index 896a1d95..dbcf25bc 100644
 --- a/crates/nntp/src/connection.rs
 +++ b/crates/nntp/src/connection.rs
-@@ -269,6 +269,37 @@ pub struct Endpoint {
-     timeout: Duration,
+@@ -407,6 +407,37 @@ pub struct Endpoint {
      usage: Option<Arc<Usage>>,
      bandwidth: Option<Arc<Bandwidth>>,
+     pub(crate) route: ProviderRoute,
 +    family: Family,
 +}
 +
@@ -53,8 +53,8 @@ index 65ba1b34..89bb59fb 100644
 +    }
  }
  
- #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-@@ -304,6 +335,13 @@ impl Endpoint {
+ /// The route used to dial providers. Clones share its lifetime across provider edits.
+@@ -495,6 +526,13 @@ impl Endpoint {
          self
      }
  
@@ -68,30 +68,28 @@ index 65ba1b34..89bb59fb 100644
      /// Holds reads on connections from this endpoint to `bandwidth`'s limit.
      #[must_use]
      pub fn with_bandwidth(mut self, bandwidth: Arc<Bandwidth>) -> Self {
-@@ -338,6 +376,7 @@ impl Endpoint {
-             timeout,
+@@ -530,6 +568,7 @@ impl Endpoint {
              usage: None,
              bandwidth: None,
+             route: ProviderRoute::default(),
 +            family: Family::Any,
          })
      }
  }
-@@ -407,9 +446,11 @@ impl Connection {
-     ) -> Result<Self, Error> {
-         let timeout_after = endpoint.timeout;
-         let started = Instant::now();
--        let addrs = resolve::PROVIDERS
--            .resolve(&endpoint.host, endpoint.port, resolve::system)
--            .await?;
-+        let addrs = endpoint.family.order(
-+            resolve::PROVIDERS
-+                .resolve(&endpoint.host, endpoint.port, resolve::system)
-+                .await?,
-+        );
+@@ -701,6 +740,12 @@ impl Connection {
+             |proxy| (proxy.host(), proxy.port(), &resolve::PROXIES),
+         );
+         let addrs = lookups.resolve(hop, hop_port, resolve::system).await?;
++        // The family picks among the provider's own addresses; a proxy's stay as resolved.
++        let addrs = if endpoint.proxy().is_some() {
++            addrs
++        } else {
++            endpoint.family.order(addrs)
++        };
          let resolved = Instant::now();
          *stage = Stage::Tcp;
-         let tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
-@@ -967,6 +1008,54 @@ mod tests {
+         let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
+@@ -1413,6 +1458,54 @@ mod tests {
          assert_eq!(tcp.peer_addr().unwrap(), good);
      }
  
@@ -147,17 +145,17 @@ index 65ba1b34..89bb59fb 100644
      async fn login_preserves_bandwidth_debt_until_the_limiter_is_attached() {
          let server = LoopbackServer::start(Vec::new()).await.unwrap();
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
-index 45bfe54b..c4fce282 100644
+index 9665ef8b..0b088e17 100644
 --- a/crates/nntp/src/lib.rs
 +++ b/crates/nntp/src/lib.rs
-@@ -24,7 +24,9 @@ use bytes::Bytes;
- pub use article::{Body, BodyExpectation, MAX_DECODED_LEN};
+@@ -26,8 +26,8 @@ pub use article::{Body, BodyExpectation, Expect, MAX_DECODED_LEN, Placement};
  pub use bandwidth::Bandwidth;
- pub use client::{BodySink, Client, Lane, Lease, Provider};
--pub use connection::{Connection, ConnectionStats, Endpoint, Phase, Progress, Timing, TlsMode};
-+pub use connection::{
-+    Connection, ConnectionStats, Endpoint, Family, Phase, Progress, Timing, TlsMode,
-+};
+ pub use client::{BodySink, Client, Lane, Lease, Provider, RepairKey, RepairLookup};
+ pub use connection::{
+-    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
+-    TlsMode,
++    Connection, ConnectionStats, Endpoint, Family, Phase, Progress, ProviderRoute, Streamed,
++    Timing, TlsMode,
+ };
  pub use downloads::Downloads;
  pub use pool::{Pool, PoolConfig};
- pub use stats::{LATENCY_BUCKETS, ProviderStats, Rescue, Workload, WorkloadStats};

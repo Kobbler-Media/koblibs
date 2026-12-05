@@ -1,7 +1,7 @@
-From dee7de5e1cc80753c62043218f952147174e4ff1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 00:12:54 +1100
-Subject: [PATCH 08/13] Import takes part 1 from a provider whose copy matches
+Subject: [PATCH 08/51] Import takes part 1 from a provider whose copy matches
 
 The first-part fetch only checked offset 0, so another file's first article
 (#1915) or a short one on the primary failed the import ("the NZB lacks
@@ -15,49 +15,49 @@ single-part =ybegin size) announces now fails as truncated, like one cut off
 before =yend, instead of being served short. body_unremembered takes a
 BodyExpectation.
 ---
- crates/nntp/src/client.rs     |  4 +--
- crates/nntp/src/connection.rs | 14 +++++++---
- crates/queue/src/import.rs    | 48 ++++++++++++++++++++++++++++++-----
- 3 files changed, 54 insertions(+), 12 deletions(-)
+ crates/nntp/src/client.rs           |  2 ++
+ crates/nntp/src/connection.rs       | 14 ++++++++---
+ crates/queue/src/import.rs          | 26 +++++++++++++++++----
+ crates/queue/src/import/articles.rs | 36 +++++++++++++++++++++++------
+ 4 files changed, 64 insertions(+), 14 deletions(-)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 76794da6..ccc5e663 100644
+index 22dbacdf..574d6ebc 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
-@@ -467,12 +467,12 @@ impl Client {
-         message_id: &str,
+@@ -688,11 +688,13 @@ impl Client {
          workload: Workload,
          probe: Option<&Probe>,
--        begin: Option<u64>,
+         expect: Option<Expect>,
 +        expected: BodyExpectation,
      ) -> Result<Body, Error> {
          let tag = Tag {
              workload,
              probe: probe.cloned(),
--            expected: BodyExpectation::at(begin),
+             expect,
 +            expected,
              remember: false,
              ..Tag::UNTRACKED
          };
 diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
-index f274d5cf..65ba1b34 100644
+index ec40116e..896a1d95 100644
 --- a/crates/nntp/src/connection.rs
 +++ b/crates/nntp/src/connection.rs
-@@ -31,6 +31,7 @@ const MAX_MESSAGE_ID_LEN: usize = 250;
+@@ -37,6 +37,7 @@ const MAX_MESSAGE_ID_LEN: usize = 250;
  const MAX_REPLY_LEN: usize = 120;
  /// Extra decode capacity so `\r\n=yend` is reached without growing the body buffer.
  const DECODE_SLACK: usize = 64;
 +const SHORT: Error = Error::Yenc("article ended before its announced size");
- const OTHER_PART: Error = Error::Yenc("article is another part of the file");
  /// Longest TCP connect to an address with another one after it; also at most half the
  /// time left, so a silent address cannot use up the connect deadline.
-@@ -621,13 +622,15 @@ impl Connection {
-         let other_part = |offset: u64| begin.is_some_and(|begin| begin != offset);
+ const ADDRESS_WAIT: Duration = Duration::from_secs(5);
+@@ -896,13 +897,15 @@ impl Connection {
+         };
          let mut offset = 0;
          let mut expected = usize::try_from(file_size).unwrap_or(usize::MAX);
 +        // `expected` is this article's own length: from `=ypart`, or a single-part size.
 +        let mut ranged = part.is_none();
-         // Whether the offset was checked against `begin`; a `=ypart` line split across
+         // Whether the placement was checked against `expect`; a `=ypart` line split across
          // reads is only seen by the decoder, so the check waits for it or the first byte.
          let mut checked = false;
          if self.fill().await?.starts_with(b"=ypart ") {
@@ -67,86 +67,122 @@ index f274d5cf..65ba1b34 100644
 +                Some((begin, len)) => (offset, expected, ranged) = (begin, len, true),
                  None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
              }
-             if other_part(offset) {
-@@ -680,7 +683,7 @@ impl Connection {
+             if wrong_offset(offset) {
+@@ -967,7 +970,7 @@ impl Connection {
                      }
                      // Without `=yend`, only the length shows the article is whole.
-                     if data.len() < expected {
+                     if len < expected {
 -                        return Err(Error::Yenc("article ended before its announced size"));
 +                        return Err(SHORT);
                      }
-                     break;
-                 }
-@@ -699,7 +702,7 @@ impl Connection {
-                                 return self.fail_drained(OTHER_PART).await;
+                     if misplaced(offset, len) {
+                         return Err(placement(offset, expected, Some(len)));
+@@ -989,7 +992,7 @@ impl Connection {
+                                 return self.fail_drained(placement(begin, len, None)).await;
                              }
                              Some((begin, len)) => {
 -                                (offset, expected) = (begin, len);
 +                                (offset, expected, ranged) = (begin, len, true);
                                  let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
-                                 if data.is_empty() && data.capacity() > fits {
-                                     data = Vec::with_capacity(fits);
-@@ -726,6 +729,11 @@ impl Connection {
+                                 sink.with(|data| {
+                                     if data.is_empty() && data.capacity() > fits {
+@@ -1018,6 +1021,11 @@ impl Connection {
                                  actual: crc,
                              });
                          }
 +                        // A CRC over fewer bytes than `=ypart` (or `=ybegin size`)
 +                        // announces still leaves the rest of the range unposted.
-+                        if ranged && data.len() < expected {
++                        if ranged && len < expected {
 +                            return Err(SHORT);
 +                        }
-                         break;
-                     }
-                 }
+                         // SABnzbd keeps an article whose decoded length differs from its
+                         // headers; only a caller's layout makes that length wrong.
+                         if misplaced(offset, len) {
 diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
-index 74b5191e..8a9fb504 100644
+index 994536d6..30cdb6b5 100644
 --- a/crates/queue/src/import.rs
 +++ b/crates/queue/src/import.rs
-@@ -20,7 +20,7 @@ use infinidysk_core::{
-     ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments, media,
+@@ -19,7 +19,7 @@ use infinidysk_core::{
+     BlobId, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, media, repair::Omitted,
  };
  use infinidysk_db::FirstCheck;
--use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Workload};
-+use infinidysk_nntp::{ArticleFuture, Articles, Body, BodyExpectation, Client, Workload};
+-use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
++use infinidysk_nntp::{ArticleFuture, Articles, Body, BodyExpectation, Client, Expect, Workload};
  use tokio::sync::Semaphore;
- use tokio::task::JoinSet;
  
-@@ -454,7 +454,21 @@ async fn plan(
-     job.progress.plan(Step::Headers, nzb.files.len() + rest);
+ use crate::names::{self, Kind};
+@@ -36,7 +36,7 @@ mod progress;
+ mod volume;
+ 
+ use archive::{expand, rar_set, sevenzip_set};
+-use articles::{fetch, join_all};
++use articles::{Fetched, fetch, fetch_expecting, join_all};
+ use check::{check_articles, media_outputs, ready, verify};
+ use layout::layout;
+ use outputs::{filter, name, require};
+@@ -617,7 +617,13 @@ impl Articles for Job {
+                 }
+                 let body = if self.inspected() {
+                     self.client
+-                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
++                        .body_unremembered(
++                            id,
++                            Workload::Queue,
++                            Some(&probe),
++                            expect,
++                            BodyExpectation::NONE,
++                        )
+                         .await?
+                 } else {
+                     self.client
+@@ -706,8 +712,20 @@ async fn plan(
+     job.step(Step::Headers, nzb.files.len() + rest);
      let firsts = join_all(nzb.files.iter().map(|f| {
-         let (job, id) = (Arc::clone(job), f.segments[0].id.clone());
--        async move { fetch(&job, &id, Some(0)).await }
+         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
 +        let first = BodyExpectation {
 +            part: Some(1),
-+            total: u32::try_from(f.segments.len()).ok(),
++            total: u32::try_from(n).ok(),
 +            ..BodyExpectation::at(Some(0))
 +        };
-+        async move {
+         async move {
+-            let body = fetch(&job, &id, Some(0)).await?;
 +            // Another file's first part (#1915) fails over to a provider holding this
 +            // one. An NZB listing more or fewer segments than the post's `total` has no
 +            // copy that matches; it takes any first part, as before.
-+            match fetch_expecting(&job, &id, first).await? {
-+                Fetched::Body(body) => Ok(Some(body)),
-+                Fetched::Missing => Ok(None),
-+                Fetched::Corrupt => fetch(&job, &id, Some(0)).await,
-+            }
-+        }
++            let body = match fetch_expecting(&job, &id, Some(Expect::at(0)), first).await? {
++                Fetched::Body(body) => Some(body),
++                Fetched::Missing => None,
++                Fetched::Corrupt => fetch(&job, &id, Some(0)).await?,
++            };
+             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
+         }
      }))
-     .await
-     .into_iter()
-@@ -810,6 +824,24 @@ where
+diff --git a/crates/queue/src/import/articles.rs b/crates/queue/src/import/articles.rs
+index d91437fd..78da6593 100644
+--- a/crates/queue/src/import/articles.rs
++++ b/crates/queue/src/import/articles.rs
+@@ -4,7 +4,7 @@
+ 
+ use std::future::Future;
+ 
+-use infinidysk_nntp::{Body, Expect, Workload};
++use infinidysk_nntp::{Body, BodyExpectation, Expect, Workload};
+ use tokio::task::JoinSet;
+ 
+ use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+@@ -52,19 +52,41 @@ where
  /// A body, or `None` when every provider lacks it or holds it corrupt. With `begin`, an
  /// article for another part of the posted file counts as corrupt.
- async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
+ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
 +    Ok(
-+        match fetch_expecting(job, id, BodyExpectation::at(begin)).await? {
++        match fetch_expecting(job, id, begin.map(Expect::at), BodyExpectation::NONE).await? {
 +            Fetched::Body(body) => Some(body),
 +            Fetched::Missing | Fetched::Corrupt => None,
 +        },
 +    )
 +}
 +
-+enum Fetched {
++pub(super) enum Fetched {
 +    Body(Body),
 +    /// Every provider lacks it.
 +    Missing,
@@ -154,26 +190,32 @@ index 74b5191e..8a9fb504 100644
 +    Corrupt,
 +}
 +
-+/// [`fetch`] of a body that must match `expected`; one that does not counts as corrupt.
-+async fn fetch_expecting(job: &Job, id: &str, expected: BodyExpectation) -> Result<Fetched, Error> {
++/// [`fetch`] of a body that must also match `expected`; one that does not counts as corrupt.
++pub(super) async fn fetch_expecting(
++    job: &Job,
++    id: &str,
++    expect: Option<Expect>,
++    expected: BodyExpectation,
++) -> Result<Fetched, Error> {
      use infinidysk_nntp::Error as E;
+-    let expect = begin.map(Expect::at);
      let (_slot, probe) = job.slot().await;
      // After the slot: only the requests in flight can pass the budget.
-@@ -817,11 +849,11 @@ async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>,
+     job.charge()?;
      job.progress.request();
      let body = if job.inspected() {
          job.client
--            .body_unremembered(id, Workload::Queue, Some(&probe), begin)
-+            .body_unremembered(id, Workload::Queue, Some(&probe), expected)
+-            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
++            .body_unremembered(id, Workload::Queue, Some(&probe), expect, expected)
              .await
      } else {
          job.client
--            .body_with(id, Workload::Queue, Some(&probe), None, begin)
-+            .body_expecting(id, Workload::Queue, Some(&probe), None, expected)
+-            .body_with(id, Workload::Queue, Some(&probe), None, expect)
++            .body_expecting(id, Workload::Queue, Some(&probe), None, expect, expected)
              .await
      };
      job.progress.answer();
-@@ -829,13 +861,15 @@ async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>,
+@@ -72,11 +94,11 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
      match body {
          Ok(body) => {
              job.received(body.data.len())?;
@@ -184,11 +226,15 @@ index 74b5191e..8a9fb504 100644
              job.missed(id);
 -            Ok(None)
 +            Ok(Fetched::Missing)
-+        }
-+        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => {
-+            Ok(Fetched::Corrupt)
          }
--        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => Ok(None),
+         Err(
+             E::CrcMismatch { .. }
+@@ -84,7 +106,7 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
+             | E::TooLarge
+             | E::InvalidArgument(_)
+             | E::Placement(_),
+-        ) => Ok(None),
++        ) => Ok(Fetched::Corrupt),
          Err(error) => Err(Error::Retry(error)),
      }
  }

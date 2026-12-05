@@ -1,7 +1,7 @@
-From bea79e4adf61031d98e05d680414efff86267992 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sun, 22 Nov 2026 22:19:34 +1100
-Subject: [PATCH 04/13] Lift A+G: foreground demand, spare-capacity warming,
+Subject: [PATCH 04/51] Lift A+G: foreground demand, spare-capacity warming,
  strict warming reads, waiting playback in load (fork 95a9d85a e05d42c6
  f7120c54 d853830e 7641c95a)
 
@@ -12,22 +12,22 @@ b2d799bf) without its pending-connect and warm_waiting logic. Wire credits,
 Metered refill fix and retained-cache warming are not lifted. Fork tests use
 LoopbackServer::hold_article instead of start_gated(_many).
 ---
- crates/nntp/src/client.rs     | 153 ++++++++++++++++++++++++++++++++--
+ crates/nntp/src/client.rs     | 154 ++++++++++++++++++++++++++++++++--
  crates/nntp/src/downloads.rs  |  10 +++
  crates/nntp/src/pool.rs       |  83 +++++++++++++++++-
  crates/nntp/src/stats.rs      |   4 +-
- crates/stream/src/lib.rs      |  78 +++++++++++++----
+ crates/stream/src/lib.rs      |  77 ++++++++++++++---
  crates/stream/tests/reader.rs |  95 +++++++++++++++++++--
- 6 files changed, 390 insertions(+), 33 deletions(-)
+ 6 files changed, 392 insertions(+), 31 deletions(-)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 5af74eab..c994195f 100644
+index 6ffa60c6..fc7c1582 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
-@@ -69,6 +69,18 @@ pub struct Client {
-     preempt: Arc<Mutex<Option<CancellationToken>>>,
-     /// Requests admitted and not yet finished.
-     admitted: Arc<AtomicUsize>,
+@@ -85,6 +85,18 @@ pub struct Client {
+     /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
+     /// still hold their slots, which the current budget does not count.
+     retired: Mutex<Vec<Weak<Downloads>>>,
 +    foreground: Arc<AtomicUsize>,
 +    warm_lane: Lane,
 +}
@@ -43,16 +43,16 @@ index 5af74eab..c994195f 100644
  }
  
  /// Exclusive use of the providers for a diagnostic: background requests wait at
-@@ -108,7 +120,7 @@ struct Entry {
+@@ -124,7 +136,7 @@ struct Entry {
  
  impl Entry {
      /// Request order: lower first.
 -    fn preference(&self) -> (u32, bool, bool, usize) {
 +    fn preference(&self, workload: Workload) -> (u32, bool, bool, usize) {
          // A due probe goes first on its level, or a peer serving every request
-         // keeps it from ever being sent.
-         let due = self.breaker.probe_due();
-@@ -116,7 +128,7 @@ impl Entry {
+         // keeps it from ever being sent. So does the probe after a refused login.
+         let due = self.breaker.probe_due() || self.provider.pool.probe_due();
+@@ -132,7 +144,7 @@ impl Entry {
              self.provider.priority,
              self.breaker.is_open() && !due,
              !due,
@@ -61,17 +61,17 @@ index 5af74eab..c994195f 100644
          )
      }
  }
-@@ -133,6 +145,8 @@ impl Client {
-             gate: Arc::default(),
+@@ -151,6 +163,8 @@ impl Client {
              preempt: Arc::default(),
              admitted: Arc::default(),
+             retired: Mutex::default(),
 +            foreground: Arc::default(),
 +            warm_lane: Lane::default(),
          };
          client.replace(providers);
          client
-@@ -270,10 +284,18 @@ impl Client {
-                 !entry.provider.pool.exhausted()
+@@ -409,10 +423,18 @@ impl Client {
+                     && !entry.provider.pool.blocked()
                      && (!entry.breaker.is_open() || entry.breaker.probe_due())
              })
 -            .min_by_key(|entry| entry.preference())
@@ -90,7 +90,7 @@ index 5af74eab..c994195f 100644
      /// Connection limit of the first priority level.
      #[must_use]
      pub fn max_connections(&self) -> usize {
-@@ -286,6 +308,36 @@ impl Client {
+@@ -425,6 +447,36 @@ impl Client {
              .sum()
      }
  
@@ -127,7 +127,7 @@ index 5af74eab..c994195f 100644
      fn snapshot(&self) -> Arc<[Entry]> {
          Arc::clone(
              &self
-@@ -587,20 +639,24 @@ impl Client {
+@@ -831,12 +883,17 @@ impl Client {
          &self,
          command: Command,
          message_id: &str,
@@ -141,21 +141,22 @@ index 5af74eab..c994195f 100644
              return Err(Error::NotFound);
          }
          validate_message_id(message_id)?;
-         let workload = base.workload;
-+        let _foreground = (workload == Workload::Stream).then(|| Load::acquire(&self.foreground));
-         let _admitted = self.admit(workload).await;
-         let providers = self.snapshot();
-         if providers.is_empty() {
-             return Err(Error::Unavailable);
++        let _foreground =
++            (base.workload == Workload::Stream).then(|| Load::acquire(&self.foreground));
+         let _admitted = self.admit(base.workload).await;
+         // A route change retires the pools under a request; it moves to the new ones once.
+         let mut providers = self.snapshot();
+@@ -871,7 +928,7 @@ impl Client {
          }
+         let mut retired = false;
          let mut order: Vec<_> = providers.iter().collect();
 -        order.sort_by_cached_key(|entry| entry.preference());
 +        order.sort_by_cached_key(|entry| entry.preference(workload));
  
          let mut last_error = None;
          let mut skipped = false;
-@@ -739,6 +795,93 @@ mod tests {
-     use crate::{Downloads, Endpoint, PoolConfig, TlsMode};
+@@ -1064,6 +1121,93 @@ mod tests {
+     use crate::{Downloads, Endpoint, PauseKind, PoolConfig, TlsMode};
      use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
  
 +    #[test]
@@ -249,11 +250,11 @@ index 5af74eab..c994195f 100644
      fn provider(server: &LoopbackServer, downloads: &Arc<Downloads>) -> Provider {
          let port = server.addr().port();
 diff --git a/crates/nntp/src/downloads.rs b/crates/nntp/src/downloads.rs
-index 28e7bcb4..508896a6 100644
+index 990d6ea2..a1fe7a1a 100644
 --- a/crates/nntp/src/downloads.rs
 +++ b/crates/nntp/src/downloads.rs
-@@ -52,6 +52,16 @@ impl Downloads {
-         self.lock().free
+@@ -65,6 +65,16 @@ impl Downloads {
+         self.lock().total
      }
  
 +    /// Live transfers waiting for global admission; abandoned waiters do not count.
@@ -270,38 +271,38 @@ index 28e7bcb4..508896a6 100644
      /// reservation.
      pub(crate) fn can_acquire(&self, urgent: bool, weight: usize) -> bool {
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 438705d5..5fccc528 100644
+index a5d49b78..a62d87e2 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -63,6 +63,9 @@ pub struct Pool {
+@@ -70,6 +70,9 @@ pub struct Pool {
      downloads: Arc<Downloads>,
      /// Requests holding a ticket.
      busy: Arc<AtomicUsize>,
 +    warm_busy: Arc<AtomicUsize>,
 +    /// Playback requests waiting for global admission or a provider connection.
 +    stream_waiting: Arc<AtomicUsize>,
-     /// Connection tasks running.
-     live: Arc<AtomicUsize>,
      state: Arc<Mutex<State>>,
-@@ -283,6 +286,7 @@ struct Ticket {
+     changed: Arc<Notify>,
+     /// Cancelled by [`retire`](Self::retire): connects still on their way to the
+@@ -406,6 +409,7 @@ struct Ticket {
      _download: Permit,
      _load: Load,
      _busy: Load,
 +    _warm: Option<Load>,
  }
  
- pub(crate) struct Load(Arc<AtomicUsize>, Option<Arc<Notify>>);
-@@ -324,6 +328,8 @@ impl Pool {
+ /// A permit's slots counted in its requester's [`Probe::held`] for as long as it holds
+@@ -467,6 +471,8 @@ impl Pool {
              config,
              downloads,
              busy: Arc::default(),
 +            warm_busy: Arc::default(),
 +            stream_waiting: Arc::default(),
-             live: Arc::default(),
              state: Arc::default(),
              changed: Arc::default(),
-@@ -462,10 +468,33 @@ impl Pool {
-         self.downloads.available_permits()
+             retired,
+@@ -767,10 +773,33 @@ impl Pool {
+         &self.downloads
      }
  
 -    /// In-flight requests per mille of capacity.
@@ -338,15 +339,15 @@ index 438705d5..5fccc528 100644
      }
  
      /// Requests in flight or queued on a connection.
-@@ -526,6 +555,7 @@ impl Pool {
+@@ -832,6 +861,7 @@ impl Pool {
          // Shared by retries; only admission waits spend it, not transfers.
          let mut budget = self.stream_wait;
          loop {
 +            let stream_waiting = stream.then(|| Load::acquire(&self.stream_waiting));
              let admitted = tokio::time::Instant::now();
              let deadline = stream.then(|| admitted + budget);
-             let acquire = self.downloads.acquire(
-@@ -552,7 +582,9 @@ impl Pool {
+             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+@@ -866,7 +896,9 @@ impl Pool {
                  _download: download,
                  _load: load,
                  _busy: Load::acquire(&self.busy),
@@ -356,7 +357,7 @@ index 438705d5..5fccc528 100644
              let request = Request {
                  command,
                  message_id: message_id.to_owned(),
-@@ -1084,6 +1116,49 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
+@@ -1583,6 +1615,49 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
  mod tests {
      use super::*;
  
@@ -407,7 +408,7 @@ index 438705d5..5fccc528 100644
      async fn expired_admission_reuses_an_idle_connection_but_never_opens_one() {
          let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
 diff --git a/crates/nntp/src/stats.rs b/crates/nntp/src/stats.rs
-index 99277a6c..835876fd 100644
+index 126eb9f8..ad0dd3dc 100644
 --- a/crates/nntp/src/stats.rs
 +++ b/crates/nntp/src/stats.rs
 @@ -15,10 +15,11 @@ pub enum Workload {
@@ -432,10 +433,10 @@ index 99277a6c..835876fd 100644
      }
  }
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index ff61e9be..f17d8d80 100644
+index 8b5c7909..47b95f76 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -330,6 +330,8 @@ pub struct SegmentReader {
+@@ -433,6 +433,8 @@ pub struct SegmentReader {
      prewarm: bool,
      /// Background-priority reads that fail instead of filling, padding or cutting.
      strict: bool,
@@ -444,7 +445,7 @@ index ff61e9be..f17d8d80 100644
      budget: Option<Budget>,
      cache: Option<Arc<Cache>>,
      /// Segments from here on are fetched only when read: the caller's range ends before.
-@@ -382,6 +384,8 @@ impl SegmentReader {
+@@ -491,6 +493,8 @@ impl SegmentReader {
              prefetch,
              prewarm: true,
              strict: false,
@@ -453,7 +454,7 @@ index ff61e9be..f17d8d80 100644
              budget: None,
              cache: None,
              end,
-@@ -425,6 +429,24 @@ impl SegmentReader {
+@@ -537,6 +541,24 @@ impl SegmentReader {
          self
      }
  
@@ -478,7 +479,7 @@ index ff61e9be..f17d8d80 100644
      /// Shares `budget` with other readers to bound decoded bytes held in memory.
      #[must_use]
      pub fn with_budget(mut self, budget: Budget) -> Self {
-@@ -595,6 +617,9 @@ impl SegmentReader {
+@@ -725,6 +747,9 @@ impl SegmentReader {
      /// Segments to keep in flight ahead of the reader. Large articles grow the window by
      /// the opening size per segment read, so an open does not queue the whole prefetch.
      fn ahead(&self) -> usize {
@@ -488,7 +489,7 @@ index ff61e9be..f17d8d80 100644
          if self.bounded {
              return self.prefetch;
          }
-@@ -619,13 +644,14 @@ impl SegmentReader {
+@@ -749,13 +774,14 @@ impl SegmentReader {
          // The segment being read is always fetched, even past the range end.
          let end = self.end.max(read_index + 1).min(self.layout.segments.len());
          while self.next < end && self.next - self.head < ahead {
@@ -502,9 +503,18 @@ index ff61e9be..f17d8d80 100644
                  self.strict,
 +                self.background,
              );
-             if !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index)) {
-                 let size = usize::try_from(layout.segments[index].size).unwrap_or(0);
-@@ -706,7 +732,7 @@ impl SegmentReader {
+             if !strict
+                 && !client.may_repair(match &hole.omitted {
+@@ -773,7 +799,7 @@ impl SegmentReader {
+                             None,
+                             None,
+                             &hole,
+-                            false,
++                            None,
+                         )
+                         .await?;
+                         Ok(((data, None, filled), Duration::ZERO))
+@@ -849,7 +875,7 @@ impl SegmentReader {
                          Some(&probe),
                          progress,
                          &hole,
@@ -513,7 +523,7 @@ index ff61e9be..f17d8d80 100644
                      )
                      .await?;
                      Ok(((data, permit, filled), started.elapsed()))
-@@ -795,7 +821,7 @@ impl SegmentReader {
+@@ -938,7 +964,7 @@ impl SegmentReader {
                  Some(&probe),
                  Some(progress),
                  &hole,
@@ -522,7 +532,7 @@ index ff61e9be..f17d8d80 100644
              )
              .await?;
              Ok(((data, None, filled), started.elapsed()))
-@@ -920,7 +946,7 @@ impl SegmentReader {
+@@ -1064,7 +1090,7 @@ impl SegmentReader {
                      Some(&probe),
                      None,
                      &hole,
@@ -531,49 +541,47 @@ index ff61e9be..f17d8d80 100644
                  )
                  .await
              }));
-@@ -1122,16 +1148,13 @@ async fn fetch(
+@@ -1312,8 +1338,9 @@ async fn fetch(
      probe: Option<&Probe>,
      progress: Option<Progress>,
      hole: &Hole,
 -    strict: bool,
 +    background: Option<Workload>,
  ) -> io::Result<(Bytes, bool)> {
-     let size = usize::try_from(segment.size)
-         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
-     let (id, begin) = (&segment.message_id, segment.begin);
++    let strict = background.is_some();
+     if let Some(access) = &hole.access {
+         access(&segment.message_id).await?;
+     }
+@@ -1365,11 +1392,7 @@ async fn fetch(
+     if local.is_none() && !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index)) {
+         return Ok((hole.filler.fill(hole.at, size).into(), true));
+     }
 -    let workload = if strict {
 -        Workload::Health
 -    } else {
 -        Workload::Stream
 -    };
-+    let strict = background.is_some();
 +    let workload = background.unwrap_or(Workload::Stream);
-     let body = match source {
-         Source::Direct => client
-             .body_with(id, workload, probe, progress.as_ref(), begin)
-@@ -1152,10 +1175,17 @@ async fn fetch(
-     };
-     match body {
-         Ok(data) if data.len() == size => Ok((data, false)),
--        Ok(_) if strict => Err(io::Error::new(
--            io::ErrorKind::InvalidData,
--            "decoded size differs from layout",
--        )),
-+        Ok(_) if strict => {
+     let cached = matches!(source, Source::Shared(_) | Source::Hedge(Some(_)));
+     let body = if id.is_empty() {
+         Err(Arc::new(Error::NotFound))
+@@ -1452,7 +1475,14 @@ async fn fetch(
+         Ok((data, explained)) if !strict && (explained || expect.is_some()) => {
+             Ok((resized(&data, size), false))
+         }
+-        Ok((data, _)) => sized(&data, segment, size, hole, strict),
++        Ok((data, _)) => {
 +            if background == Some(Workload::Warm)
 +                && let Some(report) = &hole.report
 +            {
 +                report(hole.index, Fault::Corrupt);
 +            }
-+            Err(io::Error::new(
-+                io::ErrorKind::InvalidData,
-+                "decoded size differs from layout",
-+            ))
++            sized(&data, segment, size, hole, strict)
 +        }
-         Ok(data) => {
-             if let Some(suppressed) = hole.gaps.as_ref().map_or(Some(0), |gaps| gaps.log()) {
-                 tracing::warn!(
-@@ -1202,7 +1232,25 @@ async fn fetch(
+         Err(error)
+             if !strict
+                 && matches!(
+@@ -1485,7 +1515,28 @@ async fn fetch(
              }
              Ok((hole.filler.fill(hole.at, size).into(), true))
          }
@@ -582,7 +590,10 @@ index ff61e9be..f17d8d80 100644
 +            if background == Some(Workload::Warm)
 +                && matches!(
 +                    *error,
-+                    Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
++                    Error::NotFound
++                        | Error::CrcMismatch { .. }
++                        | Error::Yenc(_)
++                        | Error::Placement(_)
 +                )
 +                && let Some(report) = &hole.report
 +            {
@@ -601,10 +612,10 @@ index ff61e9be..f17d8d80 100644
  }
  
 diff --git a/crates/stream/tests/reader.rs b/crates/stream/tests/reader.rs
-index 610251ed..8001e3dc 100644
+index d1e92eeb..239783ca 100644
 --- a/crates/stream/tests/reader.rs
 +++ b/crates/stream/tests/reader.rs
-@@ -563,12 +563,19 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
+@@ -875,12 +875,19 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
              1
          } else {
              assert!(first.is_err(), "original status lines are still blocked");
@@ -630,7 +641,7 @@ index 610251ed..8001e3dc 100644
              0
          };
  
-@@ -577,9 +584,9 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
+@@ -889,9 +896,9 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
              reader.read_exact(&mut received[consumed..]),
          )
          .await;
@@ -642,9 +653,9 @@ index 610251ed..8001e3dc 100644
                  .unwrap();
              assert!(received == corpus.data[..READ_BYTES], "exact bytes");
              assert!(trace.summary().hedges > 0);
-@@ -882,3 +889,75 @@ fn setup_timed(
-     }));
-     (Arc::new(client), Arc::new(layout))
+@@ -1470,3 +1477,75 @@ async fn a_retry_after_a_seek_compares_only_the_bytes_read() {
+     reader.read_to_end(&mut rest).await.unwrap();
+     assert_eq!([&head[..n], &rest[..]].concat(), corpus.data[1000..]);
  }
 +
 +#[tokio::test]

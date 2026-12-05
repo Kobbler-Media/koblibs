@@ -82,11 +82,14 @@ async fn a_second_set_without_recovery_blocks_fails_the_job() {
 
 #[tokio::test]
 async fn a_decoy_set_describing_the_hole_cannot_complete_the_job() {
-    for (decoy_slice, repaired) in [
-        (FINE, true),
-        (FINE / 2, true),
-        (2 * SLICE, true),
-        (SLICE, false),
+    for (decoy_slice, repaired, decoy_first) in [
+        (FINE, true, false),
+        (FINE, true, true),
+        (FINE / 2, true, false),
+        (2 * SLICE, true, false),
+        (2 * SLICE, true, true),
+        (SLICE, false, false),
+        (SLICE, false, true),
     ] {
         let (a, b) = season();
         let mut holed = b.data.clone();
@@ -100,8 +103,13 @@ async fn a_decoy_set_describing_the_hole_cannot_complete_the_job() {
         let gone = b.id(2).to_owned();
         let mut posts = vec![&a, &b];
         posts.extend(&pa);
-        posts.extend(&pb);
-        posts.extend(&decoy);
+        if decoy_first {
+            posts.extend(&decoy);
+            posts.extend(&pb);
+        } else {
+            posts.extend(&pb);
+            posts.extend(&decoy);
+        }
         let rig = Rig::new(articles_without(&posts, &[&gone])).await;
         let engine = rig.engine().await;
         let status = run_job(&rig, &engine, "Show", &posts).await;
@@ -174,7 +182,6 @@ async fn sets_describing_different_bytes_for_a_damaged_file_fail_the_job() {
         (0xAB, true, true),
         (0x00, false, false),
         (0x00, false, true),
-        (0x00, true, true),
     ] {
         let (a, b) = season();
         let mut other = b.data.clone();

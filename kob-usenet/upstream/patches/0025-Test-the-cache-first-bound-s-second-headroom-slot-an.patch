@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Mon, 23 Nov 2026 15:06:43 +1100
+Subject: [PATCH 25/51] Test the cache-first bound's second headroom slot and
+ yield
+
+From 16 connections work below cache leaves two slots, and it takes no connection
+while a cache request waits, even with pipeline room inside its share.
+---
+ crates/nntp/src/pool.rs | 72 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index f1f3830a..92063305 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -1884,6 +1884,7 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use tokio::time::timeout;
+ 
+     #[tokio::test]
+     async fn playback_load_counts_admission_waits_and_releases_cancelled_waiters() {
+@@ -2133,7 +2134,7 @@ mod tests {
+         let now = Instant::now();
+         pool.lock().pause(PauseKind::Login, "refused", now, now);
+         pool.lapse_pause();
+-        let cancelled = tokio::time::timeout(Duration::from_millis(50), pool.retry()).await;
++        let cancelled = timeout(Duration::from_millis(50), pool.retry()).await;
+         assert!(cancelled.is_err());
+         assert!(
+             pool.lock()
+@@ -2348,7 +2349,7 @@ mod tests {
+         let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
+         let tag = traced(&trace, 0);
+         // Bounded, so retries that never stop fail the test instead of hanging it.
+-        let result = tokio::time::timeout(
++        let result = timeout(
+             Duration::from_secs(5),
+             pool.fetch(Command::Stat, "x@test", &tag),
+         )
+@@ -2406,7 +2407,7 @@ mod tests {
+         pending(&mut queued).await;
+         drop(stream);
+         drop(cache);
+-        let resumed = tokio::time::timeout(STREAM_LINGER * 3, queued).await;
++        let resumed = timeout(STREAM_LINGER * 3, queued).await;
+         assert!(
+             matches!(resumed, Ok(Ok(_))),
+             "background work stayed parked"
+@@ -2430,7 +2431,7 @@ mod tests {
+         let mut queued = Box::pin(pool.worker(Workload::Queue, false, None, None));
+         pending(&mut queued).await;
+         drop(playback);
+-        let resumed = tokio::time::timeout(Duration::from_secs(1), queued).await;
++        let resumed = timeout(Duration::from_secs(1), queued).await;
+         assert!(
+             matches!(resumed, Ok(Ok(_))),
+             "background work stayed parked"
+@@ -2439,6 +2440,69 @@ mod tests {
+         pool.abort();
+     }
+ 
++    async fn saturate(pool: &Pool, workload: Workload, lane: Option<Lane>, n: usize) -> Vec<Load> {
++        let mut loads = Vec::new();
++        for _ in 0..n {
++            let Ok((_, load, _, _)) = pool.worker(workload, false, None, lane).await else {
++                panic!("a connection is available");
++            };
++            loads.push(load);
++        }
++        loads
++    }
++
++    #[tokio::test]
++    async fn from_sixteen_connections_work_below_cache_leaves_a_second_idle_slot() {
++        for (limit, workload, opened) in [
++            (15, Workload::Queue, 14),
++            (16, Workload::Queue, 14),
++            (16, Workload::Cache, 15),
++            (24, Workload::Queue, 22),
++        ] {
++            let (pool, _server) = loopback_pool(limit).await;
++            let held = saturate(&pool, workload, None, limit + 2).await;
++            assert_eq!(pool.lock().workers.len(), opened, "{limit} {workload:?}");
++            if workload == Workload::Queue && limit >= CACHE_HEADROOM_MIN_CONNECTIONS {
++                let lane = Some(Lane::reader(1));
++                let Ok((_, cache, ahead, _)) =
++                    pool.worker(Workload::Cache, false, None, lane).await
++                else {
++                    panic!("the cache reader gets the slot left for it");
++                };
++                assert_eq!(ahead, 0, "its first read waits behind nothing");
++                drop(cache);
++            }
++            drop(held);
++            pool.abort();
++        }
++    }
++
++    #[tokio::test]
++    async fn work_below_cache_yields_while_a_cache_request_waits() {
++        let (pool, _server) = loopback_pool(16).await;
++        let lane = Lane::reader(1);
++        // Two download connections sit under the share a cache reader leaves them, with
++        // pipeline room, so only the waiting cache request holds them back.
++        let queue = saturate(&pool, Workload::Queue, None, 2).await;
++        let cache = saturate(&pool, Workload::Cache, Some(lane), 26).await;
++        let tag = Tag {
++            workload: Workload::Cache,
++            lane: Some(lane),
++            ..Tag::UNTRACKED
++        };
++        let mut waiting = Box::pin(pool.fetch(Command::Body, "waiting@loopback.invalid", &tag));
++        pending(&mut waiting).await;
++        assert_eq!(pool.cache_parked.load(Ordering::Relaxed), 1);
++        let mut below = Box::pin(pool.worker(Workload::Queue, false, None, None));
++        pending(&mut below).await;
++        drop(waiting);
++        drop(cache);
++        let resumed = timeout(STREAM_LINGER * 3, below).await;
++        assert!(matches!(resumed, Ok(Ok(_))), "work below cache resumes");
++        drop(queue);
++        pool.abort();
++    }
++
+     #[test]
+     fn slow_failing_retries_keep_doubling_the_backoff() {
+         let start = Instant::now();

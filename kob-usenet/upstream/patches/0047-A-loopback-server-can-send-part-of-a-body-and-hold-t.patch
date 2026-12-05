@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 24 Nov 2026 16:18:19 +1100
+Subject: [PATCH 47/51] A loopback server can send part of a body and hold the
+ rest until released
+
+---
+ crates/testkit/src/server.rs | 64 +++++++++++++++++++++++++++---------
+ 1 file changed, 48 insertions(+), 16 deletions(-)
+
+diff --git a/crates/testkit/src/server.rs b/crates/testkit/src/server.rs
+index 6bba82d1..914f5504 100644
+--- a/crates/testkit/src/server.rs
++++ b/crates/testkit/src/server.rs
+@@ -85,6 +85,8 @@ enum HoldAt {
+     Trailer,
+     /// After half the body; the release closes the connection.
+     Midway,
++    /// After this many body bytes.
++    After(usize),
+ }
+ 
+ struct HeldBody {
+@@ -93,7 +95,7 @@ struct HeldBody {
+     at: HoldAt,
+ }
+ 
+-type Holds = Arc<Mutex<HashMap<String, HeldBody>>>;
++type Holds = Arc<Mutex<HashMap<String, Vec<HeldBody>>>>;
+ 
+ #[derive(Clone)]
+ struct Acceptor {
+@@ -394,6 +396,17 @@ impl LoopbackServer {
+         self.hold(message_id, HoldAt::Midway)
+     }
+ 
++    /// Sends the next BODY reply's status line and its first `bytes` body bytes, then
++    /// holds the rest until released; returns its arrival and release signals. Holds
++    /// placed before that reply all apply to it, in order of `bytes`.
++    pub fn hold_article_after(
++        &self,
++        message_id: &str,
++        bytes: usize,
++    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
++        self.hold(message_id, HoldAt::After(bytes))
++    }
++
+     fn hold(&self, message_id: &str, at: HoldAt) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+         let (arrived, arrival) = oneshot::channel();
+         let (release, released) = oneshot::channel();
+@@ -401,14 +414,13 @@ impl LoopbackServer {
+             .holds
+             .lock()
+             .unwrap_or_else(PoisonError::into_inner)
+-            .insert(
+-                message_id.to_owned(),
+-                HeldBody {
+-                    arrived,
+-                    release: released,
+-                    at,
+-                },
+-            );
++            .entry(message_id.to_owned())
++            .or_default()
++            .push(HeldBody {
++                arrived,
++                release: released,
++                at,
++            });
+         (arrival, release)
+     }
+ 
+@@ -581,19 +593,26 @@ async fn serve<S: AsyncRead + AsyncWrite>(
+                 }
+                 delay(impairment.response_delay).await;
+                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
+-                let hold = limit
++                let (before, midway): (Vec<_>, Vec<_>) = limit
+                     .holds
+                     .lock()
+                     .unwrap_or_else(PoisonError::into_inner)
+-                    .remove(id);
+-                let (hold, mut later_hold) = match hold {
+-                    Some(hold) if hold.at != HoldAt::Reply => (None, Some(hold)),
+-                    hold => (hold, None),
+-                };
+-                if let Some(hold) = hold {
++                    .remove(id)
++                    .unwrap_or_default()
++                    .into_iter()
++                    .partition(|hold| hold.at == HoldAt::Reply);
++                let (mut midway, later): (Vec<_>, Vec<_>) = midway
++                    .into_iter()
++                    .partition(|hold| matches!(hold.at, HoldAt::After(_)));
++                let mut later_hold = later.into_iter().next();
++                for hold in before {
+                     let _ = hold.arrived.send(());
+                     let _ = hold.release.await;
+                 }
++                midway.sort_by_key(|hold| match hold.at {
++                    HoldAt::After(bytes) => bytes,
++                    _ => 0,
++                });
+                 let held = limit
+                     .stalls
+                     .lock()
+@@ -613,6 +632,19 @@ async fn serve<S: AsyncRead + AsyncWrite>(
+                         .write_all(format!("222 0 <{id}> body follows\r\n").as_bytes())
+                         .await?;
+                     let mut wire = wire.as_slice();
++                    let mut sent = 0;
++                    for hold in midway {
++                        let HoldAt::After(after) = hold.at else {
++                            continue;
++                        };
++                        let at = after.clamp(sent, sent + wire.len());
++                        let (head, tail) = wire.split_at(at - sent);
++                        write.write_all(head).await?;
++                        write.flush().await?;
++                        let _ = hold.arrived.send(());
++                        let _ = hold.release.await;
++                        (wire, sent) = (tail, at);
++                    }
+                     if let Some((_, duration, true)) = stall {
+                         let (head, tail) = wire.split_at(wire.len() / 2);
+                         write.write_all(head).await?;

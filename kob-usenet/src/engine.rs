@@ -147,6 +147,8 @@ impl Engine {
                 password,
                 Arc::new(Progress::default()),
                 None,
+                None,
+                false,
             )
             .await
         };

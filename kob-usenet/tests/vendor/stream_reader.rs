@@ -7,7 +7,8 @@ use std::time::Duration;
 use kob_usenet::vendor::core::trace::{Event, Step, Trace};
 use kob_usenet::vendor::core::wait::{Stage, Watch};
 use kob_usenet::vendor::nntp::{
-    BodyExpectation, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload,
+    BodyExpectation, Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode,
+    Workload,
 };
 use kob_usenet::vendor::stream::{
     Budget, Cache, CacheConfig, DiskConfig, Fault, Filler, Gaps, Layout, Report, Segment,
@@ -18,6 +19,326 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const ARTICLE_SIZE: usize = 16 * 1024;
 const MISSING: usize = 5;
+
+#[tokio::test]
+async fn waiting_segment_admission_leaves_memory_for_other_readers() {
+    let client = Arc::new(Client::new([]));
+    let cache = Arc::new(Cache::new(true, 1024));
+    cache.insert(
+        "admission@test",
+        &kept(0, bytes::Bytes::from_static(b"new")),
+    );
+    let budget = Budget::new(3);
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: "admission@test".into(),
+        size: 3,
+        expect: None,
+        trusted: false,
+        expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
+    }]));
+    let make_reader = || {
+        SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+            .with_cache(Arc::clone(&cache))
+            .with_budget(budget.clone())
+    };
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, waiting) = tokio::sync::watch::channel(false);
+    let mut blocked = make_reader().with_access(Arc::new({
+        let entered = Arc::clone(&entered);
+        move |_| {
+            let (entered, mut waiting) = (Arc::clone(&entered), waiting.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                while !*waiting.borrow_and_update() {
+                    waiting.changed().await.map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            })
+        }
+    }));
+    let blocked = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        blocked.read_to_end(&mut bytes).await.unwrap();
+        bytes
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(budget.available(), 3, "a waiting reader holds no memory");
+    {
+        let mut free = make_reader();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), free.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"new");
+    }
+    release.send_replace(true);
+    assert_eq!(blocked.await.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn segment_admission_covers_cache_hits_and_known_hole_filler() {
+    for known_hole in [false, true] {
+        let client = Arc::new(Client::new([]));
+        let cache = Arc::new(Cache::new(true, 1024));
+        cache.insert(
+            "admission@test",
+            &kept(0, bytes::Bytes::from_static(b"old")),
+        );
+        let gaps = Arc::new(Gaps::default());
+        if known_hole {
+            gaps.refresh([0].into_iter().collect(), false);
+        }
+        let mut reader = SegmentReader::new(
+            client,
+            Arc::new(Layout::new(vec![Segment {
+                message_id: "admission@test".into(),
+                size: 3,
+                expect: None,
+                trusted: false,
+                expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
+            }])),
+            1,
+        )
+        .with_cache(cache)
+        .with_gaps(gaps)
+        .with_access(Arc::new(|id| {
+            Box::pin(async move {
+                assert_eq!(id, "admission@test");
+                Err(std::io::Error::other("publication blocks old bytes"))
+            })
+        }));
+        let mut bytes = Vec::new();
+        let error = reader.read_to_end(&mut bytes).await.unwrap_err();
+        assert!(error.to_string().contains("publication blocks old bytes"));
+        assert_eq!(bytes, [] as [u8; 0]);
+    }
+}
+
+#[tokio::test]
+async fn omitted_articles_keep_separate_source_keys_and_never_use_an_empty_id_cache_entry() {
+    use kob_usenet::vendor::core::{BlobId, ByteRange, repair::Omitted};
+    use kob_usenet::vendor::nntp::{Body, RepairKey};
+    let first = Omitted {
+        nzb: BlobId::new(),
+        generation: 0,
+        set: [1; 16],
+        file: [2; 16],
+        range: ByteRange {
+            start: 100,
+            end: 103,
+        },
+        file_length: 200,
+    };
+    let second = Omitted {
+        set: [3; 16],
+        ..first
+    };
+    let missing = Omitted {
+        nzb: BlobId::new(),
+        ..first
+    };
+    let client = Arc::new(Client::new([]));
+    client.set_repairs(Box::new(move |key| {
+        let RepairKey::Omitted(key) = key else {
+            return None;
+        };
+        let data = if *key == first {
+            b"abc"
+        } else if *key == second {
+            b"def"
+        } else {
+            return None;
+        };
+        Some(Box::pin(async {
+            Ok(Some(Body {
+                announced: data.len() as u64,
+                name_crc: None,
+                data: bytes::Bytes::from_static(data),
+                offset: 100,
+                file_size: 200,
+                part: Some(2),
+                total: Some(3),
+            }))
+        }))
+    }));
+    let layout = Arc::new(
+        Layout::new(
+            (0..3)
+                .map(|_| Segment {
+                    message_id: String::new(),
+                    size: 3,
+                    expect: Some(Expect::at(100)),
+                    trusted: true,
+                    expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
+                })
+                .collect(),
+        )
+        .with_omitted([(0, first), (1, second), (2, missing)])
+        .unwrap(),
+    );
+    let cache = Arc::new(Cache::new(true, 1_000_000));
+    cache.insert("", &kept(0, bytes::Bytes::from_static(b"bad")));
+    for known in [false, true] {
+        let gaps = Arc::new(Gaps::default());
+        if known {
+            gaps.refresh([0, 1, 2].into_iter().collect(), false);
+        }
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 3)
+            .with_cache(Arc::clone(&cache))
+            .with_gaps(gaps);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"abcdef\0\0\0");
+    }
+    let mut reader = SegmentReader::new(client, layout, 3)
+        .with_cache(cache)
+        .with_strict();
+    let mut bytes = Vec::new();
+    assert!(reader.read_to_end(&mut bytes).await.is_err());
+    assert_eq!(bytes, b"abcdef");
+}
+
+#[tokio::test]
+async fn a_repaired_article_is_never_padded_to_fit_stale_layout_sizes() {
+    // A provider that lacks the article: an outage would be transient, not a bad repair.
+    let server = LoopbackServer::start([]).await.unwrap();
+    let (client, _) = setup(&Corpus::generate(1025, 1, ARTICLE_SIZE), &server);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            Ok(Some(kob_usenet::vendor::nntp::Body {
+                announced: 3,
+                name_crc: None,
+                data: bytes::Bytes::from_static(b"abc"),
+                offset: 0,
+                file_size: 3,
+                part: None,
+                total: None,
+            }))
+        }))
+    }));
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: "repair@loopback".into(),
+        size: 4,
+        expect: Some(Expect::at(0)),
+        trusted: true,
+        expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
+    }]));
+    for cached in [false, true] {
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1);
+        if cached {
+            reader = reader.with_cache(Arc::new(Cache::new(true, 1_000_000)));
+        }
+        let error = reader.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+#[tokio::test]
+async fn repaired_articles_beat_cached_bytes_and_known_holes_in_order() {
+    for (cached, known, strict, disk) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, true, true, false),
+        (true, false, false, true),
+    ] {
+        let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+        let served = corpus
+            .articles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (i != MISSING).then_some(a.clone()));
+        let server = LoopbackServer::start(served).await.unwrap();
+        let (client, layout) = setup(&corpus, &server);
+        let id = corpus.articles[MISSING].message_id.clone();
+        let body = kob_usenet::vendor::nntp::Body {
+            announced: ARTICLE_SIZE as u64,
+            name_crc: None,
+            data: bytes::Bytes::copy_from_slice(
+                &corpus.data[MISSING * ARTICLE_SIZE..(MISSING + 1) * ARTICLE_SIZE],
+            ),
+            offset: (MISSING * ARTICLE_SIZE) as u64,
+            file_size: corpus.data.len() as u64,
+            part: Some(6),
+            total: Some(12),
+        };
+        let repaired_id = id.clone();
+        client.set_repairs(Box::new(move |id| {
+            if !matches!(id, kob_usenet::vendor::nntp::RepairKey::Article(id) if id == repaired_id)
+            {
+                return None;
+            }
+            let body = body.clone();
+            Some(Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(Some(body))
+            }))
+        }));
+        let cache = Arc::new(Cache::new(!disk, 1_000_000));
+        let dir = std::env::temp_dir().join(format!(
+            "infinidysk-repair-cache-{}",
+            kob_usenet::vendor::core::ItemId::new()
+        ));
+        if disk {
+            cache
+                .configure(&CacheConfig {
+                    memory_enabled: false,
+                    memory_bytes: 1_000_000,
+                    disk: Some(DiskConfig {
+                        dir: dir.clone(),
+                        max_bytes: 1_000_000,
+                        max_age: Duration::from_secs(3600),
+                    }),
+                })
+                .await;
+        }
+        cache.insert(&id, &kept(0, bytes::Bytes::from(vec![9; ARTICLE_SIZE])));
+        if disk {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache.stats().disk.is_none_or(|s| s.items != 1) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let gaps = Arc::new(Gaps::default());
+        if known {
+            gaps.refresh([MISSING].into_iter().collect(), true);
+        }
+        let mut reader = SegmentReader::new(client, layout, 8)
+            .with_gaps(gaps)
+            .with_budget(Budget::new(4 * ARTICLE_SIZE));
+        if cached {
+            reader = reader.with_cache(Arc::clone(&cache));
+        }
+        if strict {
+            reader = reader.with_strict();
+        }
+        let mut actual = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut actual))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, corpus.data);
+        assert_eq!(server.body_commands(), 11);
+        if disk {
+            drop(reader);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache.stats().disk.is_none_or(|s| s.items != 12) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(cache);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
 
 #[tokio::test]
 async fn reads_and_seeks_across_segments_zero_filling_missing_ones() {
@@ -693,6 +1014,41 @@ async fn the_segment_being_waited_on_is_served_before_it_fully_arrives() {
 }
 
 #[tokio::test]
+async fn readers_seeking_into_one_streaming_fetch_read_the_right_bytes() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    // A second per article.
+    let impairment = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let cache = Arc::new(Cache::new(true, 4 * SIZE as u64));
+    let read = |at: usize| {
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+            .with_cache(Arc::clone(&cache));
+        async move {
+            reader.seek(SeekFrom::Start(at as u64)).await.unwrap();
+            let mut head = vec![0; 1000];
+            reader.read_exact(&mut head).await.unwrap();
+            // Back to an earlier offset of the same segment, then to its end.
+            reader.seek(SeekFrom::Start(at as u64 / 2)).await.unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            (head, rest)
+        }
+    };
+    let (a, b) = tokio::join!(read(10), read(SIZE / 8));
+    assert_eq!(a.0, corpus.data[10..1010]);
+    assert!(a.1 == corpus.data[5..], "first reader's rest");
+    assert_eq!(b.0, corpus.data[SIZE / 8..SIZE / 8 + 1000]);
+    assert!(b.1 == corpus.data[SIZE / 16..], "second reader's rest");
+}
+
+#[tokio::test]
 async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     const SIZE: usize = 256 * 1024;
     let corpus = Corpus::generate(1025, 3, SIZE);
@@ -721,6 +1077,50 @@ async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     assert_eq!(buf, corpus.data[SIZE + 10..SIZE + 1010]);
     // Waiting for the whole article would take about 700 ms more.
     assert!(waited < Duration::from_millis(200), "{waited:?}");
+}
+
+/// A connection that drops mid-body is retried on the same provider, and a read that
+/// already served the first copy's bytes continues with the retry's identical bytes.
+#[tokio::test(start_paused = true)]
+async fn a_read_continues_after_a_connection_drops_mid_body() {
+    const SIZE: usize = 64 * 1024;
+    // The paused clock stays still while this blocking task runs, so the 500 ms hedge
+    // never races the retry. It ends after 10 s of wall time, which fails the test.
+    let (frozen, until) = std::sync::mpsc::channel::<()>();
+    let mut clock = tokio::task::spawn_blocking(move || {
+        let _ = until.recv_timeout(Duration::from_secs(10));
+    });
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (arrived, release) = server.drop_midway(&corpus.articles[0].message_id);
+    let (client, layout) = setup(&corpus, &server);
+    let mut reader = SegmentReader::new(client, layout, 1);
+
+    let read = async {
+        let mut head = vec![0; 1024];
+        let n = reader.read(&mut head).await.unwrap();
+        assert!(n > 0, "streamed bytes are read before the connection drops");
+        assert_eq!(head[..n], corpus.data[..n], "the first copy's bytes");
+        arrived.await.unwrap();
+        release.send(()).unwrap();
+
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        head.truncate(n);
+        head.extend_from_slice(&rest);
+        head
+    };
+    tokio::select! {
+        all = read => {
+            assert!(all == corpus.data, "whole file");
+        }
+        _ = &mut clock => panic!("the read did not finish within 10 s of wall time"),
+    }
+    assert_eq!(server.body_commands(), 2, "one drop, one retry, no hedge");
+    drop(frozen);
+    clock.await.unwrap();
 }
 
 #[tokio::test]
@@ -923,6 +1323,8 @@ fn setup_timed(
             .map(|a| Segment {
                 message_id: a.message_id.clone(),
                 size: article_size as u64,
+                expect: None,
+                trusted: false,
                 expected: BodyExpectation::NONE,
             })
             .collect(),
@@ -945,6 +1347,203 @@ fn setup_timed(
         }
     }));
     (Arc::new(client), Arc::new(layout))
+}
+
+#[tokio::test]
+async fn a_provider_copy_after_a_damaged_repair_skips_a_bad_cache_and_clears_the_hole() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.iter().cloned())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let damaged = corpus.articles[MISSING].message_id.clone();
+    let cache = Arc::new(Cache::new(true, 1_000_000));
+    cache.insert(&damaged, &kept(0, bytes::Bytes::from(vec![9; 2])));
+    // The lookup installs once, so shared state turns the local repair off later.
+    let local = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let lookup = Arc::clone(&local);
+    client.set_repairs(Box::new(move |id| {
+        if !lookup.load(std::sync::atomic::Ordering::SeqCst)
+            || !matches!(id, kob_usenet::vendor::nntp::RepairKey::Article(id) if id == damaged)
+        {
+            return None;
+        }
+        Some(Box::pin(async {
+            Err(kob_usenet::vendor::nntp::Error::Repair(
+                "stored article is missing or corrupt",
+            ))
+        }))
+    }));
+    let gaps = Arc::new(Gaps::default());
+    gaps.refresh([MISSING].into_iter().collect(), true);
+
+    let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 3)
+        .with_cache(cache)
+        .with_gaps(Arc::clone(&gaps));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, corpus.data, "a wrong-size cache entry is not served");
+
+    local.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut reader = SegmentReader::new(client, layout, 3).with_gaps(gaps);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(
+        bytes, corpus.data,
+        "a hole a provider served is asked again"
+    );
+}
+
+#[tokio::test]
+async fn a_damaged_local_repair_falls_back_to_providers_and_reports_only_when_they_miss() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    for provider_has_it in [true, false] {
+        let served = corpus
+            .articles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (provider_has_it || i != MISSING).then_some(a.clone()));
+        let server = LoopbackServer::start(served).await.unwrap();
+        let (client, layout) = setup(&corpus, &server);
+        let damaged = corpus.articles[MISSING].message_id.clone();
+        client.set_repairs(Box::new(move |id| {
+            if !matches!(id, kob_usenet::vendor::nntp::RepairKey::Article(id) if id == damaged) {
+                return None;
+            }
+            Some(Box::pin(async {
+                Err(kob_usenet::vendor::nntp::Error::Repair(
+                    "stored article is missing or corrupt",
+                ))
+            }))
+        }));
+        let mut reader = SegmentReader::new(client, layout, 3);
+        let mut bytes = Vec::new();
+        let result = reader.read_to_end(&mut bytes).await;
+        if provider_has_it {
+            result.unwrap();
+            assert_eq!(bytes, corpus.data, "the provider's copy serves the article");
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("stored article is missing or corrupt"),
+                "the local error is reported when no provider has the article: {error}"
+            );
+        }
+    }
+}
+
+/// A body to keep in a cache, posted at `offset` and announcing its own length.
+fn kept(offset: u64, data: bytes::Bytes) -> kob_usenet::vendor::nntp::Body {
+    kob_usenet::vendor::nntp::Body {
+        announced: data.len() as u64,
+        name_crc: None,
+        data,
+        offset,
+        file_size: 0,
+        part: None,
+        total: None,
+    }
+}
+
+/// `wire` with its `pcrc32=` value replaced by `crc`.
+fn with_crc(wire: &[u8], crc: &str) -> Vec<u8> {
+    let key = b"pcrc32=";
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    [&wire[..at], crc.as_bytes(), &wire[at + 8..]].concat()
+}
+
+#[tokio::test]
+async fn a_retry_never_mixes_its_bytes_with_a_failed_copy_already_read() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let crc = |wire: &[u8]| {
+        let key = b"pcrc32=";
+        let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+        String::from_utf8(wire[at..at + 8].to_vec()).unwrap()
+    };
+    let good = crc(&corpus.articles[0].wire);
+    // Another post's bytes posted the same way, failing the right article's CRC; and the
+    // right bytes with a CRC that fails.
+    let other = Corpus::generate(7, 1, SIZE).articles[0].wire.clone();
+    let wrong = with_crc(&other, &good);
+    let damaged = with_crc(&corpus.articles[0].wire, "0badc0de");
+    for (copy, differs) in [(wrong, true), (damaged, false)] {
+        let mut first = corpus.articles.clone();
+        first[0].wire = copy;
+        // A second per article, so the reader takes streamed bytes before the CRC fails.
+        let slow = Impairment {
+            bandwidth: Some(SIZE as u64),
+            ..Impairment::default()
+        };
+        let a = LoopbackServer::start_impaired(first, slow).await.unwrap();
+        let b = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let (client, layout) = setup_on(&corpus, &[&a, &b]);
+        let mut reader = SegmentReader::new(client, layout, 1);
+        let mut head = vec![0; 1024];
+        let n = reader.read(&mut head).await.unwrap();
+        assert!(n > 0, "streamed bytes are read before the article ends");
+        let mut rest = Vec::new();
+        if differs {
+            // The bytes already read are the failed copy's; the read says so before any
+            // byte of the second copy follows them.
+            let error = reader.read_to_end(&mut rest).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            let taken = n + rest.len();
+            assert!(
+                taken < SIZE,
+                "the end of the segment waited for the whole copy"
+            );
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(
+                tail,
+                corpus.data[taken..],
+                "the next read serves the whole copy"
+            );
+        } else {
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert_eq!([&head[..n], &rest[..]].concat(), corpus.data);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retry_after_a_seek_compares_only_the_bytes_read() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = String::from_utf8(wire[at..at + 8].to_vec()).unwrap();
+    // A copy that differs only before the seek point, failing the right CRC.
+    let mut differs = corpus.data.clone();
+    for byte in &mut differs[..500] {
+        *byte ^= 0xFF;
+    }
+    let mut copy = kob_usenet::vendor::testkit::post("x", "loopback.bin", &differs, SIZE).remove(0);
+    copy.message_id.clone_from(&corpus.articles[0].message_id);
+    copy.wire = with_crc(&copy.wire, &good);
+    let slow = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let a = LoopbackServer::start_impaired([copy], slow).await.unwrap();
+    let b = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup_on(&corpus, &[&a, &b]);
+    let mut reader = SegmentReader::new(client, layout, 1);
+    reader.seek(SeekFrom::Start(1000)).await.unwrap();
+    let mut head = vec![0; 100];
+    let n = reader.read(&mut head).await.unwrap();
+    assert!(n > 0);
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!([&head[..n], &rest[..]].concat(), corpus.data[1000..]);
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ and rewrites crate paths (it stops if upstream text it rewrites has changed). Ne
 generated files by hand; change a patch (or add one) and regenerate. CI regenerates and fails
 on any difference.
 
-Pin: b808f345c625305b978eb4c06492c28253d37251
+Pin: 5cced965ab9d6e98bf900676810991b53e4dee14
 Upstream: https://github.com/infinidysk/infinidysk (MIT, `src/vendor/LICENSE-infinidysk`)
 SuperFork audited: 562650cfaa5914edeb7234f7028b9872133a5020 (https://github.com/johoja12/infinidysk)
 rapidyenc: d223ecc92aa20e95e86827f341a7019ba7b62ecb (CC0; crcutil Apache-2.0; zlib-ng CRC folding, zlib)
@@ -15,16 +15,17 @@ rapidyenc: d223ecc92aa20e95e86827f341a7019ba7b62ecb (CC0; crcutil Apache-2.0; zl
 ## Vendored
 
 `core`, `yenc`, `nntp`, `stream`, `archive`, `par2`, `testkit` (feature `testkit`), and from
-`queue` only `nzb.rs`, `names.rs`, `import.rs`, `import/inspect.rs`; from `vfs` only
+`queue` only `nzb.rs`, `names.rs`, `import.rs` and the `import/` modules; from `vfs` only
 `reader.rs`. Upstream tests come along under `tests/vendor/`, except `queue/tests/import.rs`,
-which drives upstream's database-backed queue service.
+`import_logs.rs` and `repair.rs`, which drive upstream's database-backed queue service and repair.
 
 ## Mechanical changes made by `vendor.py`
 
 - `crate::` and `infinidysk_*` paths rewritten to `crate::vendor::<module>`.
 - `nntp`: `catalog.rs` and its `build.rs` provider catalogue dropped.
 - `queue/import.rs`: `infinidysk_db::FirstCheck` replaced by the stub in `vendor/stubs.rs`.
-- `vfs`: a local `Error` (no database variant); `Reader::new` made public.
+- `vfs`: a local `Error` (no database variant); `Reader::new` made public; `live::LiveReader`, the
+  database-backed reader of files still importing, is an uninhabited stub.
 - `nntp/patch/tests.rs`: the crash-child test path follows the module move.
 - Test fixtures move under `tests/vendor/fixtures/<crate>/`.
 
@@ -46,7 +47,7 @@ which drives upstream's database-backed queue service.
 | 12 | Import concurrency in `Rules`, one lane per import job | ours + SuperFork `0156be60` queue part |
 | 13 | Per-provider retention | ours |
 | 14 | Archive member CRC on import outputs | ours, for the downloader's member check |
-| 15 | Measured geometry is trusted; a wrong posted size is kept (blob version 5) | ours |
+| 15 | Measured geometry is trusted; a wrong posted size is kept (blob version 6; upstream took 5 for sliced files) | ours |
 | 16 | Priority levels: the next level only after every provider on this one missed | ours |
 | 17 | Pools survive a provider swap; replaced pools close before successors connect | ours |
 | 18 | `Workload::Cache` above downloads, ranked background admission, import workload in `Rules`, warming any reader | ours |
@@ -55,43 +56,46 @@ which drives upstream's database-backed queue service.
 | 21 | Cache-first bound: work below cache leaves an active cache reader its connections plus a spare, a headroom slot from 16 connections, cache pipelining capped at the depth | ours, extends 18 and 19 |
 | 22 | Work below playback or cache wakes when the last reader leaves or stops waiting | ours, fixes 5, 18 and 19 |
 | 23 | Backbone coverage for a geometry mismatch | ours, test only |
-| 24 | NZB segments keep their part number | ours, for whole-volume downloads across listing gaps |
-| 25 | A retry on another provider replaces the buffered prefix | ours |
-| 26 | Hedged requests counted in provider stats | ours |
-| 27 | Coverage for the cache-first bound's second headroom slot and yield | ours, test only |
-| 28 | Extreme NZB segment numbers count as a gap instead of overflowing | ours |
-| 29 | Playback borrows up to a quarter of the download slots instead of waiting behind parked background requests | ours |
-| 30 | A body landing between a reader's memory check and its flight lookup is not fetched again | ours |
-| 31 | An account permit is owned by its connection and outlives the socket in every task state; idle connections log out before freeing it | ours |
-| 32 | Loopback server uncounts a connection before closing it, so `peak_connections` never counts one the client saw close | ours, test only |
-| 33 | A refusing loopback server keeps its port, so a parallel test's server cannot answer in its place | ours, test only |
-| 34 | Viewers come first: while a playback or cache request is active or lingering (2 s, at most the burst it ended, one hour at the very most) Queue, Warm and Health start nothing on any provider and wait holding no slot; seeks take at most `SEEK_CONNECTIONS` beside a cache-ahead; `Workload::Import` keeps stream imports' rank without the hold; downloads weigh by article size; `Client::stat_quick` | ours, reworks 21 and 22's bound on work below cache |
-| 35 | A loopback server holds its port through refuse and resume, so a parallel test cannot take it in the gap | ours, test only, completes 33 |
-| 36 | An inspection reports the files the block list dropped, and whether they were all it found | ours, for refusing executable-only releases before download |
-| 37 | Cache-ahead keeps in flight only what fills the link: a byte bound from 20 MiB that grows while it buys throughput, three quarters of it during a seek, at most 16 pipelined requests across the pool, and connections chosen in request order | ours, reworks 34's cache-ahead |
-| 38 | Cache-ahead's in-flight bound grows through a seek while it drains within half a second, so steady seeking cannot pin it below a fast link's bandwidth-delay product nor queue more ahead of a seek on a slow one | ours, reworks 37 |
-| 39 | Playback and cache-ahead requests record per-stage timing, how they got a connection and the pool's load at that moment, with an optional per-request log line; scheduling is unchanged | ours, for production seek diagnosis |
-| 40 | A seek takes an idle or openable connection instead of pipelining behind abandoned bodies, and an open-ended read fetches 4 MB ahead until 8 MB in order prove it sequential. Cache-ahead no longer yields free connections to a parked seek, and its bound grows on what it keeps in flight during one. Work below viewers runs while none of their requests waits for a connection, one body deep and on at most half the pool beside playback | ours, reworks 34, 37 and 38 |
-| 41 | A seek prefers a connection that moved body data within the last second: idle if one is, else behind the one wanted body on a depth-1 connection, never an abandoned one; cache-ahead reuses the connections it just used. Work below viewers starts nothing while a viewer request is outstanding, and keeps two bodies per connection on pools of 16 or more, where a job holding connections lets them drain for a job holding none | ours, reworks 40 |
-| 42 | While a Stream or Cache reader is active, up to 4 idle connections per primary provider that just moved a body get a STAT every 250 ms, outside health, miss, breaker and quota accounting; seeks prefer them. One command behind the current body is written during its read | ours, extends 41 |
-| 43 | A cache request gives back its pacing charge when its connect gets nothing or it is cancelled, and no connect starts while the account has no free connection. Each cache reader keeps its own request order and may go up to an even share of the bound, so a new reader starts at once beside one already filling it | ours, fixes 37 and 41 |
-| 44 | Any workload takes a kept idle connection when nothing else is usable, a kept slot's release wakes waiters, and waiters on a throttled pool wake as it regrows | ours, fixes 42 |
-| 45 | The viewer hold's one-hour ceiling applies to each request's age, so a wedged request is bounded and a long film keeps holding | ours, fixes 34 |
-| 46 | A keep-warm STAT counts only 223, 423, 430 and 451 as warm; any other reply retires the connection | ours, fixes 42 |
-| 47 | An inspection reports the size of each file the block list dropped | ours, extends 36 |
-| 48 | Cache readers take download slots by who holds fewest, with imports as one reader among them, so a new cache-ahead is not queued behind another's backlog | ours, completes 43 |
-| 49 | A loopback server can send part of a body and hold the rest until released, at several points | ours, test only |
-| 50 | Imports record each posted file's `=ybegin name=` as a CRC (blob version 6) | ours, for 51's header check |
-| 51 | Strict playback streams articles of 1.5 MiB or more as they arrive when the layout measured their geometry: the `=ybegin`/`=ypart` headers must name the expected part, offsets, file size and name first, and the raw lines keep yEnc's structure while streaming. The last byte of the article and of the caller's range waits for the CRC. A copy that fails after bytes were served ends the read in an error, counts as a corrupt miss even when the reader has gone, and its article is fetched whole and verified for the next five minutes. Other workloads, small articles and joined flights stay verified | ours |
-| 52 | A request of a job holding no connection stops counting as that job waiting once the job holds one, so two jobs on a large pool no longer each run one request at a time beside idle connections | ours, fixes 41 |
+| 24 | Hedged requests counted in provider stats | ours |
+| 25 | Coverage for the cache-first bound's second headroom slot and yield | ours, test only |
+| 26 | Extreme NZB segment numbers count as a gap instead of overflowing | ours |
+| 27 | Playback borrows up to a quarter of the download slots instead of waiting behind parked background requests | ours |
+| 28 | A body landing between a reader's memory check and its flight lookup is not fetched again | ours |
+| 29 | An account permit is owned by its connection and outlives the socket in every task state; idle connections log out before freeing it | ours |
+| 30 | Loopback server uncounts a connection before closing it, so `peak_connections` never counts one the client saw close | ours, test only |
+| 31 | A refusing loopback server keeps its port, so a parallel test's server cannot answer in its place | ours, test only |
+| 32 | Viewers come first: while a playback or cache request is active or lingering (2 s, at most the burst it ended, one hour at the very most) Queue, Warm and Health start nothing on any provider and wait holding no slot; seeks take at most `SEEK_CONNECTIONS` beside a cache-ahead; `Workload::Import` keeps stream imports' rank without the hold; downloads weigh by article size; `Client::stat_quick` | ours, reworks 21 and 22's bound on work below cache |
+| 33 | A loopback server holds its port through refuse and resume, so a parallel test cannot take it in the gap | ours, test only, completes 31 |
+| 34 | An inspection reports the files the block list dropped, and whether they were all it found | ours, for refusing executable-only releases before download |
+| 35 | Cache-ahead keeps in flight only what fills the link: a byte bound from 20 MiB that grows while it buys throughput, three quarters of it during a seek, at most 16 pipelined requests across the pool, and connections chosen in request order | ours, reworks 32's cache-ahead |
+| 36 | Cache-ahead's in-flight bound grows through a seek while it drains within half a second, so steady seeking cannot pin it below a fast link's bandwidth-delay product nor queue more ahead of a seek on a slow one | ours, reworks 35 |
+| 37 | Playback and cache-ahead requests record per-stage timing, how they got a connection and the pool's load at that moment, with an optional per-request log line; scheduling is unchanged | ours, for production seek diagnosis |
+| 38 | A seek takes an idle or openable connection instead of pipelining behind abandoned bodies, and an open-ended read fetches 4 MB ahead until 8 MB in order prove it sequential. Cache-ahead no longer yields free connections to a parked seek, and its bound grows on what it keeps in flight during one. Work below viewers runs while none of their requests waits for a connection, one body deep and on at most half the pool beside playback | ours, reworks 32, 35 and 36 |
+| 39 | A seek prefers a connection that moved body data within the last second: idle if one is, else behind the one wanted body on a depth-1 connection, never an abandoned one; cache-ahead reuses the connections it just used. Work below viewers starts nothing while a viewer request is outstanding, and keeps two bodies per connection on pools of 16 or more, where a job holding connections lets them drain for a job holding none | ours, reworks 38 |
+| 40 | While a Stream or Cache reader is active, up to 4 idle connections per primary provider that just moved a body get a STAT every 250 ms, outside health, miss, breaker and quota accounting; seeks prefer them. One command behind the current body is written during its read | ours, extends 39 |
+| 41 | A cache request gives back its pacing charge when its connect gets nothing or it is cancelled, and no connect starts while the account has no free connection. Each cache reader keeps its own request order and may go up to an even share of the bound, so a new reader starts at once beside one already filling it | ours, fixes 35 and 39 |
+| 42 | Any workload takes a kept idle connection when nothing else is usable, a kept slot's release wakes waiters, and waiters on a throttled pool wake as it regrows | ours, fixes 40 |
+| 43 | The viewer hold's one-hour ceiling applies to each request's age, so a wedged request is bounded and a long film keeps holding | ours, fixes 32 |
+| 44 | A keep-warm STAT counts only 223, 423, 430 and 451 as warm; any other reply retires the connection | ours, fixes 40 |
+| 45 | An inspection reports the size of each file the block list dropped | ours, extends 34 |
+| 46 | Cache readers take download slots by who holds fewest, with imports as one reader among them, so a new cache-ahead is not queued behind another's backlog | ours, completes 41 |
+| 47 | A loopback server can send part of a body and hold the rest until released, at several points | ours, test only |
+| 48 | Imports record each posted file's `=ybegin name=` as a CRC (blob version 7) | ours, for 51's header check |
+| 49 | A request of a job holding no connection stops counting as that job waiting once the job holds one, so two jobs on a large pool no longer each run one request at a time beside idle connections | ours, fixes 39 |
+| 50 | An NZB that lists the same article twice (upstream #2093) counts it once in 8's part-1 expectation, and a part 1 whose post has more parts than the NZB lists is taken without 20's warning | ours, fixes 8 and 20 against #2093 |
+| 51 | Strict playback streams articles of 1.5 MiB or more as they arrive when the layout measured their geometry: the `=ybegin`/`=ypart` headers must name the expected part, offsets, file size and name first, and the raw lines keep yEnc's structure while streaming. The last byte of the article and of the caller's range waits for the CRC. A copy that fails counts as a corrupt miss even when the reader has gone, and its article is fetched whole and verified for the next five minutes; upstream's served-bytes comparison ends a read whose final body differs from what it served. Other workloads, small articles and joined flights stay verified | ours |
 
-Patches 5–52 are candidates to offer upstream.
+Patches 5–51 are candidates to offer upstream.
+
+Dropped when rebasing onto `5cced965`, because upstream now does the same: the old 24 (NZB
+segments keep their part number; upstream added `Segment::number`) and the old 25 (a retry
+replaces the buffered prefix; upstream's `Partial` keeps each response separately).
 
 ## Monthly sync
 
 1. `scripts/usenet-upstream-diff.sh` lists upstream and SuperFork commits since the pins that
    touch the vendored paths.
-2. Take fixes, skip features: move the pin forward (or add patches), rebase the patch series on
-   it, run `scripts/vendor.sh`.
+2. Move the pin to upstream's head, taking every commit (picking only fixes leaves later
+   fixes built on skipped commits), rebase the patch series on it, run `scripts/vendor.sh`.
 3. `cargo test` (the vendored, engine and correctness suites), then rerun the throughput and
    seek-under-load spike against the real providers.

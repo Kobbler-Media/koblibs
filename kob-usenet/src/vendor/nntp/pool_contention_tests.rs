@@ -4,6 +4,7 @@ use crate::vendor::testkit::{Corpus, LoopbackServer};
 
 use super::*;
 use crate::vendor::nntp::{BodyExpectation, TlsMode};
+use tokio::time::timeout;
 
 const ARTICLE: usize = 16 * 1024;
 
@@ -318,6 +319,7 @@ async fn a_new_cache_reader_gets_bytes_promptly_beside_a_large_cache_ahead() {
                     segment: 0,
                     hedge: false,
                     size: ARTICLE as u32,
+                    held: None,
                     reader,
                 }),
                 ..cache_tag(reader, None)

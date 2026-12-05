@@ -1,8 +1,8 @@
-From cdb5fb46407ffd6a5ce7231fbb950a1991d85957 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 01:43:05 +1100
-Subject: [PATCH] Priority levels: ask the next level only after every provider
- missed
+Subject: [PATCH 16/51] Priority levels: ask the next level only after every
+ provider missed
 
 Client::request walked every provider on any failure, so a primary that was
 down, stalled, saturated, breaker-open or withdrawn a request sent the article to
@@ -11,15 +11,16 @@ it missed (430, corrupt copy, past retention); failures and skips end it with
 the provider error or Unavailable. Upstream tests that relied on cross-level
 failover after a failure now place the providers on one level.
 ---
- crates/nntp/src/client.rs   | 341 +++++++++++++++++++++++++-----------
- crates/nntp/tests/client.rs |  23 +--
- 2 files changed, 248 insertions(+), 116 deletions(-)
+ crates/nntp/src/client.rs   | 413 ++++++++++++++++++++++++------------
+ crates/nntp/tests/client.rs |  25 ++-
+ crates/nntp/tests/socks.rs  |   2 +-
+ 3 files changed, 290 insertions(+), 150 deletions(-)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 2aec663d..634ebadc 100644
+index fb3b7d46..a83f68ee 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
-@@ -48,14 +48,15 @@ pub struct Provider {
+@@ -60,14 +60,15 @@ pub struct Provider {
      pub key: String,
      pub name: String,
      /// Lower levels are asked first; providers sharing a level form one pool and the
@@ -38,7 +39,7 @@ index 2aec663d..634ebadc 100644
  // ponytail: providers are walked one at a time; add parallel STAT probing after the
  // first miss when setups with 3+ backbones need it.
  pub struct Client {
-@@ -406,7 +407,8 @@ impl Client {
+@@ -579,7 +580,8 @@ impl Client {
      /// that it lacks the article, or the id is empty (an article the NZB never listed);
      /// otherwise the last provider error, or [`Error::Unavailable`] when open circuits
      /// were skipped. A final corrupt copy becomes [`Error::Unavailable`] when another
@@ -48,10 +49,10 @@ index 2aec663d..634ebadc 100644
      pub async fn body(
          &self,
          message_id: &str,
-@@ -708,114 +710,133 @@ impl Client {
-         let mut first_miss: Option<(u16, trace::Outcome)> = None;
-         // Backbones whose stored copy is missing or corrupt.
+@@ -1042,152 +1044,173 @@ impl Client {
          let mut missed: Vec<&str> = Vec::new();
+         // Copies posted somewhere other than the caller expects, merged across providers.
+         let mut placed: Option<(Box<Placement>, &Arc<Stats>)> = None;
 -        // When every circuit is open, try them anyway: the fault is likely ours.
 -        for force in [false, true] {
 -            let mut attempted = false;
@@ -77,6 +78,11 @@ index 2aec663d..634ebadc 100644
 -                    first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
 -                    continue;
 -                }
+-                // Never forced either: its pause, not the circuit breaker, paces logins.
+-                if entry.provider.pool.blocked() {
+-                    skipped = true;
+-                    continue;
+-                }
 -                let Some(attempt) = entry.breaker.attempt(force) else {
 -                    skipped = true;
 -                    continue;
@@ -89,20 +95,24 @@ index 2aec663d..634ebadc 100644
 -                    ..base.clone()
 -                };
 -                let result = entry.provider.pool.fetch(command, message_id, &tag).await;
--                // No slot in time says nothing about the provider: the attempt drops unrecorded.
--                if matches!(result, Err(Failure::Request(Error::Unavailable))) {
--                    skipped = true;
--                    continue;
--                }
--                if let Err(Failure::Request(error @ (Error::Status { .. } | Error::Protocol))) =
--                    &result
+-                if let Err(Failure::Request(
+-                    error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
+-                )) = &result
 -                {
 -                    let code = match error {
 -                        Error::Status { code, .. } => Some(*code),
 -                        _ => None,
+-                    };
+-                    if let Some(suppressed) = entry.stats.unexpected(code, Instant::now()) {
+-                        tracing::warn!(
+-                            provider = entry.provider.name.as_str(),
+-                            reason = %error,
+-                            suppressed,
+-                            "provider sent an unexpected reply; trying the next provider"
+-                        );
 +        // A lower level is asked only once every provider on this one missed: a level
-+        // that is down, slow or busy ends the request instead of spending a backup
-+        // account's quota on articles the primary holds.
++        // that is down, slow, busy or paused ends the request instead of spending a
++        // backup account's quota on articles the primary holds.
 +        for level in order.chunk_by(|a, b| a.provider.priority == b.provider.priority) {
 +            let mut unresolved = false;
 +            // When every circuit on the level is open, try them anyway: the fault is
@@ -115,23 +125,50 @@ index 2aec663d..634ebadc 100644
 +                    let backbone = entry.provider.backbone.as_deref();
 +                    if backbone.is_some_and(|b| missed.contains(&b)) {
 +                        continue;
-+                    }
+                     }
+-                }
+-                let (outcome, mut error) = match result {
+-                    // No slot in time, or a failed SOCKS5 proxy, says nothing about the
+-                    // provider: the attempt drops unrecorded. A pause paces its own logins.
+-                    Err(
+-                        Failure::Request(Error::Unavailable)
+-                        | Failure::Route(_)
+-                        | Failure::Paused(_),
+-                    ) => {
 +                    let group = backbone.unwrap_or(&entry.provider.key);
 +                    // Never forced and never blocking the next level: a used-up quota is
 +                    // the user's limit, not a fault, and the account is as good as absent.
 +                    if entry.provider.pool.exhausted() {
-+                        skipped = true;
-+                        continue;
-+                    }
+                         skipped = true;
+                         continue;
+                     }
+-                    // Retired by a route change: the request moves to the new pools.
+-                    Err(Failure::Request(Error::Closed)) if entry.provider.pool.is_closing() => {
+-                        retired = true;
 +                    // Past retention it is as good as a miss, but not one to remember: the
 +                    // same id may be asked again with another date.
 +                    if entry.provider.pool.outlives(age) {
 +                        first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
-+                        continue;
-+                    }
+                         continue;
+                     }
+-                    Ok(body) => {
+-                        // Only a delivered body proves the provider fully healthy.
+-                        attempt.finish(if body.is_some() {
+-                            Outcome::Success
+-                        } else {
+-                            Outcome::Miss
+-                        });
+-                        if let Some((placement, _)) = &placed {
+-                            tracing::debug!(
 +                    if self.missing.contains(group, message_id) {
 +                        missed.extend(backbone);
 +                        first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
++                        continue;
++                    }
++                    // Never forced either: its pause, not the circuit breaker, paces logins.
++                    if entry.provider.pool.blocked() {
++                        skipped = true;
++                        unresolved = true;
 +                        continue;
 +                    }
 +                    let Some(attempt) = entry.breaker.attempt(force) else {
@@ -139,14 +176,7 @@ index 2aec663d..634ebadc 100644
 +                        open = true;
 +                        unresolved = true;
 +                        continue;
-                     };
--                    if let Some(suppressed) = entry.stats.unexpected(code, Instant::now()) {
--                        tracing::warn!(
--                            provider = entry.provider.name.as_str(),
--                            reason = %error,
--                            suppressed,
--                            "provider sent an unexpected reply; trying the next provider"
--                        );
++                    };
 +                    attempted = true;
 +                    let tag = Tag {
 +                        provider: entry.id,
@@ -155,31 +185,8 @@ index 2aec663d..634ebadc 100644
 +                        ..base.clone()
 +                    };
 +                    let result = entry.provider.pool.fetch(command, message_id, &tag).await;
-+                    // No slot in time, or withdrawn while waiting, says nothing about the
-+                    // provider: the attempt drops unrecorded.
-+                    if matches!(result, Err(Failure::Request(Error::Unavailable))) {
-+                        skipped = true;
-+                        unresolved = true;
-+                        continue;
-                     }
--                }
--                let (outcome, error) = match result {
--                    Ok(body) => {
--                        // Only a delivered body proves the provider fully healthy.
--                        attempt.finish(if body.is_some() {
--                            Outcome::Success
--                        } else {
--                            Outcome::Miss
--                        });
--                        if let Some((from, reason)) = first_miss {
--                            *self
--                                .rescues
--                                .lock()
--                                .unwrap_or_else(PoisonError::into_inner)
--                                .entry((from, entry.id, reason))
--                                .or_default() += 1;
 +                    if let Err(Failure::Request(
-+                        error @ (Error::Status { .. } | Error::Protocol),
++                        error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
 +                    )) = &result
 +                    {
 +                        let code = match error {
@@ -188,14 +195,44 @@ index 2aec663d..634ebadc 100644
 +                        };
 +                        if let Some(suppressed) = entry.stats.unexpected(code, Instant::now()) {
 +                            tracing::warn!(
-+                                provider = entry.provider.name.as_str(),
+                                 provider = entry.provider.name.as_str(),
+-                                offset = placement.offset,
+-                                len = placement.len,
+-                                providers = placement.providers,
+-                                "served a copy that fits after another provider's did not"
 +                                reason = %error,
 +                                suppressed,
 +                                "provider sent an unexpected reply; trying the next provider"
-+                            );
-+                        }
+                             );
+                         }
+-                        if let Some((from, reason)) = first_miss {
+-                            *self
+-                                .rescues
+-                                .lock()
+-                                .unwrap_or_else(PoisonError::into_inner)
+-                                .entry((from, entry.id, reason))
+-                                .or_default() += 1;
 +                    }
-+                    let (outcome, error) = match result {
++                    let (outcome, mut error) = match result {
++                        // No slot in time, or a failed SOCKS5 proxy, says nothing about the
++                        // provider: the attempt drops unrecorded. A pause paces its own logins.
++                        Err(
++                            Failure::Request(Error::Unavailable)
++                            | Failure::Route(_)
++                            | Failure::Paused(_),
++                        ) => {
++                            skipped = true;
++                            unresolved = true;
++                            continue;
++                        }
++                        // Retired by a route change: the request moves to the new pools.
++                        Err(Failure::Request(Error::Closed))
++                            if entry.provider.pool.is_closing() =>
++                        {
++                            retired = true;
++                            unresolved = true;
++                            continue;
++                        }
 +                        Ok(body) => {
 +                            // Only a delivered body proves the provider fully healthy.
 +                            attempt.finish(if body.is_some() {
@@ -203,6 +240,15 @@ index 2aec663d..634ebadc 100644
 +                            } else {
 +                                Outcome::Miss
 +                            });
++                            if let Some((placement, _)) = &placed {
++                                tracing::debug!(
++                                    provider = entry.provider.name.as_str(),
++                                    offset = placement.offset,
++                                    len = placement.len,
++                                    providers = placement.providers,
++                                    "served a copy that fits after another provider's did not"
++                                );
++                            }
 +                            if let Some((from, reason)) = first_miss {
 +                                *self
 +                                    .rescues
@@ -211,12 +257,12 @@ index 2aec663d..634ebadc 100644
 +                                    .entry((from, entry.id, reason))
 +                                    .or_default() += 1;
 +                            }
-+                            return Ok(body);
++                            return (Ok(body), retired);
 +                        }
 +                        Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
-+                        Err(Failure::Request(
-+                            error @ (Error::CrcMismatch { .. } | Error::Yenc(_) | Error::TooLarge),
-+                        )) => (Outcome::Miss, Some(error)),
++                        Err(Failure::Request(error)) if error.is_bad_copy() => {
++                            (Outcome::Miss, Some(error))
++                        }
 +                        Err(
 +                            Failure::Connect(error)
 +                            | Failure::Request(error @ Error::Status { code: 502, .. }),
@@ -231,12 +277,20 @@ index 2aec663d..634ebadc 100644
 +                        if error.is_none() && base.remember {
 +                            self.missing.insert(group, message_id);
                          }
--                        return Ok(body);
+-                        return (Ok(body), retired);
                      }
 -                    Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
--                    Err(Failure::Request(
--                        error @ (Error::CrcMismatch { .. } | Error::Yenc(_) | Error::TooLarge),
--                    )) => (Outcome::Miss, Some(error)),
+-                    Err(Failure::Request(error)) if error.is_bad_copy() => {
+-                        (Outcome::Miss, Some(error))
++                    first_miss.get_or_insert_with(|| {
++                        let reason = error
++                            .as_ref()
++                            .map_or(trace::Outcome::NotFound, stats::outcome);
++                        (entry.id, reason)
++                    });
++                    if attempt.finish(outcome) {
++                        entry.stats.tripped();
+                     }
 -                    Err(
 -                        Failure::Connect(error)
 -                        | Failure::Request(error @ Error::Status { code: 502, .. }),
@@ -248,14 +302,18 @@ index 2aec663d..634ebadc 100644
 -                    missed.extend(backbone);
 -                    if error.is_none() && base.remember {
 -                        self.missing.insert(group, message_id);
-+                    first_miss.get_or_insert_with(|| {
-+                        let reason = error
-+                            .as_ref()
-+                            .map_or(trace::Outcome::NotFound, stats::outcome);
-+                        (entry.id, reason)
-+                    });
-+                    if attempt.finish(outcome) {
-+                        entry.stats.tripped();
++                    if let Some(Error::Placement(placement)) = &mut error {
++                        placement.provider = entry.id;
++                        placed = Some(match placed.take() {
++                            None => (placement.clone(), &entry.stats),
++                            // The first copy stays the sample, with the provider that sent it
++                            // and that provider's statistics.
++                            Some((mut merged, stats)) => {
++                                merged.agree &= same_place(&merged, placement);
++                                merged.providers = merged.providers.saturating_add(1);
++                                (merged, stats)
++                            }
++                        });
                      }
 +                    last_error = error.map(|e| (e, &entry.stats)).or(last_error);
                  }
@@ -267,6 +325,19 @@ index 2aec663d..634ebadc 100644
 -                });
 -                if attempt.finish(outcome) {
 -                    entry.stats.tripped();
+-                }
+-                if let Some(Error::Placement(placement)) = &mut error {
+-                    placement.provider = entry.id;
+-                    placed = Some(match placed.take() {
+-                        None => (placement.clone(), &entry.stats),
+-                        // The first copy stays the sample, with the provider that sent it
+-                        // and that provider's statistics.
+-                        Some((mut merged, stats)) => {
+-                            merged.agree &= same_place(&merged, placement);
+-                            merged.providers = merged.providers.saturating_add(1);
+-                            (merged, stats)
+-                        }
+-                    });
 +                if attempted || !open || force {
 +                    break;
                  }
@@ -278,9 +349,27 @@ index 2aec663d..634ebadc 100644
              }
 -            skipped = false;
          }
-         // ponytail: a request that never reached a provider (all skipped) is not
-         // counted; give the client its own counter if quota cut-offs need showing.
-@@ -1057,10 +1078,7 @@ mod tests {
+         // A misplaced copy outranks another provider's corrupt one: it is the evidence
+         // that the layout and the provider disagree.
+@@ -1386,7 +1409,7 @@ mod tests {
+         let downloads = Downloads::new(8);
+         let client = Client::new([
+             login_provider(&refusing, &downloads, 0),
+-            login_provider(&fallback, &downloads, 1),
++            login_provider(&fallback, &downloads, 0),
+         ]);
+ 
+         client.body(id, Workload::Stream, None).await.unwrap();
+@@ -1461,7 +1484,7 @@ mod tests {
+         let downloads = Downloads::new(8);
+         let client = Client::new([
+             login_provider(&full, &downloads, 0),
+-            login_provider(&fallback, &downloads, 1),
++            login_provider(&fallback, &downloads, 0),
+         ]);
+         client.body(id, Workload::Stream, None).await.unwrap();
+         let paused = client.stats()[0].paused.clone().expect("paused");
+@@ -1626,10 +1649,7 @@ mod tests {
              .await
              .expect("failed provider");
          let downloads = Downloads::new(4);
@@ -292,7 +381,7 @@ index 2aec663d..634ebadc 100644
          assert!(matches!(
              client
                  .body(&corpus.articles[0].message_id, Workload::Health, None)
-@@ -1071,6 +1089,117 @@ mod tests {
+@@ -1640,6 +1660,123 @@ mod tests {
          assert_eq!(downloads.available_permits(), 4);
      }
  
@@ -372,7 +461,13 @@ index 2aec663d..634ebadc 100644
 +            }
 +            if scenario == Primary::BreakerOpen {
 +                let providers = client.snapshot();
-+                assert!(providers[0].breaker.attempt(true).unwrap().finish(Outcome::Fatal));
++                assert!(
++                    providers[0]
++                        .breaker
++                        .attempt(true)
++                        .unwrap()
++                        .finish(Outcome::Fatal)
++                );
 +            }
 +            let expected = BodyExpectation {
 +                posted: Some(i64::try_from(posted).unwrap()),
@@ -386,7 +481,7 @@ index 2aec663d..634ebadc 100644
 +            };
 +            for &workload in workloads {
 +                let result = client
-+                    .body_expecting(&id, workload, None, None, expected)
++                    .body_expecting(&id, workload, None, None, None, expected)
 +                    .await;
 +                // A queue request retries a stall on the same primary, which may answer.
 +                if backup_bodies > 0 || workload == Workload::Stream {
@@ -411,10 +506,10 @@ index 2aec663d..634ebadc 100644
      async fn a_stream_read_gives_up_without_a_download_slot() {
          let corpus = Corpus::generate(1025, 1, 1024);
 diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
-index a4e69ff7..c6177de5 100644
+index 355a569c..efa5e73e 100644
 --- a/crates/nntp/tests/client.rs
 +++ b/crates/nntp/tests/client.rs
-@@ -130,7 +130,7 @@ async fn client_fails_over_and_reports_misses_conclusively() {
+@@ -379,7 +379,7 @@ async fn client_fails_over_and_reports_misses_conclusively() {
      let client = Client::new([
          provider(dead, 0, None, &downloads),
          provider(empty.addr().port(), 0, None, &downloads),
@@ -423,7 +518,7 @@ index a4e69ff7..c6177de5 100644
      ]);
      for (index, article) in corpus.articles.iter().enumerate() {
          let body = body(&client, &article.message_id).await.unwrap();
-@@ -351,9 +351,10 @@ async fn a_corrupt_copy_is_damage_only_when_no_provider_failed() {
+@@ -601,9 +601,10 @@ async fn a_corrupt_copy_is_damage_only_when_no_provider_failed() {
          for &kind in kinds {
              servers.push(start(kind, &corpus).await);
          }
@@ -436,7 +531,16 @@ index a4e69ff7..c6177de5 100644
          );
  
          let result = body(&client, id).await.map(|b| b.data.to_vec());
-@@ -827,7 +828,7 @@ async fn a_stalled_stream_read_fails_over_without_retrying() {
+@@ -823,7 +824,7 @@ async fn short_trailerless_body_fails_over() {
+     let downloads = Downloads::new(16);
+     let client = Client::new([
+         provider(short, 0, None, &downloads),
+-        provider(full.addr().port(), 1, None, &downloads),
++        provider(full.addr().port(), 0, None, &downloads),
+     ]);
+     let body = body(&client, "t-0@loopback").await.unwrap();
+     assert_eq!(&*body.data, data);
+@@ -1241,7 +1242,7 @@ async fn a_stalled_stream_read_fails_over_without_retrying() {
              pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
              ..provider(port, 0, None, &downloads)
          },
@@ -445,7 +549,7 @@ index a4e69ff7..c6177de5 100644
      ]);
  
      let started = std::time::Instant::now();
-@@ -900,16 +901,18 @@ async fn a_hung_new_connection_does_not_stall_playback() {
+@@ -1348,16 +1349,18 @@ async fn a_hung_new_connection_does_not_stall_playback() {
  }
  
  #[tokio::test]
@@ -470,3 +574,16 @@ index a4e69ff7..c6177de5 100644
  }
  
  #[tokio::test]
+diff --git a/crates/nntp/tests/socks.rs b/crates/nntp/tests/socks.rs
+index 07603ea1..23fc68c6 100644
+--- a/crates/nntp/tests/socks.rs
++++ b/crates/nntp/tests/socks.rs
+@@ -283,7 +283,7 @@ async fn a_tunnel_refused_for_one_provider_cascades_to_the_next_through_the_prox
+         "second",
+         endpoint("second.invalid", 119, TlsMode::Plain, route),
+     );
+-    second.priority = 1;
++    second.priority = 0;
+     let client = Client::new([first, second]);
+ 
+     let article = &corpus.articles[0];

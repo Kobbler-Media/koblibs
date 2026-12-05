@@ -9,7 +9,7 @@ use crate::jobs::headless;
 use crate::jobs::store::{Plan, Planned};
 use crate::repair::recovery::Par2s;
 use crate::repair::{self, Spool};
-use crate::vendor::core::{FileMeta, NzbFile, Par2Proof, Segment, Segments};
+use crate::vendor::core::{FileMeta, NzbFile, Segment, Segments};
 use crate::vendor::nntp::{Body, BodyExpectation};
 use crate::vendor::par2::{self, hash_16k};
 use crate::vendor::queue::names::{self, Kind};
@@ -129,7 +129,7 @@ pub async fn raw(fetcher: &Fetcher, nzb: &Nzb, par2: &Par2s) -> Result<Plan, Fai
             ),
             meta: FileMeta::Nzb(NzbFile {
                 segments,
-                proof: matched.and_then(|f| proof(slice_sizes.get(&f.id).copied()?, f)),
+                proof: matched.and_then(|f| repair::proof(slice_sizes.get(&f.id).copied()?, f)),
             }),
             crc32: None,
             member: false,
@@ -293,19 +293,6 @@ fn uneven(file: &File) -> String {
     )
 }
 
-fn proof(slice_size: u64, file: &par2::File) -> Option<Par2Proof> {
-    (!file.slices.is_empty()).then_some(Par2Proof {
-        set_id: None,
-        file_length: file.length,
-        slice_size: u32::try_from(slice_size).ok()?,
-        slice_md5: file.slices.iter().map(|s| s.md5).collect(),
-        slice_crc32: file.slices.iter().map(|s| s.crc32).collect(),
-        file_id: file.id,
-        file_md5: file.hash,
-        md5_16k: file.hash_16k,
-    })
-}
-
 fn unique(taken: &mut HashSet<String>, name: String) -> String {
     let mut candidate = name.clone();
     let mut n = 1;
@@ -342,6 +329,7 @@ mod tests {
             file_size: 0,
             part: Some(1),
             total: Some(total),
+            announced: 4,
             name_crc: None,
         }
     }

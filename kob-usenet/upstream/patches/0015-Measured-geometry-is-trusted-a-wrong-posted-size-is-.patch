@@ -1,133 +1,99 @@
-From 21af89fdaf79790ab0b15b29cd551f4a9e9ffdc0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 01:37:09 +1100
-Subject: [PATCH] Measured geometry is trusted; a wrong posted size is kept,
- not assumed
+Subject: [PATCH 15/51] Measured geometry is trusted; a wrong posted size is
+ kept, not assumed
 
 Unevenly split files had their measured, exact sizes stored untrusted, so stream
 reads checked no offset or length and a wrong article under a segment's id was
 served. A file whose =ybegin size= is wrong (disproved by its last part or PAR2)
 was trusted but checked against its decoded size, so every article was refused.
-Segments now keep the posted size when it differs (blob version 5).
+Segments now keep the posted size when it differs (blob version 6).
 ---
- crates/core/src/blob.rs    | 104 ++++++++++++++++++++++++++++++++-----
- crates/core/src/meta.rs    |  10 ++++
- crates/import/src/apply.rs |   1 +
- crates/queue/src/import.rs |   8 ++-
- crates/vfs/src/reader.rs   |   2 +-
- 5 files changed, 109 insertions(+), 16 deletions(-)
+ crates/core/src/blob.rs             | 80 +++++++++++++++++++++++++++--
+ crates/core/src/meta.rs             | 10 ++++
+ crates/import/src/apply.rs          |  1 +
+ crates/queue/src/import/layout.rs   |  7 ++-
+ crates/queue/src/import/volume.rs   |  1 +
+ crates/queue/src/repair/metadata.rs |  1 +
+ crates/vfs/src/reader.rs            |  2 +-
+ 7 files changed, 96 insertions(+), 6 deletions(-)
 
 diff --git a/crates/core/src/blob.rs b/crates/core/src/blob.rs
-index 26d789ea..faf23eda 100644
+index bdd0a282..010d8fa9 100644
 --- a/crates/core/src/blob.rs
 +++ b/crates/core/src/blob.rs
-@@ -20,8 +20,10 @@
- //! Metadata versions: 1 = no encryption; 2 = adds [`MultipartFile::crypt`]; 3 = v2 layout
+@@ -21,9 +21,11 @@
  //! whose segments may have an empty id (an article the NZB never listed), so older readers
  //! refuse it instead of asking providers for ""; 4 = (v2 metadata, recovery-set IDs), with
--//! one optional ID per source file/volume. Writers emit the lowest version that holds
--//! the data, so files without newer features stay readable by older readers.
-+//! one optional ID per source file/volume; 5 = (v4, posted sizes), with one
-+//! [`Segments::posted_size`](crate::Segments::posted_size) per source file/volume. Writers
-+//! emit the lowest version that holds the data, so files without newer features stay
-+//! readable by older readers.
+ //! one optional ID per source file/volume; 5 = (metadata with [`FileMeta::Sliced`],
+-//! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
+-//! newer variant never passes under an older version. Writers emit the lowest version
+-//! that holds the data, so files without newer features stay readable by older readers.
++//! recovery-set IDs); 6 = (v5, posted sizes), with one
++//! [`Segments::posted_size`](crate::Segments::posted_size) per run. Versions 2 to 4 decode
++//! through a frozen copy of the enum, so a newer variant never passes under an older
++//! version. Writers emit the lowest version that holds the data, so files without newer
++//! features stay readable by older readers.
  
  use serde::{Deserialize, Serialize};
  use std::io::Read as _;
-@@ -31,7 +33,7 @@ use crate::{FileMeta, FilePart, MultipartFile, NzbFile};
+@@ -34,7 +36,7 @@ use crate::{FileMeta, FilePart, MultipartFile, NzbFile, SlicedFile};
  const MAGIC: &[u8; 3] = b"IDB";
  const HEADER_LEN: usize = 6;
  /// Current metadata layout.
--pub const META_VERSION: u16 = 4;
-+pub const META_VERSION: u16 = 5;
+-pub const META_VERSION: u16 = 5;
++pub const META_VERSION: u16 = 6;
  /// Current NZB layout.
  pub const NZB_VERSION: u16 = 1;
  const ZSTD_LEVEL: i32 = 3;
-@@ -59,6 +61,8 @@ pub enum Error {
-     Payload(#[from] postcard::Error),
-     #[error("metadata recovery-set IDs do not match its proofs")]
+@@ -64,6 +66,8 @@ pub enum Error {
      RecoverySets,
+     #[error("sliced metadata is malformed: {0}")]
+     Slices(&'static str),
 +    #[error("metadata posted sizes do not match its files")]
 +    PostedSizes,
      #[error("decompressed blob exceeds its {0}-byte allowance")]
      Limit(usize),
  }
-@@ -123,6 +127,13 @@ pub fn encode_meta(meta: &FileMeta) -> Result<Vec<u8>, Error> {
-             .map(|p| p.proof.as_ref().and_then(|p| p.set_id))
-             .collect(),
-     };
-+    let posted: Vec<_> = match meta {
-+        FileMeta::Nzb(file) => vec![file.segments.posted_size],
-+        FileMeta::Multipart(file) => file.parts.iter().map(|p| p.segments.posted_size).collect(),
-+    };
+@@ -144,6 +148,13 @@ pub fn encode_meta(meta: &FileMeta) -> Result<Vec<u8>, Error> {
+         .iter()
+         .map(|r| r.proof.and_then(|p| p.set_id))
+         .collect();
++    let posted: Vec<_> = meta.runs().iter().map(|r| r.segments.posted_size).collect();
 +    if posted.iter().any(Option::is_some) {
-+        return encode(Kind::Meta, 5, &postcard::to_stdvec(&(meta, sets, posted))?);
-+    }
-     if sets.iter().any(Option::is_some) {
-         return encode(Kind::Meta, 4, &postcard::to_stdvec(&(meta, sets))?);
-     }
-@@ -160,19 +171,24 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
-         4 => {
-             let (mut meta, sets): (FileMeta, Vec<Option<[u8; 16]>>) =
-                 postcard::from_bytes(&payload)?;
--            let proofs: Vec<_> = match &mut meta {
--                FileMeta::Nzb(file) => vec![&mut file.proof],
--                FileMeta::Multipart(file) => file.parts.iter_mut().map(|p| &mut p.proof).collect(),
-+            apply_sets(&mut meta, sets)?;
-+            Ok(meta)
++        if let FileMeta::Sliced(f) = meta {
++            check_slices(f)?;
 +        }
-+        5 => {
-+            let (mut meta, sets, posted): (FileMeta, Vec<Option<[u8; 16]>>, Vec<Option<u64>>) =
++        return encode(Kind::Meta, 6, &postcard::to_stdvec(&(meta, sets, posted))?);
++    }
+     let v2 = match meta {
+         FileMeta::Nzb(f) => MetaV2::Nzb(f),
+         FileMeta::Multipart(f) => MetaV2::Multipart(f),
+@@ -197,6 +208,22 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
+             }
+             with_sets(meta, sets)
+         }
++        6 => {
++            let (meta, sets, posted): (FileMeta, Vec<Option<[u8; 16]>>, Vec<Option<u64>>) =
 +                postcard::from_bytes(&payload)?;
-+            apply_sets(&mut meta, sets)?;
-+            let segments: Vec<_> = match &mut meta {
-+                FileMeta::Nzb(file) => vec![&mut file.segments],
-+                FileMeta::Multipart(file) => {
-+                    file.parts.iter_mut().map(|p| &mut p.segments).collect()
-+                }
-             };
--            if proofs.len() != sets.len() {
--                return Err(Error::RecoverySets);
++            if let FileMeta::Sliced(f) = &meta {
++                check_slices(f)?;
++            }
++            let mut meta = with_sets(meta, sets)?;
++            let segments = meta.segment_lists_mut();
 +            if segments.len() != posted.len() {
 +                return Err(Error::PostedSizes);
-             }
--            for (proof, set) in proofs.into_iter().zip(sets) {
--                match proof {
--                    Some(proof) => proof.set_id = set,
--                    None if set.is_some() => return Err(Error::RecoverySets),
--                    None => {}
--                }
++            }
 +            for (segments, posted) in segments.into_iter().zip(posted) {
 +                segments.posted_size = posted;
-             }
-             Ok(meta)
-         }
-@@ -183,6 +199,24 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
-     }
- }
- 
-+fn apply_sets(meta: &mut FileMeta, sets: Vec<Option<[u8; 16]>>) -> Result<(), Error> {
-+    let proofs: Vec<_> = match meta {
-+        FileMeta::Nzb(file) => vec![&mut file.proof],
-+        FileMeta::Multipart(file) => file.parts.iter_mut().map(|p| &mut p.proof).collect(),
-+    };
-+    if proofs.len() != sets.len() {
-+        return Err(Error::RecoverySets);
-+    }
-+    for (proof, set) in proofs.into_iter().zip(sets) {
-+        match proof {
-+            Some(proof) => proof.set_id = set,
-+            None if set.is_some() => return Err(Error::RecoverySets),
-+            None => {}
++            }
++            Ok(meta)
 +        }
-+    }
-+    Ok(())
-+}
-+
- pub fn encode_nzb(xml: &[u8]) -> Result<Vec<u8>, Error> {
-     encode(Kind::Nzb, NZB_VERSION, xml)
- }
-@@ -244,6 +278,7 @@ mod tests {
+         version => Err(Error::UnsupportedVersion {
+             kind: Kind::Meta,
+             version,
+@@ -327,6 +354,7 @@ mod tests {
              sizes_trusted: true,
              missing: vec![2],
              corrupt: vec![],
@@ -135,17 +101,20 @@ index 26d789ea..faf23eda 100644
          }
      }
  
-@@ -405,6 +440,47 @@ mod tests {
-         assert_eq!(decode_meta(&bytes).expect("decodes"), gap);
+@@ -590,6 +618,50 @@ mod tests {
+         }
      }
  
 +    #[test]
-+    fn a_posted_size_survives_only_in_version_5() {
++    fn a_posted_size_survives_only_in_version_6() {
 +        let plain = FileMeta::Nzb(NzbFile {
 +            segments: segments(2),
 +            proof: None,
 +        });
-+        assert_eq!(Blob::parse(&encode_meta(&plain).unwrap()).unwrap().version, 1);
++        assert_eq!(
++            Blob::parse(&encode_meta(&plain).unwrap()).unwrap().version,
++            1
++        );
 +        let mut lying = segments(2);
 +        lying.posted_size = Some(1_000_000);
 +        let metas = [
@@ -175,7 +144,7 @@ index 26d789ea..faf23eda 100644
 +        ];
 +        for meta in metas {
 +            let bytes = encode_meta(&meta).unwrap();
-+            assert_eq!(Blob::parse(&bytes).unwrap().version, 5);
++            assert_eq!(Blob::parse(&bytes).unwrap().version, 6);
 +            assert_eq!(decode_meta(&bytes).unwrap(), meta);
 +        }
 +    }
@@ -184,10 +153,10 @@ index 26d789ea..faf23eda 100644
      fn readers_reject_foreign_kinds_and_future_versions() {
          let nzb = encode_nzb(b"<nzb/>").expect("encodes");
 diff --git a/crates/core/src/meta.rs b/crates/core/src/meta.rs
-index 4b7c9cc6..4676fd2c 100644
+index f0c4091e..603e703f 100644
 --- a/crates/core/src/meta.rs
 +++ b/crates/core/src/meta.rs
-@@ -88,6 +88,10 @@ pub struct Segments {
+@@ -220,6 +220,10 @@ pub struct Segments {
      pub missing: Vec<u32>,
      /// Ascending indices that decoded corrupt on every provider.
      pub corrupt: Vec<u32>,
@@ -198,9 +167,9 @@ index 4b7c9cc6..4676fd2c 100644
  }
  
  impl Segments {
-@@ -95,6 +99,12 @@ impl Segments {
-     pub fn size(&self) -> u64 {
-         self.items.iter().map(|s| u64::from(s.size)).sum()
+@@ -242,6 +246,12 @@ impl Segments {
+             .chain(&self.corrupt)
+             .all(|&i| self.holds(i))
      }
 +
 +    /// The `=ybegin size=` the articles carry.
@@ -212,10 +181,10 @@ index 4b7c9cc6..4676fd2c 100644
  
  #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 diff --git a/crates/import/src/apply.rs b/crates/import/src/apply.rs
-index ba55beb2..f0d6a879 100644
+index ddc36733..8f5f8aeb 100644
 --- a/crates/import/src/apply.rs
 +++ b/crates/import/src/apply.rs
-@@ -1726,6 +1726,7 @@ fn segments(
+@@ -1651,6 +1651,7 @@ fn segments(
          sizes_trusted: sized.trusted,
          missing,
          corrupt,
@@ -223,11 +192,11 @@ index ba55beb2..f0d6a879 100644
      }
  }
  
-diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
-index d421f073..258148a7 100644
---- a/crates/queue/src/import.rs
-+++ b/crates/queue/src/import.rs
-@@ -1089,11 +1089,15 @@ async fn layout(
+diff --git a/crates/queue/src/import/layout.rs b/crates/queue/src/import/layout.rs
+index 6897cd5e..195759c8 100644
+--- a/crates/queue/src/import/layout.rs
++++ b/crates/queue/src/import/layout.rs
+@@ -112,11 +112,15 @@ pub(super) async fn layout(
                      {
                          short = gap;
                      }
@@ -242,9 +211,9 @@ index d421f073..258148a7 100644
 +            measure(job, &name, &ids, complete, short).await?
 +        }
      };
-     cached.push((head, first.data));
-     job.bodies().extend(cached);
-@@ -1114,6 +1118,7 @@ async fn layout(
+     for (id, held) in cached {
+         job.hold(id, held);
+@@ -141,6 +145,7 @@ pub(super) async fn layout(
                  sizes_trusted: trusted,
                  missing: Vec::new(),
                  corrupt: Vec::new(),
@@ -252,7 +221,11 @@ index d421f073..258148a7 100644
              },
              offset: 0,
              data: ByteRange { start: 0, end },
-@@ -1364,6 +1369,7 @@ impl Volume {
+diff --git a/crates/queue/src/import/volume.rs b/crates/queue/src/import/volume.rs
+index e584c93d..32593fe1 100644
+--- a/crates/queue/src/import/volume.rs
++++ b/crates/queue/src/import/volume.rs
+@@ -366,6 +366,7 @@ impl Volume {
                          sizes_trusted: part.segments.sizes_trusted,
                          missing: Vec::new(),
                          corrupt: Vec::new(),
@@ -260,16 +233,28 @@ index d421f073..258148a7 100644
                      },
                      offset,
                      data: ByteRange {
+diff --git a/crates/queue/src/repair/metadata.rs b/crates/queue/src/repair/metadata.rs
+index 056adcb8..593e020c 100644
+--- a/crates/queue/src/repair/metadata.rs
++++ b/crates/queue/src/repair/metadata.rs
+@@ -164,6 +164,7 @@ impl VerifiedSource {
+                 sizes_trusted: true,
+                 missing: Vec::new(),
+                 corrupt: Vec::new(),
++                posted_size: None,
+             },
+         })
+     }
 diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
-index 31856fad..a9cef2b9 100644
+index 13bb64c4..c0810009 100644
 --- a/crates/vfs/src/reader.rs
 +++ b/crates/vfs/src/reader.rs
-@@ -128,7 +128,7 @@ fn prefetch(read_ahead: u64, size: u64, floor: Option<usize>) -> usize {
- /// segments are the whole posted file, so trusted sizes also give its `=ybegin size`.
- fn layout(segments: &Segments, offset: u64, whole: bool) -> impl Iterator<Item = Segment> + '_ {
-     let trusted = segments.sizes_trusted;
--    let file_size = (trusted && whole).then(|| segments.size());
-+    let file_size = (trusted && whole).then(|| segments.posted_size());
-     segments.items.iter().scan(offset, move |at, s| {
-         let expected = BodyExpectation {
-             offset: trusted.then_some(*at),
+@@ -234,7 +234,7 @@ fn append_layout(
+ ) -> Result<(), Error> {
+     let expects = Expect::for_run(segments, at, data);
+     let expected = BodyExpectation {
+-        file_size: (segments.sizes_trusted && whole).then(|| segments.size()),
++        file_size: (segments.sizes_trusted && whole).then(|| segments.posted_size()),
+         ..BodyExpectation::NONE
+     };
+     for (s, expect) in segments.items.iter().zip(expects) {

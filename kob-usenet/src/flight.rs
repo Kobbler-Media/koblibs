@@ -59,6 +59,7 @@ impl Flights {
     ) -> Result<Reader, vfs::Error> {
         Reader::new(
             meta,
+            None,
             client,
             &self.budget,
             Some(&self.cache),

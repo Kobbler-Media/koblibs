@@ -1,31 +1,31 @@
-From abbb8ffb02e9aa8fba77929b2cfbb62805d3e240 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sun, 22 Nov 2026 22:10:30 +1100
-Subject: [PATCH 01/13] Lift B: per-operation lanes (fork 0156be60)
+Subject: [PATCH 01/51] Lift B: per-operation lanes (fork 0156be60)
 
 Lane test uses upstream LoopbackServer::hold_article instead of the fork's
 start_gated_many (fork e78f37e8 testkit gate not lifted).
 ---
  crates/nntp/src/client.rs   |  63 ++++++++++++++++-
  crates/nntp/src/lib.rs      |   2 +-
- crates/nntp/src/pool.rs     |  35 +++++++---
+ crates/nntp/src/pool.rs     |  49 ++++++++++---
  crates/nntp/tests/client.rs | 135 ++++++++++++++++++++++++++++++++++++
- 4 files changed, 225 insertions(+), 10 deletions(-)
+ 4 files changed, 236 insertions(+), 13 deletions(-)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index c11bf9ab..203789b2 100644
+index 0840e30b..c782b6d2 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -1,5 +1,5 @@
  use std::collections::HashMap;
 -use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
- use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
  use std::time::{Duration, Instant};
  
-@@ -15,6 +15,23 @@ use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
+@@ -17,6 +17,23 @@ use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
  use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
- use crate::{Error, Progress};
+ use crate::{ArticleFuture, Error, Progress};
  
 +/// Requests in one lane may pipeline together, but never behind another lane's
 +/// unfinished reply. Import jobs use distinct lanes so a stalled job cannot capture
@@ -47,7 +47,7 @@ index c11bf9ab..203789b2 100644
  /// Sees every body a request returns, with the message-id, who asked, and whether the
  /// caller had already left (the reply was drained to keep the connection in sync).
  pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
-@@ -384,6 +401,50 @@ impl Client {
+@@ -578,6 +595,50 @@ impl Client {
          self.body_tagged(message_id, tag).await
      }
  
@@ -59,7 +59,7 @@ index c11bf9ab..203789b2 100644
 +        lane: Lane,
 +        workload: Workload,
 +        probe: Option<&Probe>,
-+        begin: Option<u64>,
++        expect: Option<Expect>,
 +    ) -> Result<Body, Error> {
 +        self.body_tagged(
 +            message_id,
@@ -67,7 +67,7 @@ index c11bf9ab..203789b2 100644
 +                lane: Some(lane),
 +                workload,
 +                probe: probe.cloned(),
-+                begin,
++                expect,
 +                ..Tag::UNTRACKED
 +            },
 +        )
@@ -99,20 +99,20 @@ index c11bf9ab..203789b2 100644
      /// connection rather than pipeline behind another request.
      pub async fn hedge(
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
-index 348c5bc0..8940ec65 100644
+index 34db3921..611bb09b 100644
 --- a/crates/nntp/src/lib.rs
 +++ b/crates/nntp/src/lib.rs
-@@ -23,7 +23,7 @@ use bytes::Bytes;
+@@ -24,7 +24,7 @@ use bytes::Bytes;
  
- pub use article::{Body, MAX_DECODED_LEN};
+ pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
  pub use bandwidth::Bandwidth;
--pub use client::{BodySink, Client, Lease, Provider};
-+pub use client::{BodySink, Client, Lane, Lease, Provider};
- pub use connection::{Connection, ConnectionStats, Endpoint, Phase, Progress, Timing, TlsMode};
- pub use downloads::Downloads;
- pub use pool::{Pool, PoolConfig};
+-pub use client::{BodySink, Client, Lease, Provider, RepairKey, RepairLookup};
++pub use client::{BodySink, Client, Lane, Lease, Provider, RepairKey, RepairLookup};
+ pub use connection::{
+     Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
+     TlsMode,
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 2b3702a1..91b0afba 100644
+index dbca80dc..7944614a 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
 @@ -1,7 +1,7 @@
@@ -125,15 +125,15 @@ index 2b3702a1..91b0afba 100644
  use std::task::Poll;
  use std::time::{Duration, Instant};
 @@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
- use tokio::time::timeout;
+ use tokio_util::sync::CancellationToken;
  
- use crate::article::Body;
+ use crate::article::{Body, Expect};
 -use crate::client::BodySink;
 +use crate::client::{BodySink, Lane};
  use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
  use crate::downloads::{Downloads, Permit};
- use crate::stats::{Stats, Workload, outcome};
-@@ -152,6 +152,7 @@ pub(crate) enum Failure {
+ use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
+@@ -273,6 +273,7 @@ pub(crate) enum Failure {
  }
  
  struct Worker {
@@ -141,7 +141,7 @@ index 2b3702a1..91b0afba 100644
      tx: mpsc::Sender<Request>,
      load: Arc<AtomicUsize>,
      task: tokio::task::AbortHandle,
-@@ -181,6 +182,7 @@ pub(crate) struct Tag {
+@@ -302,6 +303,7 @@ pub(crate) struct Tag {
      pub(crate) fresh: bool,
      /// A provider's miss is remembered, so later requests skip that provider.
      pub(crate) remember: bool,
@@ -149,7 +149,7 @@ index 2b3702a1..91b0afba 100644
  }
  
  impl Tag {
-@@ -194,6 +196,7 @@ impl Tag {
+@@ -315,6 +317,7 @@ impl Tag {
          sink: None,
          fresh: false,
          remember: true,
@@ -157,18 +157,28 @@ index 2b3702a1..91b0afba 100644
      };
  
      fn step(&self, step: Step) {
-@@ -384,7 +387,7 @@ impl Pool {
-             reserved
+@@ -543,7 +546,8 @@ impl Pool {
          };
+         let (reserved, probe) = reserved;
          // Dropping a new connection's load leaves it idle in the pool.
--        join_all((0..reserved).map(|_| self.open(self.connecting(), None))).await;
-+        join_all((0..reserved).map(|_| self.open(self.connecting(), None, None))).await;
+-        join_all((0..reserved).map(|i| self.open(self.slot(probe.filter(|_| i == 0)), None))).await;
++        join_all((0..reserved).map(|i| self.open(self.slot(probe.filter(|_| i == 0)), None, None)))
++            .await;
      }
  
      /// Ends every connection now, abandoning the requests on them.
-@@ -535,7 +538,8 @@ impl Pool {
-             }
+@@ -661,7 +665,7 @@ impl Pool {
+                 continue;
+             };
+             let _retrying = Retrying(self);
+-            return match self.open(self.slot(probe), None).await {
++            return match self.open(self.slot(probe), None, None).await {
+                 Ok(Some(_)) => Ok(()),
+                 Ok(None) => Err(self
+                     .connect_error()
+@@ -847,7 +851,8 @@ impl Pool {
              .ok_or(Failure::Request(Error::Closed))?;
+             let held = Held::count(tag.probe.as_ref(), &download);
              tag.step(Step::Permitted { provider });
 -            let (tx, load, ahead, connection) = self.worker(stream, tag.fresh, deadline).await?;
 +            let (tx, load, ahead, connection) =
@@ -176,7 +186,7 @@ index 2b3702a1..91b0afba 100644
              budget = budget.saturating_sub(admitted.elapsed());
              tag.step(Step::Connected {
                  provider,
-@@ -587,6 +591,7 @@ impl Pool {
+@@ -905,6 +910,7 @@ impl Pool {
          stream: bool,
          fresh: bool,
          deadline: Option<tokio::time::Instant>,
@@ -184,7 +194,7 @@ index 2b3702a1..91b0afba 100644
      ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
          let (mut impatient, mut first) = (false, true);
          loop {
-@@ -618,6 +623,12 @@ impl Pool {
+@@ -940,6 +946,12 @@ impl Pool {
                      .workers
                      .iter()
                      .filter(|worker| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
@@ -197,7 +207,7 @@ index 2b3702a1..91b0afba 100644
                      .min_by_key(|w| w.load.load(Ordering::Relaxed));
                  let reserved = match best {
                      // Spread before pipelining: providers cap bandwidth per connection,
-@@ -627,6 +638,12 @@ impl Pool {
+@@ -949,6 +961,12 @@ impl Pool {
                              || (!fresh && (impatient || (!spare && state.connecting == 0))) =>
                      {
                          let ahead = w.load.load(Ordering::Relaxed);
@@ -210,32 +220,57 @@ index 2b3702a1..91b0afba 100644
                          return Ok((
                              w.tx.clone(),
                              Load::watched(&w.load, &self.changed),
-@@ -662,7 +679,7 @@ impl Pool {
+@@ -991,7 +1009,7 @@ impl Pool {
                  let until = deadline
                      .filter(|_| !(stream && live))
                      .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
--                let mut open = Box::pin(self.open(self.connecting(), until));
-+                let mut open = Box::pin(self.open(self.connecting(), until, lane));
+-                let mut open = Box::pin(self.open(self.slot(probe), until));
++                let mut open = Box::pin(self.open(self.slot(probe), until, lane));
                  let opened = if stream && live {
                      let mut patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
                      if let Some(deadline) = deadline {
-@@ -707,6 +724,7 @@ impl Pool {
+@@ -1042,6 +1060,7 @@ impl Pool {
          &self,
-         connecting: Connecting,
+         slot: Slot,
          until: Option<tokio::time::Instant>,
 +        lane: Option<Lane>,
      ) -> impl Future<Output = Result<Option<(mpsc::Sender<Request>, Load, u32)>, Failure>> + Send + 'static
      {
          let (endpoint, config) = (self.endpoint.clone(), self.config);
-@@ -834,6 +852,7 @@ impl Pool {
-             state.connect_error = None;
-             state.connected = true;
-             state.workers.push(Worker {
-+                lane: AtomicU64::new(lane.map_or(0, |lane| lane.0)),
-                 tx: tx.clone(),
-                 load,
-                 task: task.abort_handle(),
-@@ -1080,17 +1099,17 @@ mod tests {
+@@ -1251,8 +1270,14 @@ impl Pool {
+                             "provider accepts new connections again"
+                         );
+                     }
+-                    let worker =
+-                        slot.start(&mut state, conn, config, usage, endpoint.host().to_owned());
++                    let worker = slot.start(
++                        &mut state,
++                        conn,
++                        config,
++                        usage,
++                        endpoint.host().to_owned(),
++                        lane,
++                    );
+                     drop(state);
+                     changed.notify_waiters();
+                     return Ok(Some(worker));
+@@ -1330,6 +1355,7 @@ impl Slot {
+         config: PoolConfig,
+         usage: Option<Arc<Usage>>,
+         host: String,
++        lane: Option<Lane>,
+     ) -> (mpsc::Sender<Request>, Load, u32) {
+         state.connecting -= 1;
+         self.connecting = false;
+@@ -1346,6 +1372,7 @@ impl Slot {
+         state.connect_error = None;
+         state.connected = true;
+         state.workers.push(Worker {
++            lane: AtomicU64::new(lane.map_or(0, |lane| lane.0)),
+             tx: tx.clone(),
+             load,
+             task: task.abort_handle(),
+@@ -1571,17 +1598,17 @@ mod tests {
          let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
          let deadline = Some(tokio::time::Instant::now());
          assert!(matches!(
@@ -257,10 +292,10 @@ index 2b3702a1..91b0afba 100644
          };
          assert_eq!(reused, connection);
 diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
-index 2f820a76..db12dcca 100644
+index 7ab2ec83..0132e1a6 100644
 --- a/crates/nntp/tests/client.rs
 +++ b/crates/nntp/tests/client.rs
-@@ -1207,3 +1207,138 @@ async fn requests_during_the_connect_backoff_count_one_connect_failure() {
+@@ -1658,3 +1658,138 @@ async fn requests_during_the_connect_backoff_count_one_connect_failure() {
          "every caller still saw its failure"
      );
  }

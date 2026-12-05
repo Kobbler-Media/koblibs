@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::vendor::core::repair::Omitted;
 use crate::vendor::core::trace::{self, Probe};
 use tokio::sync::OwnedRwLockWriteGuard;
 use tokio_util::sync::CancellationToken;
 
-use crate::vendor::nntp::article::Body;
+use crate::vendor::nntp::article::{Body, Expect, Placement};
 use crate::vendor::nntp::breaker::{Breaker, Outcome};
 use crate::vendor::nntp::connection::validate_message_id;
+use crate::vendor::nntp::downloads::Downloads;
 use crate::vendor::nntp::missing::{Missing, UNSTREAMABLE};
 use crate::vendor::nntp::pool::{Command, Failure, Load, Pool, Tag, join_all};
 use crate::vendor::nntp::stages::{StageClock, StageMetrics};
 use crate::vendor::nntp::stats::{self, ProviderStats, Rescue, Stats, Workload};
-use crate::vendor::nntp::{BodyExpectation, Error, Progress};
+use crate::vendor::nntp::{ArticleFuture, BodyExpectation, Error, Progress};
 
 /// Requests in one lane may pipeline together, but never behind another lane's
 /// unfinished reply. Import jobs use distinct lanes so a stalled job cannot capture
@@ -48,6 +50,16 @@ impl Default for Lane {
 /// caller had already left (the reply was drained to keep the connection in sync).
 pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
 
+/// None skips the lookup without allocating a future when no repairs can exist.
+pub type RepairLookup =
+    Box<dyn for<'a> Fn(RepairKey<'a>) -> Option<ArticleFuture<'a, Option<Body>>> + Send + Sync>;
+
+#[derive(Clone, Copy)]
+pub enum RepairKey<'a> {
+    Article(&'a str),
+    Omitted(&'a Omitted),
+}
+
 /// One provider's pool and its place in the cascade.
 pub struct Provider {
     pub pool: Pool,
@@ -77,6 +89,7 @@ pub struct Client {
     /// verified until the entry expires, so the next request fails over before serving.
     unstreamable: Arc<Missing>,
     sink: Arc<OnceLock<BodySink>>,
+    repairs: OnceLock<RepairLookup>,
     /// Rare (a miss followed by a hit), so a lock is fine.
     rescues: Mutex<HashMap<(u16, u16, trace::Outcome), u64>>,
     /// Background requests pass this before being counted; a [`Lease`] holds it shut.
@@ -85,6 +98,9 @@ pub struct Client {
     preempt: Arc<Mutex<Option<CancellationToken>>>,
     /// Requests admitted and not yet finished.
     admitted: Arc<AtomicUsize>,
+    /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
+    /// still hold their slots, which the current budget does not count.
+    retired: Mutex<Vec<Weak<Downloads>>>,
     foreground: Arc<AtomicUsize>,
     warm_lane: Lane,
     stages: Arc<StageMetrics>,
@@ -139,8 +155,8 @@ impl Entry {
     /// Request order: lower first.
     fn preference(&self, workload: Workload) -> (u32, bool, bool, usize) {
         // A due probe goes first on its level, or a peer serving every request
-        // keeps it from ever being sent.
-        let due = self.breaker.probe_due();
+        // keeps it from ever being sent. So does the probe after a refused login.
+        let due = self.breaker.probe_due() || self.provider.pool.probe_due();
         (
             self.provider.priority,
             self.breaker.is_open() && !due,
@@ -151,7 +167,7 @@ impl Entry {
 }
 
 impl Client {
-    /// Without providers every request fails with [`Error::Unavailable`].
+    /// Without providers, articles with no repair fail with [`Error::Unavailable`].
     pub fn new(providers: impl IntoIterator<Item = Provider>) -> Self {
         let client = Self {
             providers: RwLock::new(Arc::new([])),
@@ -159,10 +175,12 @@ impl Client {
             missing: Missing::default(),
             unstreamable: Arc::default(),
             sink: Arc::default(),
+            repairs: OnceLock::new(),
             rescues: Mutex::default(),
             gate: Arc::default(),
             preempt: Arc::default(),
             admitted: Arc::default(),
+            retired: Mutex::default(),
             foreground: Arc::default(),
             warm_lane: Lane::default(),
             stages: Arc::default(),
@@ -175,9 +193,25 @@ impl Client {
     /// that is not among them any more is retired: requests already on it finish, then
     /// its connections close. Pass a [`Pool`] clone to keep it.
     pub fn replace(&self, providers: impl IntoIterator<Item = Provider>) {
+        for pool in self.swap(providers) {
+            pool.close();
+        }
+    }
+
+    /// [`replace`](Self::replace), and closes the old pools at once: requests already on
+    /// a connection finish, and nothing opens another connection the old way. For a new
+    /// route to the providers, such as another SOCKS5 proxy.
+    pub fn retire(&self, providers: impl IntoIterator<Item = Provider>) {
+        for pool in self.swap(providers) {
+            pool.retire();
+        }
+    }
+
+    /// Installs `providers` and returns the pools that are not among them any more.
+    fn swap(&self, providers: impl IntoIterator<Item = Provider>) -> Vec<Pool> {
         let providers: Vec<Provider> = providers.into_iter().collect();
         let primary = providers.iter().map(|p| p.priority).min();
-        let next: Arc<[Entry]> = {
+        let next = {
             let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
             providers
                 .into_iter()
@@ -205,23 +239,35 @@ impl Client {
                         breaker: Breaker::new(),
                     }
                 })
-                .collect()
+                .collect::<Arc<[Entry]>>()
         };
-        let old = std::mem::replace(
+        let previous = std::mem::replace(
             &mut *self
                 .providers
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
             Arc::clone(&next),
         );
-        for entry in old.iter() {
-            if !next
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        for old in previous.iter().map(|e| e.provider.pool.downloads()) {
+            let kept = next
                 .iter()
-                .any(|e| e.provider.pool.same(&entry.provider.pool))
-            {
-                entry.provider.pool.retire();
+                .any(|e| Arc::ptr_eq(e.provider.pool.downloads(), old));
+            let known = retired.iter().any(|r| r.as_ptr() == Arc::as_ptr(old));
+            if !kept && !known {
+                retired.push(Arc::downgrade(old));
             }
         }
+        drop(retired);
+        previous
+            .iter()
+            .filter(|old| {
+                !next
+                    .iter()
+                    .any(|e| e.provider.pool.same(&old.provider.pool))
+            })
+            .map(|old| old.provider.pool.clone())
+            .collect()
     }
 
     #[must_use]
@@ -232,6 +278,78 @@ impl Client {
     /// Sets the [`BodySink`]; only the first call takes effect.
     pub fn set_sink(&self, sink: BodySink) {
         let _ = self.sink.set(sink);
+    }
+
+    /// Install the verified, committed repair source once, below every delivery method.
+    pub fn set_repairs(&self, lookup: RepairLookup) {
+        let _ = self.repairs.set(lookup);
+    }
+
+    pub fn has_repair_lookup(&self) -> bool {
+        self.repairs.get().is_some()
+    }
+
+    /// Whether callers must check repairs before bypassing this client with cached/filler bytes.
+    pub fn may_repair(&self, key: RepairKey<'_>) -> bool {
+        self.repairs.get().and_then(|lookup| lookup(key)).is_some()
+    }
+
+    /// Local bytes only. No provider, download permit, provider stats, or body sink.
+    pub async fn repaired(&self, id: &str, expect: Option<Expect>) -> Result<Option<Body>, Error> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let Some(read) = self
+            .repairs
+            .get()
+            .and_then(|lookup| lookup(RepairKey::Article(id)))
+        else {
+            return Ok(None);
+        };
+        validate_message_id(id)?;
+        let body = read.await?;
+        if let Some(body) = &body
+            && (body.data.is_empty()
+                || body.data.len() > crate::vendor::nntp::MAX_DECODED_LEN
+                || body
+                    .offset
+                    .checked_add(body.data.len() as u64)
+                    .is_none_or(|end| end > body.file_size)
+                || expect.is_some_and(|expect| !expect.admits_body(body)))
+        {
+            return Err(Error::Repair(
+                "posted range differs from the requested article",
+            ));
+        }
+        Ok(body)
+    }
+
+    pub async fn repaired_omitted(&self, key: &Omitted) -> Result<Option<Body>, Error> {
+        if key.generation < 0
+            || key.range.is_empty()
+            || key.range.end > key.file_length
+            || key.range.len() > crate::vendor::nntp::MAX_DECODED_LEN as u64
+        {
+            return Err(Error::Repair("invalid omitted article identity"));
+        }
+        let Some(read) = self
+            .repairs
+            .get()
+            .and_then(|lookup| lookup(RepairKey::Omitted(key)))
+        else {
+            return Ok(None);
+        };
+        let body = read.await?;
+        if let Some(body) = &body
+            && (body.offset != key.range.start
+                || body.data.len() as u64 != key.range.len()
+                || body.file_size != key.file_length)
+        {
+            return Err(Error::Repair(
+                "posted range differs from the omitted article",
+            ));
+        }
+        Ok(body)
     }
 
     /// Requests that skipped a provider because it recently lacked the article.
@@ -278,6 +396,7 @@ impl Client {
                     open_for: e.breaker.open_for(),
                     connected,
                     connect_error,
+                    paused: pool.paused(),
                     workloads,
                 }
             })
@@ -308,6 +427,25 @@ impl Client {
             .map(|e| e.provider.pool.free_permits())
     }
 
+    /// Global download permits in all. `None` without providers, and while requests
+    /// admitted before a [`Client::replace`] still hold slots of the replaced budget:
+    /// those slots count against neither budget, so held and total do not compare.
+    #[must_use]
+    pub fn total_permits(&self) -> Option<usize> {
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.retain(|r| {
+            r.upgrade()
+                .is_some_and(|d| d.available_permits() < d.total_permits())
+        });
+        if !retired.is_empty() {
+            return None;
+        }
+        drop(retired);
+        self.snapshot()
+            .first()
+            .map(|e| e.provider.pool.total_permits())
+    }
+
     /// Open connections across providers, and how many have no request on them.
     #[must_use]
     pub fn connections(&self) -> (usize, usize) {
@@ -327,6 +465,7 @@ impl Client {
             .iter()
             .filter(|entry| {
                 !entry.provider.pool.exhausted()
+                    && !entry.provider.pool.blocked()
                     && (!entry.breaker.is_open() || entry.breaker.probe_due())
             })
             .min_by_key(|entry| entry.preference(Workload::Stream))
@@ -405,9 +544,9 @@ impl Client {
         self.cancel_lease();
         let providers = self.snapshot();
         let healthy = || {
-            providers
-                .iter()
-                .filter(|e| !e.breaker.is_open() && !e.provider.pool.exhausted())
+            providers.iter().filter(|e| {
+                !e.breaker.is_open() && !e.provider.pool.exhausted() && !e.provider.pool.blocked()
+            })
         };
         let Some(level) = healthy().map(|e| e.provider.priority).min() else {
             return;
@@ -440,10 +579,44 @@ impl Client {
                     e.provider.pool.min_connections() > 0
                         && !e.breaker.is_open()
                         && !e.provider.pool.exhausted()
+                        && !e.provider.pool.blocked()
                 })
                 .map(|e| e.provider.pool.prewarm(e.provider.pool.min_connections())),
         )
         .await;
+    }
+
+    /// Tries a login to the provider with settings id `key` now, ending its pause when
+    /// it works, and closes its circuit once a connection is open. Shares a login
+    /// already being tried. Refused while a [`Lease`] is held, as the login could take
+    /// a connection the diagnostic counts on. `None` when no provider in use has that id.
+    pub async fn retry(&self, key: &str) -> Option<Result<(), Arc<str>>> {
+        let providers = self.snapshot();
+        let entry = providers.iter().find(|e| e.provider.key == key)?;
+        let Ok(_open) = self.gate.try_read() else {
+            return Some(Err(
+                "A speed test or tuning run is using the providers; try again when it ends.".into(),
+            ));
+        };
+        let result = entry.provider.pool.retry().await;
+        if result.is_ok() {
+            entry.breaker.reset();
+        }
+        Some(result)
+    }
+
+    /// Stops provider pools from accepting work. Waits up to `wait` for handshakes
+    /// and sockets to close; a handshake finishing later cannot publish a worker.
+    pub async fn close(&self, wait: Duration) {
+        let providers = self.snapshot();
+        for entry in providers.iter() {
+            entry.provider.pool.close();
+        }
+        let deadline = Instant::now() + wait;
+        while providers.iter().any(|e| e.provider.pool.occupied() > 0) && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Fetches and decodes one body (message-id without angle brackets); `probe` traces
@@ -466,22 +639,25 @@ impl Client {
     }
 
     /// [`body`](Self::body), sending decoded bytes to `progress` as they arrive once it is
-    /// wanted. With `begin` (the expected `=ypart` offset), a provider serving another
-    /// part of the posted file counts as corrupt and the next provider is tried.
+    /// wanted. With `expect` (where the caller's layout puts the article), a provider
+    /// serving a copy posted elsewhere counts as corrupt and the next provider is tried.
+    /// When no provider has a fitting copy the error is [`Error::Placement`], unless a
+    /// provider was skipped or failed.
     pub async fn body_with(
         &self,
         message_id: &str,
         workload: Workload,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
-        begin: Option<u64>,
+        expect: Option<Expect>,
     ) -> Result<Body, Error> {
         self.body_expecting(
             message_id,
             workload,
             probe,
             progress,
-            BodyExpectation::at(begin),
+            expect,
+            BodyExpectation::NONE,
         )
         .await
     }
@@ -495,16 +671,60 @@ impl Client {
         workload: Workload,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
+        expect: Option<Expect>,
         expected: BodyExpectation,
     ) -> Result<Body, Error> {
         let tag = Tag {
             workload,
             probe: probe.cloned(),
             progress: progress.cloned(),
+            expect,
             expected,
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
+    }
+
+    /// Provider-only BODY after a caller has checked repairs, or for diagnostics.
+    pub async fn provider_body_with(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        self.provider_body_expecting(
+            message_id,
+            workload,
+            probe,
+            progress,
+            expect,
+            BodyExpectation::NONE,
+        )
+        .await
+    }
+
+    /// [`provider_body_with`](Self::provider_body_with) also checked against
+    /// [`BodyExpectation`], as [`body_expecting`](Self::body_expecting) is.
+    pub async fn provider_body_expecting(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        expected: BodyExpectation,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload,
+            probe: probe.cloned(),
+            progress: progress.cloned(),
+            expect,
+            expected,
+            ..Tag::UNTRACKED
+        };
+        self.provider_body_tagged(message_id, tag).await
     }
 
     /// [`body_with`](Self::body_with) for a dry run: a provider's miss is not remembered,
@@ -516,12 +736,14 @@ impl Client {
         lane: Lane,
         workload: Workload,
         probe: Option<&Probe>,
+        expect: Option<Expect>,
         expected: BodyExpectation,
     ) -> Result<Body, Error> {
         let tag = Tag {
             lane: Some(lane),
             workload,
             probe: probe.cloned(),
+            expect,
             expected,
             remember: false,
             ..Tag::UNTRACKED
@@ -538,6 +760,7 @@ impl Client {
         lane: Lane,
         workload: Workload,
         probe: Option<&Probe>,
+        expect: Option<Expect>,
         expected: BodyExpectation,
     ) -> Result<Body, Error> {
         self.body_tagged(
@@ -546,12 +769,38 @@ impl Client {
                 lane: Some(lane),
                 workload,
                 probe: probe.cloned(),
+                expect,
                 expected,
                 ..Tag::UNTRACKED
             },
         )
         .await
     }
+    /// [`provider_body_with`](Self::provider_body_with) in one operation's lane, checked
+    /// against `expected` as in [`provider_body_expecting`](Self::provider_body_expecting).
+    pub async fn provider_body_in_lane(
+        &self,
+        message_id: &str,
+        lane: Lane,
+        workload: Workload,
+        probe: Option<&Probe>,
+        expect: Option<Expect>,
+        expected: BodyExpectation,
+    ) -> Result<Body, Error> {
+        self.provider_body_tagged(
+            message_id,
+            Tag {
+                lane: Some(lane),
+                workload,
+                probe: probe.cloned(),
+                expect,
+                expected,
+                ..Tag::UNTRACKED
+            },
+        )
+        .await
+    }
+
     /// A STAT in the same connection lane as that operation's BODY requests; `posted`
     /// as in [`BodyExpectation::posted`].
     pub async fn stat_in_lane(
@@ -592,6 +841,7 @@ impl Client {
             message_id,
             Tag {
                 workload,
+                expect: expected.offset.map(Expect::at),
                 expected,
                 ..Tag::UNTRACKED
             },
@@ -613,6 +863,7 @@ impl Client {
             Tag {
                 lane: Some(lane),
                 workload,
+                expect: expected.offset.map(Expect::at),
                 expected,
                 ..Tag::UNTRACKED
             },
@@ -626,18 +877,55 @@ impl Client {
         &self,
         message_id: &str,
         probe: Option<&Probe>,
+        expect: Option<Expect>,
+        expected: BodyExpectation,
+    ) -> Result<Body, Error> {
+        let local = match self.repaired(message_id, expect).await {
+            Ok(Some(body)) => return Ok(body),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        // A damaged local repair must not hide a provider's copy; report it if none has one.
+        self.provider_hedge(message_id, probe, expect, expected)
+            .await
+            .map_err(|error| local.unwrap_or(error))
+    }
+
+    /// Race a provider read after the caller has checked and validated repairs.
+    pub async fn provider_hedge(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        expect: Option<Expect>,
         expected: BodyExpectation,
     ) -> Result<Body, Error> {
         let tag = Tag {
             probe: probe.cloned(),
+            expect,
             expected,
             fresh: true,
             ..Tag::UNTRACKED
         };
-        self.body_tagged(message_id, tag).await
+        self.provider_body_tagged(message_id, tag).await
     }
 
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
+        let local = match self.repaired(message_id, tag.expect).await {
+            Ok(Some(body)) => return Ok(body),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        // A damaged local repair must not hide a provider's copy; report it if none has one.
+        let health = tag.workload == Workload::Health;
+        self.provider_body_tagged(message_id, tag)
+            .await
+            .map_err(|error| match local {
+                Some(Error::DamagedRepair(_)) if health => error,
+                other => other.unwrap_or(error),
+            })
+    }
+
+    async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
         let workload = tag.workload;
         let body = self
             .request(Command::Body, message_id, tag)
@@ -649,9 +937,25 @@ impl Client {
         Ok(body)
     }
 
-    /// Whether any provider has the article, with [`body`](Self::body)'s cascade, error
-    /// semantics and tracing.
+    /// Whether a verified repair or a provider can serve the article.
+    /// [`provider_stat`](Self::provider_stat) checks providers alone.
     pub async fn stat(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+    ) -> Result<(), Error> {
+        match self.repaired(message_id, None).await {
+            Ok(Some(_)) => return Ok(()),
+            Err(Error::DamagedRepair(_)) if workload == Workload::Health => {}
+            Err(error) => return Err(error),
+            Ok(None) => {}
+        }
+        self.provider_stat(message_id, workload, probe).await
+    }
+
+    /// Provider availability only, for diagnostics that must not count local repairs.
+    pub async fn provider_stat(
         &self,
         message_id: &str,
         workload: Workload,
@@ -748,16 +1052,46 @@ impl Client {
             return Err(Error::NotFound);
         }
         validate_message_id(message_id)?;
-        let workload = base.workload;
-        if command == Command::Body && matches!(workload, Workload::Stream | Workload::Cache) {
+        if command == Command::Body && matches!(base.workload, Workload::Stream | Workload::Cache) {
             base.stages = Some(StageClock::start(&self.stages));
         }
-        let _foreground = (workload == Workload::Stream).then(|| Load::acquire(&self.foreground));
-        let _admitted = self.admit(workload).await;
-        let providers = self.snapshot();
-        if providers.is_empty() {
-            return Err(Error::Unavailable);
+        let _foreground =
+            (base.workload == Workload::Stream).then(|| Load::acquire(&self.foreground));
+        let _admitted = self.admit(base.workload).await;
+        // A route change retires the pools under a request; it moves to the new ones once.
+        let mut providers = self.snapshot();
+        let mut moved = false;
+        loop {
+            let (result, retired) = self
+                .cascade(&providers, command, message_id, &mut base)
+                .await;
+            if result.is_err() && retired && !moved {
+                let next = self.snapshot();
+                if !Arc::ptr_eq(&providers, &next) {
+                    providers = next;
+                    moved = true;
+                    continue;
+                }
+            }
+            return result;
         }
+    }
+
+    /// One pass of [`request`](Self::request) over `providers`; also whether a provider
+    /// was skipped because its pool was retired.
+    #[allow(clippy::significant_drop_tightening)] // False positive: `order` holds only references.
+    async fn cascade(
+        &self,
+        providers: &Arc<[Entry]>,
+        command: Command,
+        message_id: &str,
+        base: &mut Tag,
+    ) -> (Result<Option<Body>, Error>, bool) {
+        let workload = base.workload;
+        if providers.is_empty() {
+            return (Err(Error::Unavailable), false);
+        }
+        let mut retired = false;
         if base.stages.is_some() {
             for entry in providers.iter() {
                 entry.provider.pool.note_viewer(message_id);
@@ -783,9 +1117,11 @@ impl Client {
         let mut first_miss: Option<(u16, trace::Outcome)> = None;
         // Backbones whose stored copy is missing or corrupt.
         let mut missed: Vec<&str> = Vec::new();
+        // Copies posted somewhere other than the caller expects, merged across providers.
+        let mut placed: Option<(Box<Placement>, &Arc<Stats>)> = None;
         // A lower level is asked only once every provider on this one missed: a level
-        // that is down, slow or busy ends the request instead of spending a backup
-        // account's quota on articles the primary holds.
+        // that is down, slow, busy or paused ends the request instead of spending a
+        // backup account's quota on articles the primary holds.
         for level in order.chunk_by(|a, b| a.provider.priority == b.provider.priority) {
             let mut unresolved = false;
             // When every circuit on the level is open, try them anyway: the fault is
@@ -817,6 +1153,12 @@ impl Client {
                         first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
                         continue;
                     }
+                    // Never forced either: its pause, not the circuit breaker, paces logins.
+                    if entry.provider.pool.blocked() {
+                        skipped = true;
+                        unresolved = true;
+                        continue;
+                    }
                     let Some(attempt) = entry.breaker.attempt(force) else {
                         skipped = true;
                         open = true;
@@ -837,15 +1179,9 @@ impl Client {
                     {
                         clock.resume();
                     }
-                    // No slot in time, or withdrawn while waiting, says nothing about the
-                    // provider: the attempt drops unrecorded.
-                    if matches!(result, Err(Failure::Request(Error::Unavailable))) {
-                        skipped = true;
-                        unresolved = true;
-                        continue;
-                    }
-                    if let Err(Failure::Request(error @ (Error::Status { .. } | Error::Protocol))) =
-                        &result
+                    if let Err(Failure::Request(
+                        error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
+                    )) = &result
                     {
                         let code = match error {
                             Error::Status { code, .. } => Some(*code),
@@ -860,7 +1196,26 @@ impl Client {
                             );
                         }
                     }
-                    let (outcome, error) = match result {
+                    let (outcome, mut error) = match result {
+                        // No slot in time, or a failed SOCKS5 proxy, says nothing about the
+                        // provider: the attempt drops unrecorded. A pause paces its own logins.
+                        Err(
+                            Failure::Request(Error::Unavailable)
+                            | Failure::Route(_)
+                            | Failure::Paused(_),
+                        ) => {
+                            skipped = true;
+                            unresolved = true;
+                            continue;
+                        }
+                        // Retired by a route change: the request moves to the new pools.
+                        Err(Failure::Request(Error::Closed))
+                            if entry.provider.pool.is_closing() =>
+                        {
+                            retired = true;
+                            unresolved = true;
+                            continue;
+                        }
                         Ok(body) => {
                             // Only a delivered body proves the provider fully healthy.
                             attempt.finish(if body.is_some() {
@@ -868,6 +1223,15 @@ impl Client {
                             } else {
                                 Outcome::Miss
                             });
+                            if let Some((placement, _)) = &placed {
+                                tracing::debug!(
+                                    provider = entry.provider.name.as_str(),
+                                    offset = placement.offset,
+                                    len = placement.len,
+                                    providers = placement.providers,
+                                    "served a copy that fits after another provider's did not"
+                                );
+                            }
                             if let Some((from, reason)) = first_miss {
                                 *self
                                     .rescues
@@ -876,12 +1240,12 @@ impl Client {
                                     .entry((from, entry.id, reason))
                                     .or_default() += 1;
                             }
-                            return Ok(body);
+                            return (Ok(body), retired);
                         }
                         Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
-                        Err(Failure::Request(
-                            error @ (Error::CrcMismatch { .. } | Error::Yenc(_) | Error::TooLarge),
-                        )) => (Outcome::Miss, Some(error)),
+                        Err(Failure::Request(error)) if error.is_bad_copy() => {
+                            (Outcome::Miss, Some(error))
+                        }
                         Err(
                             Failure::Connect(error)
                             | Failure::Request(error @ Error::Status { code: 502, .. }),
@@ -906,6 +1270,19 @@ impl Client {
                     if attempt.finish(outcome) {
                         entry.stats.tripped();
                     }
+                    if let Some(Error::Placement(placement)) = &mut error {
+                        placement.provider = entry.id;
+                        placed = Some(match placed.take() {
+                            None => (placement.clone(), &entry.stats),
+                            // The first copy stays the sample, with the provider that sent it
+                            // and that provider's statistics.
+                            Some((mut merged, stats)) => {
+                                merged.agree &= same_place(&merged, placement);
+                                merged.providers = merged.providers.saturating_add(1);
+                                (merged, stats)
+                            }
+                        });
+                    }
                     last_error = error.map(|e| (e, &entry.stats)).or(last_error);
                 }
                 if attempted || !open || force {
@@ -916,13 +1293,19 @@ impl Client {
                 break;
             }
         }
+        // A misplaced copy outranks another provider's corrupt one: it is the evidence
+        // that the layout and the provider disagree.
+        let last_error = match (last_error, placed) {
+            (Some((error, _)), Some((placement, stats))) if error.is_bad_copy() => {
+                Some((Error::Placement(placement), stats))
+            }
+            (last, _) => last,
+        };
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
-        Err(match last_error {
+        let error = match last_error {
             // A skipped or failed provider may hold an intact copy.
-            Some((Error::CrcMismatch { .. } | Error::Yenc(_) | Error::TooLarge, stats))
-                if skipped || failed =>
-            {
+            Some((error, stats)) if error.is_bad_copy() && (skipped || failed) => {
                 stats.failed(workload);
                 Error::Unavailable
             }
@@ -930,16 +1313,24 @@ impl Client {
                 stats.failed(workload);
                 error
             }
+            None if retired => Error::Closed,
             None if skipped => Error::Unavailable,
             None => Error::NotFound,
-        })
+        };
+        (Err(error), retired)
     }
+}
+
+/// Two misplaced copies are posted at the same place with the same length.
+fn same_place(a: &Placement, b: &Placement) -> bool {
+    (a.offset, a.len, a.decoded, a.file_size, a.part, a.total)
+        == (b.offset, b.len, b.decoded, b.file_size, b.part, b.total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vendor::nntp::{Downloads, Endpoint, PoolConfig, TlsMode};
+    use crate::vendor::nntp::{Downloads, Endpoint, PauseKind, PoolConfig, TlsMode};
     use crate::vendor::testkit::{Corpus, Impairment, LoopbackServer};
 
     #[test]
@@ -1054,6 +1445,189 @@ mod tests {
             backbone: None,
         }
     }
+
+    #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
+    fn login_provider(
+        server: &LoopbackServer,
+        downloads: &Arc<Downloads>,
+        priority: u32,
+    ) -> Provider {
+        let mut provider = provider(server, downloads);
+        let credentials = crate::vendor::nntp::Credentials {
+            username: "user".into(),
+            password: "secret".into(),
+        };
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            Some(credentials),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 2,
+        };
+        provider.pool = Pool::new(endpoint, config, Arc::clone(downloads)).unwrap();
+        provider.priority = priority;
+        provider
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_pauses_the_provider_and_one_probe_decides() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let refusing = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        refusing.refuse_logins(Some("481 Authentication failed"));
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&refusing, &downloads, 0),
+            login_provider(&fallback, &downloads, 0),
+        ]);
+
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let first = refusing.logins();
+        assert!(first >= 1);
+        let stats = client.stats();
+        let paused = stats[0].paused.as_ref().expect("paused");
+        assert_eq!(paused.kind, PauseKind::Login);
+        assert!(
+            paused.reason.contains("rejected the login"),
+            "{}",
+            paused.reason
+        );
+        assert!(
+            !client.snapshot()[0].breaker.is_open(),
+            "the pause paces logins"
+        );
+
+        // Playback, background work, warm-up and the forced pass add no login.
+        for workload in [Workload::Stream, Workload::Queue, Workload::Health] {
+            client.body(id, workload, None).await.unwrap();
+        }
+        client.warm().await;
+        client.prewarm(4).await;
+        for entry in client.snapshot().iter() {
+            assert!(entry.breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        }
+        client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(refusing.logins(), first);
+        for entry in client.snapshot().iter() {
+            entry.breaker.reset();
+        }
+
+        // When the pause ends, racing callers and a retry send exactly one login.
+        client.snapshot()[0].provider.pool.lapse_pause();
+        let key = client.snapshot()[0].provider.key.clone();
+        let (retried, ..) = tokio::join!(
+            client.retry(&key),
+            client.body(id, Workload::Stream, None),
+            client.body(id, Workload::Queue, None),
+            client.warm(),
+        );
+        let reason = retried.expect("provider").expect_err("still refused");
+        assert!(reason.contains("rejected the login"), "{reason}");
+        assert_eq!(refusing.logins(), first + 1);
+        let retry_in = client.stats()[0].paused.as_ref().unwrap().retry_in;
+        assert!(retry_in > Duration::from_secs(100), "{retry_in:?}");
+
+        // Fixed at the provider: a retry ends the pause before it would have.
+        refusing.refuse_logins(None);
+        assert_eq!(client.retry(&key).await, Some(Ok(())));
+        assert_eq!(refusing.logins(), first + 2);
+        assert!(client.stats()[0].paused.is_none());
+        assert!(client.stats()[0].connect_error.is_none());
+        let served = refusing.body_commands();
+        client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(refusing.body_commands(), served + 1);
+        assert_eq!(client.retry("unknown").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_connection_limit_with_none_open_pauses_briefly() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let full = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        full.refuse_logins(Some("481 Too many connections for this user"));
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&full, &downloads, 0),
+            login_provider(&fallback, &downloads, 0),
+        ]);
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let paused = client.stats()[0].paused.clone().expect("paused");
+        assert_eq!(paused.kind, PauseKind::Limit);
+        assert!(paused.retry_in <= LIMIT_PAUSE_FOR_TESTS);
+        let logins = full.logins();
+        client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(full.logins(), logins);
+    }
+
+    #[tokio::test]
+    async fn a_due_login_probe_goes_before_a_serving_peer() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let refusing = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        refusing.refuse_logins(Some("481 Authentication failed"));
+        let peer = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&peer, &downloads, 0),
+            login_provider(&refusing, &downloads, 0),
+        ]);
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let key = client.snapshot()[1].provider.key.clone();
+        assert!(client.retry(&key).await.unwrap().is_err());
+        assert!(client.stats()[1].paused.is_some());
+
+        refusing.refuse_logins(None);
+        client.snapshot()[1].provider.pool.lapse_pause();
+        let logins = refusing.logins();
+        for _ in 0..8 {
+            client.body(id, Workload::Stream, None).await.unwrap();
+        }
+        assert!(refusing.logins() > logins, "the probe was sent");
+        assert!(client.stats()[1].paused.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_for_no_diagnostic() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let client = Client::new([login_provider(&server, &Downloads::new(4), 0)]);
+        let key = client.snapshot()[0].provider.key.clone();
+        let lease = client
+            .exclusive(&key, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let reason = client.retry(&key).await.unwrap().expect_err("busy");
+        assert!(reason.contains("speed test"), "{reason}");
+        assert_eq!(server.logins(), 0);
+        drop(lease);
+        assert_eq!(client.retry(&key).await, Some(Ok(())));
+        assert_eq!(server.logins(), 1);
+    }
+
+    const LIMIT_PAUSE_FOR_TESTS: Duration = Duration::from_secs(5);
 
     #[tokio::test]
     async fn a_stat_probe_closes_without_resetting_the_back_off() {
@@ -1263,7 +1837,7 @@ mod tests {
             };
             for &workload in workloads {
                 let result = client
-                    .body_expecting(&id, workload, None, None, expected)
+                    .body_expecting(&id, workload, None, None, None, expected)
                     .await;
                 // A queue request retries a stall on the same primary, which may answer.
                 if backup_bodies > 0 || workload == Workload::Stream {
@@ -1322,7 +1896,7 @@ mod tests {
         };
         for workload in [Workload::Stream, Workload::Queue] {
             let result = client
-                .body_expecting(&id, workload, None, None, listed_total_differs)
+                .body_expecting(&id, workload, None, None, None, listed_total_differs)
                 .await;
             assert!(matches!(result, Err(Error::Yenc(_))), "{:?}", result.err());
         }
@@ -1367,6 +1941,35 @@ mod tests {
             breaker.probe_due(),
             "the probe recorded nothing and freed its slot"
         );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_read_waiting_for_a_slot_moves_to_the_new_route() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        // The old route's only slot stays held for the whole test.
+        let old = Downloads::new(1);
+        let held = old.acquire(false, 1).await;
+        let client = Arc::new(Client::new([provider(&server, &old)]));
+        let waiting = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the read waits for the held slot");
+
+        client.retire([provider(&server, &Downloads::new(4))]);
+        let body = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the read leaves the old queue before its slot frees")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        assert!(!client.snapshot()[0].breaker.is_open());
         drop(held);
     }
 

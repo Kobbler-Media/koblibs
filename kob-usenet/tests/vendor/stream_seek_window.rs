@@ -55,6 +55,8 @@ async fn parts() -> (SegmentReader, Arc<Client>, LoopbackServer) {
             .map(|a| Segment {
                 message_id: a.message_id.clone(),
                 size: ARTICLE as u64,
+                expect: None,
+                trusted: false,
                 expected: BodyExpectation::NONE,
             })
             .collect(),

@@ -14,7 +14,8 @@ use crate::vendor::core::FileMeta;
 use crate::vendor::core::blob;
 pub(crate) use files::{sweep_tmp, write_atomic};
 
-const LAYOUT_VERSION: u16 = 1;
+// 2: upstream renumbered blob versions; a layout of 1 may hold an old v5 (posted size) that now decodes as v5 without it.
+const LAYOUT_VERSION: u16 = 2;
 const ALIASES: usize = 100_000;
 const DIRS: [&str; 3] = ["nzb", "alias", "release"];
 
@@ -204,4 +205,32 @@ fn decode_layout(bytes: &[u8]) -> Result<Layout, String> {
         posted: stored.posted,
         outputs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layout_stored_before_upstream_renumbered_blob_versions_imports_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), u64::MAX, u64::MAX).unwrap();
+        let key = ReleaseKey::from_nzb(
+            br#"<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;a.mkv&quot; yEnc (1/1)"><groups><group>g</group></groups><segments><segment bytes="10" number="1">a@b</segment></segments></file></nzb>"#,
+        )
+        .unwrap();
+        let stored = StoredLayout {
+            version: 1,
+            posted: None,
+            outputs: Vec::new(),
+        };
+        write_atomic(
+            &store.layout_path(&key),
+            &postcard::to_stdvec(&stored).unwrap(),
+        )
+        .unwrap();
+
+        assert!(store.layout(&key).unwrap().is_none());
+        assert!(!store.layout_path(&key).exists());
+    }
 }

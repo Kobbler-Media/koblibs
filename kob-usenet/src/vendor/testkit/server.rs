@@ -10,7 +10,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_rustls::TlsAcceptor;
@@ -56,7 +56,7 @@ impl Default for Behavior {
 
 /// NNTP server on `127.0.0.1` serving a fixed set of articles.
 ///
-/// Accepts any AUTHINFO, answers BODY with 222 or 430, STAT with 223 or 430, DATE with
+/// Accepts any AUTHINFO unless told to [refuse logins](Self::refuse_logins), answers BODY with 222 or 430, STAT with 223 or 430, DATE with
 /// 111, QUIT with 205 and anything else with 500. Pipelined commands are answered in
 /// request order. Stops accepting when dropped.
 pub struct LoopbackServer {
@@ -68,17 +68,31 @@ pub struct LoopbackServer {
     peak: Arc<AtomicUsize>,
     bodies: Arc<AtomicUsize>,
     stats: Arc<AtomicUsize>,
+    quits: Arc<AtomicUsize>,
+    logins: Arc<AtomicUsize>,
     stats_miss: Arc<AtomicBool>,
 }
 
 /// Per message-id: BODY replies still to stall, for how long, and how many were.
 type Stalls = Arc<Mutex<HashMap<String, (usize, Duration, usize)>>>;
 
+/// Where a held BODY reply waits for its release.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldAt {
+    /// Before the status line.
+    Reply,
+    /// After every data line, before the `=yend` trailer.
+    Trailer,
+    /// After half the body; the release closes the connection.
+    Midway,
+    /// After this many body bytes.
+    After(usize),
+}
+
 struct HeldBody {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
-    /// Body bytes sent before holding; `None` holds the status line too.
-    after: Option<usize>,
+    at: HoldAt,
 }
 
 type Holds = Arc<Mutex<HashMap<String, Vec<HeldBody>>>>;
@@ -92,10 +106,17 @@ struct Acceptor {
     peak: Arc<AtomicUsize>,
     bodies: Arc<AtomicUsize>,
     stats: Arc<AtomicUsize>,
+    quits: Arc<AtomicUsize>,
+    logins: Arc<AtomicUsize>,
+    /// Status line for `AUTHINFO PASS`; `None` accepts every login.
+    login_reply: LoginReply,
     stats_miss: Arc<AtomicBool>,
     stalls: Stalls,
     holds: Holds,
+    hang_up: Arc<watch::Sender<()>>,
 }
+
+type LoginReply = Arc<Mutex<Option<String>>>;
 
 impl Acceptor {
     fn spawn(self, listener: TcpListener) -> JoinHandle<()> {
@@ -111,9 +132,13 @@ impl Acceptor {
                     rejected: now > self.behavior.max_connections,
                     bodies: Arc::clone(&self.bodies),
                     stats: Arc::clone(&self.stats),
+                    quits: Arc::clone(&self.quits),
+                    logins: Arc::clone(&self.logins),
+                    login_reply: Arc::clone(&self.login_reply),
                     stats_miss: Arc::clone(&self.stats_miss),
                     stalls: Arc::clone(&self.stalls),
                     holds: Arc::clone(&self.holds),
+                    hang_up: self.hang_up.subscribe(),
                 };
                 // A failed connection only affects the test that owns it.
                 tokio::spawn(async move {
@@ -220,22 +245,7 @@ impl LoopbackServer {
 
     /// Implicit TLS with a fresh self-signed certificate for `localhost`.
     pub async fn start_tls(articles: impl IntoIterator<Item = Article>) -> io::Result<Self> {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .map_err(io::Error::other)?;
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .and_then(|b| {
-                b.with_no_client_auth()
-                    .with_single_cert(vec![cert.cert.der().clone()], key)
-            })
-            .map_err(io::Error::other)?;
-        Self::start_with(
-            articles,
-            Some(TlsAcceptor::from(Arc::new(config))),
-            Behavior::default(),
-        )
-        .await
+        Self::start_with(articles, Some(self_signed()?), Behavior::default()).await
     }
 
     async fn start_with(
@@ -260,9 +270,13 @@ impl LoopbackServer {
             peak: Arc::default(),
             bodies: Arc::default(),
             stats: Arc::default(),
+            quits: Arc::default(),
+            logins: Arc::default(),
+            login_reply: Arc::default(),
             stats_miss: Arc::default(),
             stalls: Arc::default(),
             holds: Arc::default(),
+            hang_up: Arc::new(watch::Sender::new(())),
         };
         Ok(Self {
             addr,
@@ -272,6 +286,8 @@ impl LoopbackServer {
             peak: Arc::clone(&acceptor.peak),
             bodies: Arc::clone(&acceptor.bodies),
             stats: Arc::clone(&acceptor.stats),
+            quits: Arc::clone(&acceptor.quits),
+            logins: Arc::clone(&acceptor.logins),
             stats_miss: Arc::clone(&acceptor.stats_miss),
             acceptor,
         })
@@ -316,6 +332,22 @@ impl LoopbackServer {
         Ok(())
     }
 
+    /// From now on, answers `AUTHINFO PASS` with `reply` (a full status line such as
+    /// `481 Authentication failed`); `None` accepts logins again.
+    pub fn refuse_logins(&self, reply: Option<&str>) {
+        *self
+            .acceptor
+            .login_reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = reply.map(str::to_owned);
+    }
+
+    /// `AUTHINFO USER` commands received across all connections: logins tried.
+    #[must_use]
+    pub fn logins(&self) -> usize {
+        self.logins.load(Ordering::SeqCst)
+    }
+
     /// BODY commands received across all connections.
     #[must_use]
     pub fn body_commands(&self) -> usize {
@@ -328,6 +360,18 @@ impl LoopbackServer {
         self.stats.load(Ordering::SeqCst)
     }
 
+    /// QUIT commands received across all connections.
+    #[must_use]
+    pub fn quit_commands(&self) -> usize {
+        self.quits.load(Ordering::SeqCst)
+    }
+
+    /// Closes every open connection with `400 idle timeout`, like a provider dropping
+    /// idle clients. New connections are unaffected.
+    pub fn hang_up(&self) {
+        self.acceptor.hang_up.send_replace(());
+    }
+
     /// Answers every STAT with 430 while on, whatever the articles.
     pub fn miss_stats(&self, on: bool) {
         self.stats_miss.store(on, Ordering::SeqCst);
@@ -335,7 +379,21 @@ impl LoopbackServer {
 
     /// Holds the next BODY reply until released; returns its arrival and release signals.
     pub fn hold_article(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.hold(message_id, None)
+        self.hold(message_id, HoldAt::Reply)
+    }
+
+    /// Sends every data line of the next BODY reply, then holds its `=yend` trailer
+    /// until released; returns the signals as [`hold_article`](Self::hold_article) does.
+    pub fn hold_trailer(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, HoldAt::Trailer)
+    }
+
+    /// Sends the status line and half the body of the next BODY reply, then holds it.
+    /// The release closes the connection mid-body, like a provider dropping it; the
+    /// article's next BODY is answered whole. Returns the signals as
+    /// [`hold_article`](Self::hold_article) does.
+    pub fn drop_midway(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, HoldAt::Midway)
     }
 
     /// Sends the next BODY reply's status line and its first `bytes` body bytes, then
@@ -346,14 +404,10 @@ impl LoopbackServer {
         message_id: &str,
         bytes: usize,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.hold(message_id, Some(bytes))
+        self.hold(message_id, HoldAt::After(bytes))
     }
 
-    fn hold(
-        &self,
-        message_id: &str,
-        after: Option<usize>,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    fn hold(&self, message_id: &str, at: HoldAt) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, arrival) = oneshot::channel();
         let (release, released) = oneshot::channel();
         self.acceptor
@@ -365,7 +419,7 @@ impl LoopbackServer {
             .push(HeldBody {
                 arrived,
                 release: released,
-                after,
+                at,
             });
         (arrival, release)
     }
@@ -426,9 +480,13 @@ struct Limit {
     rejected: bool,
     bodies: Arc<AtomicUsize>,
     stats: Arc<AtomicUsize>,
+    quits: Arc<AtomicUsize>,
+    logins: Arc<AtomicUsize>,
+    login_reply: LoginReply,
     stats_miss: Arc<AtomicBool>,
     stalls: Stalls,
     holds: Holds,
+    hang_up: watch::Receiver<()>,
 }
 
 async fn delay(duration: Duration) {
@@ -475,7 +533,7 @@ async fn serve_counted<S: AsyncRead + AsyncWrite + Unpin>(
 async fn serve<S: AsyncRead + AsyncWrite>(
     stream: S,
     articles: Arc<HashMap<String, Vec<u8>>>,
-    limit: Limit,
+    mut limit: Limit,
 ) -> io::Result<()> {
     let (mut read, mut write) = tokio::io::split(stream);
     if limit.rejected && limit.behavior.hang {
@@ -492,12 +550,35 @@ async fn serve<S: AsyncRead + AsyncWrite>(
     delay(impairment.handshake_delay).await;
     write.write_all(b"200 loopback ready\r\n").await?;
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => break,
+            },
+            _ = limit.hang_up.changed() => {
+                write.write_all(b"400 idle timeout\r\n").await?;
+                break;
+            }
+        };
         let (command, arg) = line.split_once(' ').unwrap_or((line.as_str(), ""));
         match command.to_ascii_uppercase().as_str() {
             "AUTHINFO" => {
                 delay(impairment.handshake_delay).await;
-                write.write_all(b"281 authentication accepted\r\n").await?;
+                let user = arg.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("USER"));
+                if user {
+                    limit.logins.fetch_add(1, Ordering::SeqCst);
+                }
+                let refusal = limit
+                    .login_reply
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                match refusal {
+                    Some(_) if user => write.write_all(b"381 password required\r\n").await?,
+                    Some(reply) => write.write_all(format!("{reply}\r\n").as_bytes()).await?,
+                    None => write.write_all(b"281 authentication accepted\r\n").await?,
+                }
             }
             "BODY" if remaining == 0 => return write.flush().await,
             "BODY" => {
@@ -512,19 +593,26 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 }
                 delay(impairment.response_delay).await;
                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
-                let (before, mut midway): (Vec<_>, Vec<_>) = limit
+                let (before, midway): (Vec<_>, Vec<_>) = limit
                     .holds
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(id)
                     .unwrap_or_default()
                     .into_iter()
-                    .partition(|hold| hold.after.is_none());
+                    .partition(|hold| hold.at == HoldAt::Reply);
+                let (mut midway, later): (Vec<_>, Vec<_>) = midway
+                    .into_iter()
+                    .partition(|hold| matches!(hold.at, HoldAt::After(_)));
+                let mut later_hold = later.into_iter().next();
                 for hold in before {
                     let _ = hold.arrived.send(());
                     let _ = hold.release.await;
                 }
-                midway.sort_by_key(|hold| hold.after);
+                midway.sort_by_key(|hold| match hold.at {
+                    HoldAt::After(bytes) => bytes,
+                    _ => 0,
+                });
                 let held = limit
                     .stalls
                     .lock()
@@ -546,7 +634,10 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     let mut wire = wire.as_slice();
                     let mut sent = 0;
                     for hold in midway {
-                        let at = hold.after.unwrap_or(0).clamp(sent, sent + wire.len());
+                        let HoldAt::After(after) = hold.at else {
+                            continue;
+                        };
+                        let at = after.clamp(sent, sent + wire.len());
                         let (head, tail) = wire.split_at(at - sent);
                         write.write_all(head).await?;
                         write.flush().await?;
@@ -560,6 +651,26 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                         write.flush().await?;
                         delay(duration).await;
                         wire = tail;
+                    }
+                    if let Some(hold) = later_hold.take_if(|hold| hold.at == HoldAt::Midway) {
+                        write.write_all(&wire[..wire.len() / 2]).await?;
+                        write.flush().await?;
+                        let _ = hold.arrived.send(());
+                        let _ = hold.release.await;
+                        // Ends this connection; the client sees EOF mid-body.
+                        return Ok(());
+                    }
+                    if let Some(hold) = later_hold {
+                        let at = wire
+                            .windows(5)
+                            .rposition(|w| w == b"=yend")
+                            .unwrap_or(wire.len());
+                        let (data, trailer) = wire.split_at(at);
+                        write.write_all(data).await?;
+                        write.flush().await?;
+                        let _ = hold.arrived.send(());
+                        let _ = hold.release.await;
+                        wire = trailer;
                     }
                     match impairment.bandwidth {
                         None => write.write_all(wire).await?,
@@ -594,6 +705,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(
             }
             "DATE" => write.write_all(b"111 20261013000000\r\n").await?,
             "QUIT" => {
+                limit.quits.fetch_add(1, Ordering::SeqCst);
                 write.write_all(b"205 closing connection\r\n").await?;
                 break;
             }
@@ -602,4 +714,19 @@ async fn serve<S: AsyncRead + AsyncWrite>(
         write.flush().await?;
     }
     write.flush().await
+}
+
+/// A TLS acceptor with a fresh self-signed certificate for `localhost`.
+pub(crate) fn self_signed() -> io::Result<TlsAcceptor> {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .map_err(io::Error::other)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .and_then(|b| {
+            b.with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key)
+        })
+        .map_err(io::Error::other)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }

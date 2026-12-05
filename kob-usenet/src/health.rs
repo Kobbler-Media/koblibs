@@ -106,12 +106,8 @@ where
 }
 
 fn ids(meta: &FileMeta) -> Vec<&str> {
-    match meta {
-        FileMeta::Nzb(file) => file.segments.items.iter().map(|s| s.id.as_str()).collect(),
-        FileMeta::Multipart(file) => file
-            .parts
-            .iter()
-            .flat_map(|p| p.segments.items.iter().map(|s| s.id.as_str()))
-            .collect(),
-    }
+    meta.segment_lists()
+        .into_iter()
+        .flat_map(|s| s.items.iter().map(|s| s.id.as_str()))
+        .collect()
 }

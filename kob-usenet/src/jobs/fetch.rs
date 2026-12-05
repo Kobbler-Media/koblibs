@@ -75,7 +75,7 @@ impl Fetcher {
     ) -> Result<Outcome, Error> {
         classify(
             self.client
-                .body_in_lane(id, lane, Workload::Queue, None, self.expect(expected))
+                .body_in_lane(id, lane, Workload::Queue, None, None, self.expect(expected))
                 .await,
         )
     }

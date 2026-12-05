@@ -6,11 +6,24 @@ use md5::{Digest, Md5};
 
 use crate::repair::spool::MAX_SLICE;
 use crate::vendor::core::Par2Proof;
-use crate::vendor::par2::{Id, Slice};
+use crate::vendor::par2::{self, Id, Slice};
 use crate::vendor::yenc::crc32;
 
 const CHUNK: usize = 1 << 20;
 static ZEROS: [u8; 4096] = [0; 4096];
+
+pub fn proof(slice_size: u64, file: &par2::File) -> Option<Par2Proof> {
+    (!file.slices.is_empty()).then_some(Par2Proof {
+        set_id: None,
+        file_length: file.length,
+        slice_size: u32::try_from(slice_size).ok()?,
+        slice_md5: file.slices.iter().map(|s| s.md5).collect(),
+        slice_crc32: file.slices.iter().map(|s| s.crc32).collect(),
+        file_id: file.id,
+        file_md5: file.hash,
+        md5_16k: file.hash_16k,
+    })
+}
 
 pub fn proof_damage(path: &Path, proof: &Par2Proof) -> io::Result<Vec<usize>> {
     let slices: Vec<Slice> = proof

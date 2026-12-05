@@ -1,7 +1,7 @@
-From 3d8e2411205adc8938fbf81a6d24a159542f9cce Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 00:22:26 +1100
-Subject: [PATCH 09/13] Fair admission between concurrent playback readers
+Subject: [PATCH 09/51] Fair admission between concurrent playback readers
 
 Waiting playback requests took freed download slots strictly in arrival order,
 so a stream with a deep read-ahead queue held a second stream's reads behind its
@@ -13,38 +13,38 @@ Background admission and the heavy-waiter rule are unchanged.
 ---
  crates/core/src/trace.rs        |   4 +
  crates/nntp/src/downloads.rs    | 142 ++++++++++++++++++++++++--------
- crates/nntp/src/pool.rs         |   3 +-
+ crates/nntp/src/pool.rs         |   4 +-
  crates/nntp/tests/client.rs     |   1 +
  crates/queue/src/import.rs      |   1 +
  crates/stream/src/lib.rs        |   9 +-
- crates/stream/tests/fairness.rs | 126 ++++++++++++++++++++++++++++
- 7 files changed, 251 insertions(+), 35 deletions(-)
+ crates/stream/tests/fairness.rs | 128 ++++++++++++++++++++++++++++
+ 7 files changed, 254 insertions(+), 35 deletions(-)
  create mode 100644 crates/stream/tests/fairness.rs
 
 diff --git a/crates/core/src/trace.rs b/crates/core/src/trace.rs
-index 9d14d290..85992cae 100644
+index 31a005e4..9b0ee36e 100644
 --- a/crates/core/src/trace.rs
 +++ b/crates/core/src/trace.rs
-@@ -406,6 +406,9 @@ pub struct Probe {
-     pub hedge: bool,
-     /// Expected decoded bytes, `0` when unknown.
-     pub size: u32,
+@@ -411,6 +411,9 @@ pub struct Probe {
+     /// its release, so the owner can tell its own hung requests from a wait for a slot.
+     /// `None` for playback, which has no use for it.
+     pub held: Option<Arc<AtomicUsize>>,
 +    /// The reader fetching, `0` for none: waiting playback is admitted fairly across
 +    /// readers.
 +    pub reader: u64,
  }
  
  impl Probe {
-@@ -952,6 +955,7 @@ mod tests {
-             segment: 0,
+@@ -958,6 +961,7 @@ mod tests {
              hedge: false,
              size: 0,
+             held: None,
 +            reader: 0,
          };
          let done = |provider, outcome| Step::Done {
              provider,
 diff --git a/crates/nntp/src/downloads.rs b/crates/nntp/src/downloads.rs
-index 508896a6..6545bb6d 100644
+index a1fe7a1a..8619bebc 100644
 --- a/crates/nntp/src/downloads.rs
 +++ b/crates/nntp/src/downloads.rs
 @@ -1,17 +1,20 @@
@@ -73,7 +73,7 @@ index 508896a6..6545bb6d 100644
  
  #[derive(Debug)]
  struct Lanes {
-@@ -19,16 +22,53 @@ struct Lanes {
+@@ -19,11 +22,48 @@ struct Lanes {
      free: usize,
      urgent: VecDeque<Waiter>,
      background: VecDeque<Waiter>,
@@ -122,6 +122,9 @@ index 508896a6..6545bb6d 100644
 -pub(crate) struct Permit(Option<Arc<Downloads>>, usize);
 +pub(crate) struct Permit(Option<Arc<Downloads>>, usize, u64);
  
+ impl Permit {
+     /// Slots this permit holds.
+@@ -35,7 +75,7 @@ impl Permit {
  impl Drop for Permit {
      fn drop(&mut self) {
          if let Some(owner) = self.0.take() {
@@ -130,7 +133,7 @@ index 508896a6..6545bb6d 100644
          }
      }
  }
-@@ -42,6 +82,7 @@ impl Downloads {
+@@ -49,6 +89,7 @@ impl Downloads {
                  free: permits,
                  urgent: VecDeque::new(),
                  background: VecDeque::new(),
@@ -138,7 +141,7 @@ index 508896a6..6545bb6d 100644
              }),
          })
      }
-@@ -59,7 +100,7 @@ impl Downloads {
+@@ -72,7 +113,7 @@ impl Downloads {
              .urgent
              .iter()
              .chain(&lanes.background)
@@ -147,7 +150,7 @@ index 508896a6..6545bb6d 100644
      }
  
      /// Whether [`Self::acquire`] would admit this request right now. A snapshot, not a
-@@ -74,14 +115,28 @@ impl Downloads {
+@@ -87,14 +128,28 @@ impl Downloads {
      /// Waits for `weight` slots (capped at the total); `urgent` waiters are served
      /// before every background one, each lane strictly in order.
      /// Cancel-safe: slots granted to a waiter that left are handed on.
@@ -177,7 +180,7 @@ index 508896a6..6545bb6d 100644
              }
              let (tx, rx) = oneshot::channel();
              let lane = if urgent {
-@@ -91,47 +146,43 @@ impl Downloads {
+@@ -104,47 +159,43 @@ impl Downloads {
              };
              // Amortised sweep of waiters that gave up.
              if lane.len() >= 64 && lane.len().is_power_of_two() {
@@ -244,7 +247,7 @@ index 508896a6..6545bb6d 100644
                  }
              };
          }
-@@ -177,6 +228,31 @@ mod tests {
+@@ -190,6 +241,31 @@ mod tests {
          assert_eq!(downloads.available_permits(), 1, "no slot leaked");
      }
  
@@ -277,47 +280,59 @@ index 508896a6..6545bb6d 100644
      async fn a_heavy_waiter_is_not_overtaken_by_lighter_ones() {
          let downloads = Downloads::new(4);
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 76e0db44..f9687b4d 100644
+index ba03bfa2..4f35e612 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -579,9 +579,10 @@ impl Pool {
-             let stream_waiting = stream.then(|| Load::acquire(&self.stream_waiting));
+@@ -889,13 +889,14 @@ impl Pool {
              let admitted = tokio::time::Instant::now();
              let deadline = stream.then(|| admitted + budget);
--            let acquire = self.downloads.acquire(
-+            let acquire = self.downloads.acquire_for(
-                 stream,
-                 self.weight(tag.probe.as_ref().map(|probe| probe.size)),
-+                tag.probe.as_ref().map_or(0, |probe| probe.reader),
-             );
+             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
++            let reader = tag.probe.as_ref().map_or(0, |probe| probe.reader);
+             // A route change retires this pool while the request waits for a slot in its
+             // old queue; it leaves at once so the client moves it to the new pools.
+             let acquire = async {
+                 tokio::select! {
+                     biased;
+                     () = self.retired.cancelled() => None,
+-                    permit = self.downloads.acquire(stream, weight) => permit,
++                    permit = self.downloads.acquire_for(stream, weight, reader) => permit,
+                 }
+             };
              let download = match deadline {
-                 Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+@@ -2006,6 +2007,7 @@ mod tests {
+                 hedge: false,
+                 size: 0,
+                 held: Some(Arc::new(AtomicUsize::new(0))),
++                reader: 0,
+             }),
+             ..Tag::UNTRACKED
+         }
 diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
-index 48abac05..a102e3c0 100644
+index 2e348c3f..653072e3 100644
 --- a/crates/nntp/tests/client.rs
 +++ b/crates/nntp/tests/client.rs
-@@ -941,6 +941,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
-         segment: 0,
+@@ -1396,6 +1396,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
          hedge: false,
          size: 2_097_152,
+         held: Some(Arc::clone(&held)),
 +        reader: 0,
      };
      let fetch = tokio::spawn({
          let (client, id) = (Arc::clone(&client), large.articles[0].message_id.clone());
 diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
-index 8a9fb504..7f41ba78 100644
+index 30cdb6b5..69c8720a 100644
 --- a/crates/queue/src/import.rs
 +++ b/crates/queue/src/import.rs
-@@ -355,6 +355,7 @@ impl Job {
-             segment: 0,
+@@ -558,6 +558,7 @@ impl Job {
              hedge: false,
              size: 0,
+             held: Some(Arc::clone(&self.progress.held)),
 +            reader: 0,
          };
          probe.step(trace::Step::Queued);
          let slot = self.requests.acquire().await.ok();
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 7e7383ca..98809cf3 100644
+index fc3c9246..d66f5cff 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
 @@ -9,7 +9,7 @@ use std::future::Future;
@@ -329,7 +344,7 @@ index 7e7383ca..98809cf3 100644
  use std::task::{Context, Poll};
  use std::time::Duration;
  
-@@ -51,6 +51,8 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+@@ -54,6 +54,8 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
  /// whole: streaming them too would hold a second copy of each body, outside the
  /// budget, until it is read.
  const STREAMED_FETCHES: usize = 2;
@@ -338,8 +353,8 @@ index 7e7383ca..98809cf3 100644
  
  /// Why a segment was zero-filled: no provider has it, or every copy fails to decode.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -365,6 +367,9 @@ pub struct SegmentReader {
-     gaps: Option<Arc<Gaps>>,
+@@ -476,6 +478,9 @@ pub struct SegmentReader {
+     item: Option<Arc<str>>,
      /// Segment the reader has been waiting for, and since when; traced reads only.
      waiting: Option<(usize, Instant)>,
 +    /// Tells this reader's playback requests apart from other readers', for fair
@@ -347,29 +362,29 @@ index 7e7383ca..98809cf3 100644
 +    id: u64,
      /// When the last [`Event::Sample`] was recorded.
      sampled: Option<Instant>,
- }
-@@ -410,6 +415,7 @@ impl SegmentReader {
-             gaps: None,
+     /// The head segment whose whole body differs from streamed bytes the reader
+@@ -527,6 +532,7 @@ impl SegmentReader {
              waiting: None,
              sampled: None,
+             diverged: None,
 +            id: NEXT_READER.fetch_add(1, Ordering::Relaxed),
          }
      }
  
-@@ -577,6 +583,7 @@ impl SegmentReader {
-             segment: segment_id(index),
+@@ -712,6 +718,7 @@ impl SegmentReader {
              hedge,
              size: u32::try_from(self.layout.segments[index].size).unwrap_or(u32::MAX),
+             held: None,
 +            reader: self.id,
          }
      }
  
 diff --git a/crates/stream/tests/fairness.rs b/crates/stream/tests/fairness.rs
 new file mode 100644
-index 00000000..76b0e85c
+index 00000000..5557e158
 --- /dev/null
 +++ b/crates/stream/tests/fairness.rs
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,128 @@
 +#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 +
 +use std::sync::Arc;
@@ -411,6 +426,8 @@ index 00000000..76b0e85c
 +            .map(|a| Segment {
 +                message_id: a.message_id.clone(),
 +                size: ARTICLE_SIZE as u64,
++                expect: None,
++                trusted: false,
 +                expected: BodyExpectation::NONE,
 +            })
 +            .collect(),

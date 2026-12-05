@@ -1,7 +1,7 @@
-From c4be74b7d98ef3438c85f8053c6bd6a5452860d2 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sun, 22 Nov 2026 22:13:05 +1100
-Subject: [PATCH 03/13] Lift C: corrupt copy stays inconclusive after a
+Subject: [PATCH 03/51] Lift C: corrupt copy stays inconclusive after a
  provider failure (fork dcb832f1)
 
 Upstream e8963eda (#1829) already implements the logic; only the fork's
@@ -11,10 +11,10 @@ connection-failure test is lifted.
  1 file changed, 32 insertions(+)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 11d4297d..5af74eab 100644
+index cb2aa46b..6ffa60c6 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
-@@ -848,6 +848,38 @@ mod tests {
+@@ -1356,6 +1356,38 @@ mod tests {
          assert_eq!(bad.body_commands(), 1);
      }
  

@@ -1,7 +1,7 @@
-From 1b53c4e7bf264725ba340e8bb3ebca9251b3a73f Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sun, 22 Nov 2026 22:12:05 +1100
-Subject: [PATCH 02/13] Lift D: BodyExpectation geometry checks on BODY (fork
+Subject: [PATCH 02/51] Lift D: BodyExpectation geometry checks on BODY (fork
  5216d7b2 nntp parts, 7082ab26 nntp parts)
 
 BodyExpectation, Tag::expected, body_checked and validation in run() come from
@@ -15,11 +15,11 @@ fork 5216d7b2, which 0156be60 depends on; body_checked_in_lane from 7082ab26.
  5 files changed, 157 insertions(+), 2 deletions(-)
 
 diff --git a/crates/nntp/src/article.rs b/crates/nntp/src/article.rs
-index 8206834c..13fa2e39 100644
+index c8063177..4f0a9aa7 100644
 --- a/crates/nntp/src/article.rs
 +++ b/crates/nntp/src/article.rs
-@@ -19,6 +19,71 @@ pub struct Body {
-     pub total: Option<u32>,
+@@ -138,6 +138,71 @@ pub struct Placement {
+     pub agree: bool,
  }
  
 +/// Geometry independently known from the imported source. Checked before a body
@@ -91,10 +91,10 @@ index 8206834c..13fa2e39 100644
  /// may contain spaces.
  fn raw_field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a str> {
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 203789b2..11d4297d 100644
+index c782b6d2..cb2aa46b 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
-@@ -445,6 +445,48 @@ impl Client {
+@@ -639,6 +639,48 @@ impl Client {
          .map(drop)
      }
  
@@ -110,7 +110,7 @@ index 203789b2..11d4297d 100644
 +            message_id,
 +            Tag {
 +                workload,
-+                begin: expected.offset,
++                expect: expected.offset.map(Expect::at),
 +                expected: Some(expected),
 +                ..Tag::UNTRACKED
 +            },
@@ -132,7 +132,7 @@ index 203789b2..11d4297d 100644
 +            Tag {
 +                lane: Some(lane),
 +                workload,
-+                begin: expected.offset,
++                expect: expected.offset.map(Expect::at),
 +                expected: Some(expected),
 +                ..Tag::UNTRACKED
 +            },
@@ -144,39 +144,39 @@ index 203789b2..11d4297d 100644
      /// connection rather than pipeline behind another request.
      pub async fn hedge(
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
-index 8940ec65..45bfe54b 100644
+index 611bb09b..9665ef8b 100644
 --- a/crates/nntp/src/lib.rs
 +++ b/crates/nntp/src/lib.rs
-@@ -21,7 +21,7 @@ use std::pin::Pin;
+@@ -22,7 +22,7 @@ use std::pin::Pin;
  
  use bytes::Bytes;
  
--pub use article::{Body, MAX_DECODED_LEN};
-+pub use article::{Body, BodyExpectation, MAX_DECODED_LEN};
+-pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
++pub use article::{Body, BodyExpectation, Expect, MAX_DECODED_LEN, Placement};
  pub use bandwidth::Bandwidth;
- pub use client::{BodySink, Client, Lane, Lease, Provider};
- pub use connection::{Connection, ConnectionStats, Endpoint, Phase, Progress, Timing, TlsMode};
+ pub use client::{BodySink, Client, Lane, Lease, Provider, RepairKey, RepairLookup};
+ pub use connection::{
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 91b0afba..438705d5 100644
+index 7944614a..a5d49b78 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -175,6 +175,7 @@ pub(crate) struct Tag {
+@@ -296,6 +296,7 @@ pub(crate) struct Tag {
      pub(crate) progress: Option<Progress>,
-     /// Expected `=ypart` offset; see [`Connection::read_body_with`].
-     pub(crate) begin: Option<u64>,
+     /// Where the article must be posted; see [`Connection::read_body_with`].
+     pub(crate) expect: Option<Expect>,
 +    pub(crate) expected: Option<crate::BodyExpectation>,
      /// Gets bodies whose caller left before they arrived.
      pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
      /// Waits for a connection with nothing in flight rather than pipeline behind
-@@ -193,6 +194,7 @@ impl Tag {
+@@ -314,6 +315,7 @@ impl Tag {
          probe: None,
          progress: None,
-         begin: None,
+         expect: None,
 +        expected: None,
          sink: None,
          fresh: false,
          remember: true,
-@@ -1025,7 +1027,12 @@ async fn run(
+@@ -1524,7 +1526,12 @@ async fn run(
                      request.tag.step(Step::Receiving { provider });
                  })
                  .await
@@ -191,10 +191,10 @@ index 91b0afba..438705d5 100644
          };
          let timing = match request.command {
 diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
-index db12dcca..cd8e350d 100644
+index 0132e1a6..eb428032 100644
 --- a/crates/nntp/tests/client.rs
 +++ b/crates/nntp/tests/client.rs
-@@ -1342,3 +1342,44 @@ async fn independent_lanes_do_not_pipeline_behind_another_jobs_stalled_reply() {
+@@ -1793,3 +1793,44 @@ async fn independent_lanes_do_not_pipeline_behind_another_jobs_stalled_reply() {
      assert_eq!(client.free_permits(), Some(8));
      assert_eq!(server.peak_connections(), 2);
  }

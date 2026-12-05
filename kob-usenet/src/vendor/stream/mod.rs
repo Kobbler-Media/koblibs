@@ -4,7 +4,7 @@ mod cache;
 mod disk;
 mod gaps;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::pin::Pin;
@@ -13,9 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::vendor::core::repair::Omitted;
 use crate::vendor::core::trace::{Event, Probe, Step, Trace};
 use crate::vendor::core::wait::{Stage, Wait, Watch};
-use crate::vendor::nntp::{BodyExpectation, Client, Error, Progress, Workload};
+use crate::vendor::nntp::{
+    BodyExpectation, Client, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
+};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -74,6 +77,13 @@ pub enum Fault {
 /// Told the layout index of every segment zero-filled for a [`Fault`].
 pub type Report = Arc<dyn Fn(usize, Fault) + Send + Sync>;
 
+/// Admit a segment before reading repairs, caches, filler or providers.
+pub type Access = Arc<
+    dyn for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
 /// Bytes standing in for a segment no provider can serve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filler {
@@ -126,8 +136,14 @@ pub struct Segment {
     pub message_id: String,
     /// Exact decoded size.
     pub size: u64,
-    /// Geometry known from the import (`=ypart` offset, decoded length, file size); a
-    /// provider serving an article that disagrees fails over instead of being played.
+    /// Where the layout puts the article in its posted file; a provider serving a copy
+    /// posted elsewhere then fails over to one that fits.
+    pub expect: Option<Expect>,
+    /// The layout's sizes are measured, so a copy that fits nowhere is corrupt. Without
+    /// it a fitting copy is only preferred, and with none the provider's copy is played.
+    pub trusted: bool,
+    /// What else the import knows of the article (its `=ybegin` file size); a provider
+    /// serving an article that disagrees fails over instead of being played.
     pub expected: BodyExpectation,
 }
 
@@ -137,6 +153,7 @@ pub struct Layout {
     segments: Vec<Segment>,
     /// Cumulative end offset of each segment.
     ends: Vec<u64>,
+    omitted: HashMap<usize, Omitted>,
 }
 
 impl Layout {
@@ -148,7 +165,41 @@ impl Layout {
                 Some(*end)
             })
             .collect();
-        Self { segments, ends }
+        Self {
+            segments,
+            ends,
+            omitted: HashMap::new(),
+        }
+    }
+
+    /// Attach trusted source identities only to exact, omitted layout slots.
+    pub fn with_omitted(
+        mut self,
+        keys: impl IntoIterator<Item = (usize, Omitted)>,
+    ) -> io::Result<Self> {
+        for (index, key) in keys {
+            let Some(segment) = self.segments.get(index) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "omitted segment index",
+                ));
+            };
+            if !segment.message_id.is_empty()
+                || !segment.trusted
+                || segment.expect.map(|expect| expect.offset) != Some(key.range.start)
+                || key.range.is_empty()
+                || segment.size != key.range.len()
+                || key.range.end > key.file_length
+                || key.generation < 0
+                || self.omitted.insert(index, key).is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "omitted segment identity",
+                ));
+            }
+        }
+        Ok(self)
     }
 
     pub fn len(&self) -> u64 {
@@ -308,20 +359,26 @@ struct Fetch {
 }
 
 struct Partial {
-    rx: mpsc::UnboundedReceiver<(usize, Vec<u8>)>,
-    data: Vec<u8>,
+    rx: mpsc::UnboundedReceiver<Arc<Streamed>>,
+    /// The response the reader takes bytes from: its decode buffer, not a copy.
+    body: Option<Arc<Streamed>>,
+    /// Bytes of `body` published when last polled. The decoder publishes more
+    /// meanwhile; a cancel goes by what the reader saw arrive.
+    polled: usize,
     /// The fetch's [`Progress::wanted`], set once it is among the first
     /// [`STREAMED_FETCHES`] of the window.
     wanted: Arc<AtomicBool>,
-    /// End of the bytes the reader took from `data`.
-    served: usize,
-    /// The copy the reader took bytes from failed: they were never verified.
-    broken: bool,
-    strict: bool,
+    /// Ranges of `body` the reader has taken, sorted and merged; a seek can start one
+    /// anywhere in the segment.
+    served: Vec<std::ops::Range<usize>>,
+    /// A new response began after the reader took bytes of an earlier one, so nothing
+    /// more streams: the whole body is awaited and compared with what was served.
+    stopped: bool,
 }
 
 impl Partial {
-    fn new(wanted: bool, strict: bool) -> (Progress, Self) {
+    /// A fetch's [`Progress`] and the reader's end of it.
+    fn streamed(wanted: bool, strict: bool) -> (Progress, Self) {
         let wanted = Arc::new(AtomicBool::new(wanted));
         let (tx, rx) = mpsc::unbounded_channel();
         let progress = Progress {
@@ -329,31 +386,75 @@ impl Partial {
             wanted: Arc::clone(&wanted),
             strict,
         };
-        let partial = Self {
-            rx,
-            data: Vec::new(),
-            wanted,
-            served: 0,
-            broken: false,
-            strict,
-        };
-        (progress, partial)
+        (progress, Self::new(rx, wanted))
     }
 
-    /// Bytes received so far.
-    fn poll(&mut self, cx: &mut Context<'_>) -> &[u8] {
-        while let Poll::Ready(Some((at, chunk))) = self.rx.poll_recv(cx) {
-            if self.strict && at < self.data.len() && self.served > 0 {
-                self.broken = true;
-            }
-            // A retry on another provider resends from offset 0: the copy that failed
-            // may differ, so none of its unserved bytes may survive.
-            if at <= self.data.len() {
-                self.data.truncate(at);
-                self.data.extend_from_slice(&chunk);
+    fn new(rx: mpsc::UnboundedReceiver<Arc<Streamed>>, wanted: Arc<AtomicBool>) -> Self {
+        Self {
+            rx,
+            body: None,
+            polled: 0,
+            wanted,
+            served: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    /// Bytes received so far that may be served.
+    fn poll(&mut self, cx: &mut Context<'_>) -> usize {
+        while let Poll::Ready(Some(streamed)) = self.rx.poll_recv(cx) {
+            match &self.body {
+                Some(body) if Arc::ptr_eq(body, &streamed) => {}
+                // A retry, on this provider or another. Its bytes may differ from the
+                // response that failed, which stays for the comparison.
+                Some(_) if !self.served.is_empty() => self.stopped = true,
+                _ => self.body = Some(streamed),
             }
         }
-        &self.data
+        self.polled = self.body.as_ref().map_or(0, |body| body.len());
+        self.received()
+    }
+
+    /// Bytes received so far that may be served, as last polled.
+    fn received(&self) -> usize {
+        // Bytes the reader has not taken came from a copy that may have failed.
+        if self.stopped || self.body.as_ref().is_some_and(|body| body.is_broken()) {
+            return 0;
+        }
+        self.polled
+    }
+
+    /// The reader took bytes of a copy already known to be damaged.
+    fn failed(&self) -> bool {
+        !self.served.is_empty() && self.body.as_ref().is_some_and(|body| body.is_broken())
+    }
+
+    /// Records that the reader took `range` of the streamed bytes.
+    fn serve(&mut self, range: std::ops::Range<usize>) {
+        self.served.push(range);
+        self.served.sort_unstable_by_key(|r| r.start);
+        self.served.dedup_by(|next, kept| {
+            let joins = next.start <= kept.end;
+            if joins {
+                kept.end = kept.end.max(next.end);
+            }
+            joins
+        });
+    }
+
+    /// Whether `body`, the whole article, holds every byte already served.
+    fn served_from(&self, body: &[u8]) -> bool {
+        let Some(streamed) = &self.body else {
+            return true;
+        };
+        streamed.with(|data| {
+            // The response that streamed is the body itself, not a copy of it.
+            (std::ptr::eq(data.as_ptr(), body.as_ptr()) && data.len() <= body.len())
+                || self
+                    .served
+                    .iter()
+                    .all(|range| body.get(range.clone()) == data.get(range.clone()))
+        })
     }
 }
 
@@ -402,8 +503,11 @@ pub struct SegmentReader {
     trace: Option<Arc<Trace>>,
     watch: Option<Arc<Watch>>,
     report: Option<Report>,
+    access: Option<Access>,
     filler: Filler,
     gaps: Option<Arc<Gaps>>,
+    /// The library item read, for warnings.
+    item: Option<Arc<str>>,
     /// Segment the reader has been waiting for, and since when; traced reads only.
     waiting: Option<(usize, Instant)>,
     /// Tells this reader's playback requests apart from other readers', for fair
@@ -411,6 +515,9 @@ pub struct SegmentReader {
     id: u64,
     /// When the last [`Event::Sample`] was recorded.
     sampled: Option<Instant>,
+    /// The head segment whose whole body differs from streamed bytes the reader
+    /// already took; the read fails once and the next is served from the whole body.
+    diverged: Option<usize>,
 }
 
 impl SegmentReader {
@@ -453,10 +560,13 @@ impl SegmentReader {
             trace: None,
             watch: None,
             report: None,
+            access: None,
             filler: Filler::Zeros,
             gaps: None,
+            item: None,
             waiting: None,
             sampled: None,
+            diverged: None,
             id: NEXT_READER.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -534,6 +644,19 @@ impl SegmentReader {
         self
     }
 
+    /// Whether segment `index`'s bytes may be served as they arrive. A strict read
+    /// allows it only for playback's own fetch of a large article whose geometry the
+    /// import measured, so its headers can be checked first.
+    fn streams(&self, index: usize) -> bool {
+        let segment = &self.layout.segments[index];
+        !self.strict
+            || (self.workload == Workload::Stream
+                && segment.size >= UNVERIFIED_FROM
+                && segment.trusted
+                && segment.expect.is_some_and(|e| e.min_len == e.max_len)
+                && self.client.streams(&segment.message_id))
+    }
+
     /// Limits read-ahead to bytes before `end`, where the caller's range stops. Reads
     /// past it still work, one segment at a time.
     pub fn set_end(&mut self, end: u64) {
@@ -567,6 +690,13 @@ impl SegmentReader {
         self
     }
 
+    /// Checks publication admission before fetching each segment, including cache hits.
+    #[must_use]
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = Some(access);
+        self
+    }
+
     /// Fills unavailable segments with `filler` instead of zeros. Layout offsets must be
     /// the file's own, or packets land off the file's grid.
     #[must_use]
@@ -583,17 +713,11 @@ impl SegmentReader {
         self
     }
 
-    /// Whether segment `index`'s bytes may be served as they arrive. A strict read
-    /// allows it only for playback's own fetch of a large article whose geometry the
-    /// import measured, so its headers can be checked first.
-    fn streams(&self, index: usize) -> bool {
-        let segment = &self.layout.segments[index];
-        !self.strict
-            || (self.workload == Workload::Stream
-                && segment.size >= UNVERIFIED_FROM
-                && segment.expected.offset.is_some()
-                && segment.expected.decoded_len.is_some()
-                && self.client.streams(&segment.message_id))
+    /// Names the library item read in warnings.
+    #[must_use]
+    pub fn with_item(mut self, item: impl std::fmt::Display) -> Self {
+        self.item = Some(item.to_string().into());
+        self
     }
 
     fn hole(&self, index: usize) -> Hole {
@@ -602,7 +726,10 @@ impl SegmentReader {
             at: self.layout.start(index),
             filler: self.filler,
             report: self.report.clone(),
+            access: self.access.clone(),
             gaps: self.gaps.clone(),
+            omitted: self.layout.omitted.get(&index).copied(),
+            item: self.item.clone(),
         }
     }
 
@@ -646,6 +773,7 @@ impl SegmentReader {
             segment: segment_id(index),
             hedge,
             size: u32::try_from(self.layout.segments[index].size).unwrap_or(u32::MAX),
+            held: None,
             reader: self.id,
         }
     }
@@ -682,7 +810,7 @@ impl SegmentReader {
     /// that one finishes in the background so a CRC failure is still reported.
     fn cancel(&self, fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        if fetch.partial.is_none_or(|p| p.data.len() < size) {
+        if fetch.partial.is_none_or(|p| p.received() < size) {
             fetch.task.abort();
         }
     }
@@ -752,12 +880,28 @@ impl SegmentReader {
                 self.workload,
                 self.posted,
             );
-            if !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index)) {
-                let size = usize::try_from(layout.segments[index].size).unwrap_or(0);
+            if !strict
+                && !client.may_repair(match &hole.omitted {
+                    Some(key) => RepairKey::Omitted(key),
+                    None => RepairKey::Article(&layout.segments[index].message_id),
+                })
+                && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index))
+            {
                 self.pending.push_back(Fetch {
                     task: tokio::spawn(async move {
-                        let data = hole.filler.fill(hole.at, size).into();
-                        Ok(((data, None, true), Duration::ZERO))
+                        let (data, filled) = fetch(
+                            &client,
+                            Source::Direct,
+                            &layout.segments[index],
+                            None,
+                            None,
+                            &hole,
+                            workload,
+                            false,
+                            posted,
+                        )
+                        .await?;
+                        Ok(((data, None, filled), Duration::ZERO))
                     }),
                     started: Instant::now(),
                     waited: false,
@@ -793,13 +937,17 @@ impl SegmentReader {
             // Bodies stream in once armed below, so a segment is readable before it
             // fully arrives.
             let (progress, partial) = if self.streams(index) {
-                let (progress, partial) = Partial::new(false, self.strict);
+                let (progress, partial) = Partial::streamed(false, strict);
                 (Some(progress), Some(partial))
             } else {
                 (None, None)
             };
             self.pending.push_back(Fetch {
                 task: tokio::spawn(async move {
+                    // Waiting for publication must not hold memory needed to drain other readers.
+                    if let Some(access) = &hole.access {
+                        access(&layout.segments[index].message_id).await?;
+                    }
                     let leased = lease.is_some();
                     let permit = match lease {
                         Some(lease) => lease.acquire().await,
@@ -897,7 +1045,7 @@ impl SegmentReader {
         let probe = self.probe(index, wait.clone(), false);
         probe.step(Step::Queued);
         let (progress, partial) = if self.streams(index) {
-            let (progress, partial) = Partial::new(true, self.strict);
+            let (progress, partial) = Partial::streamed(true, strict);
             (Some(progress), Some(partial))
         } else {
             (None, None)
@@ -963,15 +1111,6 @@ impl SegmentReader {
             .as_ref()
             .is_some_and(|wait| matches!(wait.view().stage, Stage::Pipeline | Stage::Reply));
         if let Poll::Ready(result) = Pin::new(&mut head.task).poll(cx) {
-            if let Some(partial) = head.partial.as_mut().filter(|p| p.served > 0) {
-                partial.poll(cx);
-                if partial.broken {
-                    self.pending.pop_front();
-                    self.drop_hedge();
-                    self.clear_head();
-                    return Poll::Ready(Err(unverified()));
-                }
-            }
             // Read-ahead that failed while nobody waited gets one fetch on demand.
             if first
                 && !matches!(self.workload, Workload::Health | Workload::Warm)
@@ -982,10 +1121,11 @@ impl SegmentReader {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            self.pending.pop_front();
+            let partial = self.pending.pop_front().and_then(|head| head.partial);
             self.drop_hedge();
             self.clear_head();
             let (fetched, took) = result.map_err(io::Error::other)??;
+            self.diverged = diverged(partial.as_ref(), &fetched).then_some(self.head);
             if !fetched.2 {
                 if self.latencies.len() == LATENCY_SAMPLES {
                     self.latencies.pop_front();
@@ -1001,24 +1141,13 @@ impl SegmentReader {
             match Pin::new(hedge).poll(cx) {
                 Poll::Ready(Ok(Ok((data, filled)))) => {
                     self.hedge = None;
-                    let head = self.pending.pop_front();
-                    // Bytes served from the head's copy are verified only if the hedge's
-                    // checked copy holds the same ones.
-                    let mismatch =
-                        head.as_ref()
-                            .and_then(|h| h.partial.as_ref())
-                            .is_some_and(|p| {
-                                p.strict
-                                    && p.served > 0
-                                    && data.get(..p.served) != p.data.get(..p.served)
-                            });
-                    if let Some(head) = head {
+                    let mut partial = None;
+                    if let Some(head) = self.pending.pop_front() {
                         head.task.abort();
+                        partial = head.partial;
                     }
-                    if mismatch {
-                        self.clear_head();
-                        return Poll::Ready(Err(unverified()));
-                    }
+                    self.diverged = diverged(partial.as_ref(), &(data.clone(), None, filled))
+                        .then_some(self.head);
                     self.clear_head();
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
@@ -1113,7 +1242,7 @@ impl SegmentReader {
                 self.align(index);
                 self.schedule(index);
                 let Poll::Ready(result) = self.poll_head(cx) else {
-                    if self.read_partial(cx, index, buf)? {
+                    if self.read_partial(cx, index, buf) {
                         // Bytes reached the reader: the wait ends here, not when the body does.
                         if let Some((at, since)) = self.waiting.take()
                             && at == index
@@ -1125,6 +1254,17 @@ impl SegmentReader {
                             });
                         }
                         return Poll::Ready(Ok(()));
+                    }
+                    if self
+                        .pending
+                        .front()
+                        .and_then(|f| f.partial.as_ref())
+                        .is_some_and(Partial::failed)
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a streamed copy of the segment is damaged",
+                        )));
                     }
                     if self.trace.is_some() && self.waiting.is_none_or(|(at, _)| at != index) {
                         // Sampled first so the summary finds it at or before the stall.
@@ -1142,7 +1282,16 @@ impl SegmentReader {
                     if data.2 {
                         let layout = &self.layout;
                         let sizes = || layout.segments.iter().map(|s| s.size).collect();
-                        if let Err(error) = gaps.filled(index, sizes) {
+                        let client = &self.client;
+                        let may_repair = |i: usize| {
+                            layout.segments.get(i).is_some_and(|segment| {
+                                client.may_repair(match layout.omitted.get(&i) {
+                                    Some(key) => RepairKey::Omitted(key),
+                                    None => RepairKey::Article(&segment.message_id),
+                                })
+                            })
+                        };
+                        if let Err(error) = gaps.filled(index, sizes, may_repair) {
                             if let Some(suppressed) = gaps.log() {
                                 tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
                             }
@@ -1162,6 +1311,17 @@ impl SegmentReader {
                 self.note(Event::Served { segment });
                 self.current = Some((index, data));
                 self.schedule(index);
+                if self.diverged.take().is_some() {
+                    tracing::warn!(
+                        segment = index,
+                        reason = "a provider's copy differs from bytes already read",
+                        "failing a read that would mix two copies of a segment"
+                    );
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "segment bytes already read differ from the article",
+                    )));
+                }
                 &self.current.as_ref().expect("held segment set above").1.0
             }
         };
@@ -1174,50 +1334,42 @@ impl SegmentReader {
     }
 
     /// Serves the head segment's bytes already received; `false` when none are new.
-    /// Fails once the copy it served from fails. A strict read keeps back the last byte
-    /// of the segment and of the caller's range until the body is verified, so neither
-    /// can end without its CRC.
-    // ponytail: a non-strict read's streamed bytes are served before the article's CRC
-    // is checked, so a corrupt copy that a later provider replaces leaves its prefix
-    // served (a fetch the reader streamed whole still finishes and reports a segment no
-    // provider has intact); buffer the head whole if that shows up in practice.
-    fn read_partial(
-        &mut self,
-        cx: &mut Context<'_>,
-        index: usize,
-        buf: &mut ReadBuf<'_>,
-    ) -> io::Result<bool> {
-        let start = self.layout.start(index);
+    /// Streamed bytes are served before the article's CRC is checked; a copy that fails
+    /// later stops the stream, and the whole body must start with what was served.
+    // ponytail: bytes the kernel cached from a read that later fails stay cached.
+    fn read_partial(&mut self, cx: &mut Context<'_>, index: usize, buf: &mut ReadBuf<'_>) -> bool {
+        let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
+            return false;
+        };
+        let received = partial.poll(cx);
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let offset =
-            usize::try_from(self.pos - start).expect("offset lies within a segment held in memory");
-        let limit = if self.strict {
-            let range = usize::try_from(self.range_end.saturating_sub(start)).unwrap_or(usize::MAX);
-            size.min(if range > offset { range } else { size })
-                .saturating_sub(1)
-        } else {
-            size
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        // The last byte waits for the whole article, so the reader cannot finish a
+        // segment whose copy may still fail and be replaced. A strict read also keeps
+        // back the last byte of the caller's range, so the range cannot end unverified.
+        let start = self.layout.start(index);
+        let limit = match usize::try_from(self.range_end.saturating_sub(start)) {
+            Ok(range) if self.strict && range > offset => size.min(range),
+            _ => size,
         };
-        let Some(fetch) = self.pending.front_mut() else {
-            return Ok(false);
+        let available = received.min(limit.saturating_sub(1));
+        let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
+            return false;
         };
-        let Some(partial) = fetch.partial.as_mut() else {
-            return Ok(false);
-        };
-        partial.poll(cx);
-        if partial.broken {
-            fetch.partial = None;
-            return Err(unverified());
-        }
-        let available = partial.data.len().min(limit);
-        if available <= offset {
-            return Ok(false);
-        }
         let n = buf.remaining().min(available - offset);
-        buf.put_slice(&partial.data[offset..offset + n]);
-        partial.served = partial.served.max(offset + n);
+        // Published bytes only grow, so the range polled above is still there.
+        let copied = body.with(|data| {
+            data.get(offset..offset + n)
+                .map(|bytes| buf.put_slice(bytes))
+                .is_some()
+        });
+        if !copied {
+            return false;
+        }
         self.pos += n as u64;
-        Ok(true)
+        partial.serve(offset..offset + n);
+        true
     }
 }
 
@@ -1245,13 +1397,10 @@ impl Drop for SegmentReader {
     }
 }
 
-/// A read that was served bytes from a copy that then failed: nothing may make them
-/// look verified, so it ends in an error.
-fn unverified() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "a streamed article failed verification after bytes were served",
-    )
+/// Whether the reader took streamed bytes that `fetched` does not start with. Filler
+/// replaces only what is not yet read, so it never diverges.
+fn diverged(partial: Option<&Partial>, fetched: &Fetched) -> bool {
+    !fetched.2 && partial.is_some_and(|partial| !partial.served_from(&fetched.0))
 }
 
 /// Segment index as recorded in traces.
@@ -1259,8 +1408,8 @@ fn segment_id(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-/// A failure another request may not repeat: a dropped or stalled connection, or no
-/// provider free in time.
+/// A failure another request may not repeat: a dropped or stalled connection, no
+/// provider free in time, or a SOCKS5 proxy or the provider behind it failing.
 fn is_transient(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -1268,12 +1417,19 @@ fn is_transient(error: &io::Error) -> bool {
         .is_some_and(|error| {
             matches!(
                 **error,
-                Error::Closed | Error::Io(_) | Error::Timeout | Error::Unavailable
+                Error::Closed
+                    | Error::Io(_)
+                    | Error::Timeout
+                    | Error::Unavailable
+                    // A SOCKS5 proxy or the provider behind it may answer on a retry.
+                    | Error::Proxy(_)
+                    | Error::Tunnel(_)
             )
         })
 }
 
 /// Where [`fetch`] gets a body.
+#[derive(Clone, Copy)]
 enum Source<'a> {
     Direct,
     /// Through the cache, joining a fetch already in flight.
@@ -1289,7 +1445,10 @@ struct Hole {
     at: u64,
     filler: Filler,
     report: Option<Report>,
+    access: Option<Access>,
     gaps: Option<Arc<Gaps>>,
+    omitted: Option<Omitted>,
+    item: Option<Arc<str>>,
 }
 
 /// Body sized exactly to the segment. Articles unusable on every provider are filled
@@ -1307,6 +1466,9 @@ async fn fetch(
     strict: bool,
     posted: Option<i64>,
 ) -> io::Result<(Bytes, bool)> {
+    if let Some(access) = &hole.access {
+        access(&segment.message_id).await?;
+    }
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
     let id = &segment.message_id;
@@ -1314,59 +1476,152 @@ async fn fetch(
         posted,
         ..segment.expected
     };
-    let body = match source {
-        Source::Direct => client
-            .body_expecting(id, workload, probe, progress.as_ref(), expected)
-            .await
-            .map(|body| body.data)
-            .map_err(Arc::new),
-        Source::Shared(cache) => {
-            cache
-                .body(client, id, workload, expected, probe, progress)
+    // An untrusted layout's guess is checked until the file has shown it is wrong.
+    let expect = segment.expect.filter(|_| {
+        segment.trusted
+            || hole
+                .gaps
+                .as_ref()
+                .is_none_or(|gaps| gaps.validates(hole.index))
+    });
+    // Placed by offset on trusted runs, as before; the size decides below.
+    let placed = segment.expect.filter(|_| segment.trusted);
+    let repaired = match &hole.omitted {
+        Some(key) => client.repaired_omitted(key).await,
+        None => {
+            client
+                .repaired(id, placed.map(|expect| Expect::at(expect.offset)))
                 .await
         }
-        Source::Hedge(Some(cache)) => cache.hedge(client, id, expected, probe).await,
-        Source::Hedge(None) => client
-            .hedge(id, probe, expected)
-            .await
-            .map(|body| body.data)
-            .map_err(Arc::new),
     };
+    // A damaged local repair must not hide a provider's copy. Its error is reported only
+    // when no provider has the article, and it skips the gap filler: a repair existed.
+    let (repaired, mut local) = match repaired {
+        Ok(repaired) => (repaired, None),
+        Err(error) => (None, Some(io::Error::other(Arc::new(error)))),
+    };
+    // A repair that misses an untrusted guess is a copy as posted: a provider copy that
+    // fits is preferred, and the repair plays when no provider has one.
+    let mut as_posted = None;
+    if let Some(body) = repaired {
+        if body.data.len() == size {
+            if let Some(gaps) = &hole.gaps {
+                gaps.repaired(hole.index);
+            }
+            return Ok((body.data, false));
+        }
+        if !segment.trusted && !strict {
+            as_posted = Some(body.data);
+        }
+        local = Some(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "repair size differs from layout",
+        ));
+    }
+    if local.is_none() && !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index)) {
+        return Ok((hole.filler.fill(hole.at, size).into(), true));
+    }
+    let cached = matches!(source, Source::Shared(_) | Source::Hedge(Some(_)));
+    let body = if id.is_empty() {
+        Err(Arc::new(Error::NotFound))
+    } else {
+        let resend = progress.clone();
+        let body = request(
+            client, source, id, workload, expect, expected, probe, progress,
+        )
+        .await;
+        match body {
+            // No provider has a copy that fits an untrusted guess: play one as posted.
+            Err(error) if !segment.trusted => match &*error {
+                Error::Placement(placement) => {
+                    unresolved(segment, hole, expect, placement);
+                    request(client, source, id, workload, None, expected, probe, resend)
+                        .await
+                        .map(|data| (data, true))
+                }
+                _ => Err(error),
+            },
+            body => body.map(|data| (data, false)),
+        }
+    };
+    if let Some(local) = local {
+        // A wrong-size cache entry must not stand in for a provider's copy of a repair.
+        // It is asked again as the copy was found: a copy that fit nowhere, without
+        // the layout's guess.
+        let body = match body {
+            Ok((data, explained)) if cached && data.len() != size => {
+                let expect = expect.filter(|_| !explained);
+                match client
+                    .provider_body_expecting(id, workload, probe, None, expect, expected)
+                    .await
+                {
+                    // As above: no copy fits an untrusted guess, so play one as posted.
+                    Err(Error::Placement(placement)) if !segment.trusted => {
+                        unresolved(segment, hole, expect, &placement);
+                        client
+                            .provider_body_expecting(id, workload, probe, None, None, expected)
+                            .await
+                            .map(|body| (body.data, true))
+                            .map_err(Arc::new)
+                    }
+                    body => body.map(|body| (body.data, explained)).map_err(Arc::new),
+                }
+            }
+            body => body,
+        };
+        let (data, explained) = match body.map_err(io::Error::other) {
+            Ok(body) => body,
+            // A provider outage stays transient, so read-ahead still refetches.
+            Err(error) if is_transient(&error) => return Err(error),
+            Err(_) => match as_posted {
+                Some(data) => {
+                    if let Some(gaps) = &hole.gaps {
+                        gaps.repaired(hole.index);
+                    }
+                    // Warns, throttled, that the repair is aligned to the layout.
+                    return sized(&data, segment, size, hole, strict);
+                }
+                None => return Err(local),
+            },
+        };
+        if data.len() == size {
+            // A later read whose repair is gone must ask providers, not fill.
+            if let Some(gaps) = &hole.gaps {
+                gaps.served(hole.index);
+            }
+            return Ok((data, false));
+        }
+        if !strict && (explained || expect.is_some()) {
+            if let Some(gaps) = &hole.gaps {
+                gaps.served(hole.index);
+            }
+            return Ok((resized(&data, size), false));
+        }
+        return sized(&data, segment, size, hole, strict);
+    }
     match body {
-        Ok(data) if data.len() == size => Ok((data, false)),
-        Ok(_) if strict => {
+        Ok((data, _)) if data.len() == size => Ok((data, false)),
+        // The copy fits the layout's guess (the end of untrusted data needs only the bytes
+        // a reader uses), or it was named above as fitting nowhere.
+        Ok((data, explained)) if !strict && (explained || expect.is_some()) => {
+            Ok((resized(&data, size), false))
+        }
+        Ok((data, _)) => {
             if workload == Workload::Warm
                 && let Some(report) = &hole.report
             {
                 report(hole.index, Fault::Corrupt);
             }
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decoded size differs from layout",
-            ))
-        }
-        Ok(data) => {
-            if let Some(suppressed) = hole.gaps.as_ref().map_or(Some(0), |gaps| gaps.log()) {
-                tracing::warn!(
-                    message_id = %segment.message_id,
-                    size,
-                    decoded = data.len(),
-                    reason = "decoded size differs from layout",
-                    suppressed,
-                    "aligning segment to layout size"
-                );
-            }
-            // Only a layout without trusted sizes gets here: a known decoded length
-            // already failed over. Its estimated size is padded or cut with a warning.
-            let mut data = data.to_vec();
-            data.resize(size, 0);
-            Ok((data.into(), false))
+            sized(&data, segment, size, hole, strict)
         }
         Err(error)
             if !strict
                 && matches!(
                     *error,
-                    Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
+                    Error::NotFound
+                        | Error::CrcMismatch { .. }
+                        | Error::Yenc(_)
+                        | Error::Placement(_)
                 ) =>
         {
             let suppressed = hole.gaps.as_ref().map_or(Some(0), |gaps| {
@@ -1395,7 +1650,10 @@ async fn fetch(
             if workload == Workload::Warm
                 && matches!(
                     *error,
-                    Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
+                    Error::NotFound
+                        | Error::CrcMismatch { .. }
+                        | Error::Yenc(_)
+                        | Error::Placement(_)
                 )
                 && let Some(report) = &hole.report
             {
@@ -1413,28 +1671,127 @@ async fn fetch(
     }
 }
 
+/// A body from `source`; `expect` as in [`Client::body_with`].
+async fn request(
+    client: &Arc<Client>,
+    source: Source<'_>,
+    id: &str,
+    workload: Workload,
+    expect: Option<Expect>,
+    expected: BodyExpectation,
+    probe: Option<&Probe>,
+    progress: Option<Progress>,
+) -> Result<Bytes, Arc<Error>> {
+    match source {
+        Source::Direct => client
+            .provider_body_expecting(id, workload, probe, progress.as_ref(), expect, expected)
+            .await
+            .map(|body| body.data)
+            .map_err(Arc::new),
+        Source::Shared(cache) => {
+            cache
+                .body(client, id, workload, expect, expected, probe, progress)
+                .await
+        }
+        Source::Hedge(Some(cache)) => cache.hedge(client, id, expect, expected, probe).await,
+        Source::Hedge(None) => client
+            .provider_hedge(id, probe, expect, expected)
+            .await
+            .map(|body| body.data)
+            .map_err(Arc::new),
+    }
+}
+
+/// No provider has a copy of an untrusted segment posted where the layout guesses: the
+/// guess or every provider is wrong. Remembered for the file so it is asked once.
+fn unresolved(segment: &Segment, hole: &Hole, expect: Option<Expect>, placement: &Placement) {
+    let paused = hole
+        .gaps
+        .as_ref()
+        .is_some_and(|gaps| gaps.unresolved(hole.index));
+    let expect = expect.unwrap_or(Expect::at(0));
+    // Analysis reads share no file state; playback names the file once a minute.
+    if let Some(suppressed) = hole.gaps.as_ref().and_then(|gaps| gaps.log()) {
+        tracing::warn!(
+            item = hole.item.as_deref(),
+            segment = hole.index,
+            expected_offset = expect.offset,
+            expected_min_len = expect.min_len,
+            expected_max_len = expect.max_len,
+            offset = placement.offset,
+            len = placement.len,
+            decoded = placement.decoded,
+            file_size = placement.file_size,
+            part = placement.part,
+            total = placement.total,
+            layout_offset = hole.at,
+            basis = "untrusted",
+            provider = placement.provider,
+            providers = placement.providers,
+            agree = placement.agree,
+            size = segment.size,
+            reason = "no provider has a copy posted where the layout guesses",
+            suppressed,
+            "playing a segment as posted"
+        );
+    }
+    if paused {
+        tracing::warn!(
+            item = hole.item.as_deref(),
+            reason = "segments disagree with the file's untrusted layout",
+            "no longer checking where this file's segments are posted until it is idle"
+        );
+    }
+}
+
+/// A provider body whose size disagrees with the layout: strict reads fail, playback aligns it.
+fn sized(
+    data: &[u8],
+    segment: &Segment,
+    size: usize,
+    hole: &Hole,
+    strict: bool,
+) -> io::Result<(Bytes, bool)> {
+    if strict {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decoded size differs from layout",
+        ));
+    }
+    if let Some(suppressed) = hole.gaps.as_ref().map_or(Some(0), |gaps| gaps.log()) {
+        tracing::warn!(
+            message_id = %segment.message_id,
+            size,
+            decoded = data.len(),
+            reason = "decoded size differs from layout",
+            suppressed,
+            "aligning segment to layout size"
+        );
+    }
+    // ponytail: a size that still disagrees without an expectation is padded or cut
+    // with a warning.
+    Ok((resized(data, size), false))
+}
+
+/// `data` padded with zeros or cut to `size`.
+fn resized(data: &[u8], size: usize) -> Bytes {
+    let mut data = data.to_vec();
+    data.resize(size, 0);
+    data.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_retry_on_another_provider_replaces_the_buffered_prefix() {
-        for (first, retry) in [(&b"AAAA"[..], &b"BBBBBB"[..]), (b"AAAA", b"BB")] {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let mut partial = Partial {
-                rx,
-                data: Vec::new(),
-                wanted: Arc::new(AtomicBool::new(true)),
-                served: 0,
-                broken: false,
-                strict: false,
-            };
-            let mut cx = Context::from_waker(std::task::Waker::noop());
-            tx.send((0, first.to_vec())).unwrap();
-            assert_eq!(partial.poll(&mut cx), first);
-            tx.send((0, retry.to_vec())).unwrap();
-            assert_eq!(partial.poll(&mut cx), retry);
-        }
+    fn a_proxy_or_tunnel_failure_is_fetched_again() {
+        let wrap = |error: Error| io::Error::other(Arc::new(error));
+        assert!(is_transient(&wrap(Error::Proxy(
+            "did not answer in time".into()
+        ))));
+        assert!(is_transient(&wrap(Error::Tunnel(4))));
+        assert!(!is_transient(&wrap(Error::NotFound)));
     }
 
     #[test]
@@ -1454,5 +1811,95 @@ mod tests {
         assert_eq!(m2ts[..4], [0; 4]);
         assert_eq!(m2ts[4..8], TS_NULL_HEADER);
         assert_eq!(m2ts[196..200], TS_NULL_HEADER);
+    }
+
+    /// Bytes the head fetch's decoder has published, read without polling the reader.
+    fn published(reader: &SegmentReader) -> usize {
+        let partial = reader.pending.front().and_then(|f| f.partial.as_ref());
+        partial.and_then(|p| p.body.as_ref()).map_or(0, |b| b.len())
+    }
+
+    #[tokio::test]
+    async fn closing_a_reader_mid_segment_releases_the_memory_of_its_fetch() {
+        use crate::vendor::nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use crate::vendor::testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncReadExt;
+
+        const SIZE: usize = 256 * 1024;
+        let corpus = Corpus::generate(1025, 2, SIZE);
+        // Half the first article, a pause for the reader to see only that much, then the
+        // rest of its data lines. Its trailer is held.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        let (arrival, _release) = server.hold_trailer(&corpus.articles[0].message_id);
+        // Longer than the test, so a fetch left running keeps its lease.
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: false,
+                    expected: crate::vendor::nntp::BodyExpectation::NONE,
+                })
+                .collect(),
+        );
+        let budget = Budget::new(4 * SIZE);
+        let mut reader =
+            SegmentReader::new(Arc::new(client), Arc::new(layout), 1).with_budget(budget.clone());
+
+        let mut head = vec![0; 1000];
+        reader.read_exact(&mut head).await.unwrap();
+        assert_eq!(head, corpus.data[..1000]);
+        // Every data line is decoded and published, but the reader never polled for it.
+        arrival.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while published(&reader) < SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            published(&reader),
+            SIZE,
+            "the decoder published every data line"
+        );
+        drop(reader);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            budget.available(),
+            4 * SIZE,
+            "the abandoned fetch still holds memory"
+        );
     }
 }

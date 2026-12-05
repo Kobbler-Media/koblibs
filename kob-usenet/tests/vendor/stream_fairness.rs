@@ -39,6 +39,8 @@ fn layout(articles: &[Article]) -> Arc<Layout> {
             .map(|a| Segment {
                 message_id: a.message_id.clone(),
                 size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
                 expected: BodyExpectation::NONE,
             })
             .collect(),

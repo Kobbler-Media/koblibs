@@ -43,6 +43,8 @@ pub async fn direct(
             password,
             Arc::new(Progress::default()),
             None,
+            None,
+            false,
         )
         .await;
         tried += 1;
@@ -54,9 +56,12 @@ pub async fn direct(
     let password = passwords.get(tried - 1).map(String::as_str);
     let unproven = match &imported {
         Ok(Imported::Files { outputs, .. }) => !payload::proven(outputs),
-        Err(ImportError::Password(_) | ImportError::Unsupported(_) | ImportError::Failed(_)) => {
-            true
-        }
+        Err(
+            ImportError::Password(_)
+            | ImportError::Unsupported(_)
+            | ImportError::Failed(_)
+            | ImportError::Unrepairable(_),
+        ) => true,
         Ok(Imported::Nzb(_)) | Err(_) => false,
     };
     if unproven

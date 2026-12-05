@@ -1,7 +1,7 @@
-From e3cda4891950ffcfc6e81f6f3856eba62b09fd13 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 00:31:45 +1100
-Subject: [PATCH 10/13] Playback joins a background flight once its request is
+Subject: [PATCH 10/51] Playback joins a background flight once its request is
  sent
 
 A Stream fetch never joined a Warm, Queue or Health flight of the same article,
@@ -19,11 +19,11 @@ leader wait for this.
 A Warm reader's window is also capped at its own prefetch, so a plain reader on
 the Warm workload keeps its read-ahead; warming readers are unchanged.
 ---
- crates/core/src/wait.rs    |  33 +++++++++
+ crates/core/src/wait.rs    |  33 ++++++++
  crates/nntp/src/pool.rs    |   9 +++
- crates/stream/src/cache.rs | 139 +++++++++++++++++++++++++++++--------
+ crates/stream/src/cache.rs | 152 +++++++++++++++++++++++++++++--------
  crates/stream/src/lib.rs   |   5 +-
- 4 files changed, 157 insertions(+), 29 deletions(-)
+ 4 files changed, 165 insertions(+), 34 deletions(-)
 
 diff --git a/crates/core/src/wait.rs b/crates/core/src/wait.rs
 index 9fc11dbe..78e25940 100644
@@ -86,10 +86,10 @@ index 9fc11dbe..78e25940 100644
      pub fn lead(&self, flight: u64) {
          self.flight.store(flight, Ordering::Relaxed);
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index f9687b4d..11f8c67c 100644
+index 4f35e612..2377ca88 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -596,6 +596,15 @@ impl Pool {
+@@ -912,6 +912,15 @@ impl Pool {
              let (tx, load, ahead, connection) =
                  self.worker(stream, tag.fresh, deadline, lane).await?;
              drop(parked);
@@ -106,11 +106,11 @@ index f9687b4d..11f8c67c 100644
              tag.step(Step::Connected {
                  provider,
 diff --git a/crates/stream/src/cache.rs b/crates/stream/src/cache.rs
-index 1e0a1104..71ccc371 100644
+index ce8a5066..019d6ba3 100644
 --- a/crates/stream/src/cache.rs
 +++ b/crates/stream/src/cache.rs
-@@ -5,17 +5,19 @@
- use std::collections::HashMap;
+@@ -7,17 +7,19 @@ use std::collections::HashMap;
+ use std::convert::Infallible;
  use std::hash::RandomState;
  use std::path::PathBuf;
 +use std::pin::pin;
@@ -123,23 +123,25 @@ index 1e0a1104..71ccc371 100644
 +use futures_util::future::{BoxFuture, Either, FutureExt, Shared, WeakShared, select};
  use infinidysk_core::trace::{Event, Probe, Step, Tier};
  use infinidysk_core::wait::Wait;
- use infinidysk_nntp::{BodyExpectation, Client, Error, Progress, Workload};
+ use infinidysk_nntp::{Body, BodyExpectation, Client, Error, Expect, Progress, Workload};
  use quick_cache::sync::DefaultLifecycle;
  use quick_cache::{OptionsBuilder, Weighter};
 +use tokio::sync::oneshot;
  
- use crate::disk::{Disk, DiskStats};
+ use crate::disk::{Disk, DiskStats, Posted};
  
-@@ -71,13 +73,16 @@ struct Inflight {
+@@ -99,15 +101,18 @@ struct Inflight {
      flights: HashMap<Arc<str>, WeakFlight>,
  }
  
--/// A flight's generation, future, leader wait and starting workload.
+-/// A flight's generation, future, leader wait, starting workload and the expectation
+-/// it fetches with.
 -type WeakFlight = (
 -    u64,
 -    WeakShared<BoxFuture<'static, Landed>>,
 -    Option<Arc<Wait>>,
 -    Workload,
+-    Option<Expect>,
 -);
 +struct WeakFlight {
 +    generation: u64,
@@ -147,6 +149,8 @@ index 1e0a1104..71ccc371 100644
 +    leader: Option<Arc<Wait>>,
 +    /// The workload that started it.
 +    workload: Workload,
++    /// The expectation it fetches with.
++    expect: Option<Expect>,
 +    /// Hands a background flight the playback flight replacing it, so a request it has
 +    /// not sent yet is dropped and it waits for that one instead.
 +    replaced: Option<oneshot::Sender<Flight>>,
@@ -154,29 +158,30 @@ index 1e0a1104..71ccc371 100644
  
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct CacheConfig {
-@@ -349,11 +354,17 @@ impl Cache {
-         if let Some((generation, flight, leader)) = inflight
+@@ -496,11 +501,18 @@ impl Cache {
+         if let Some((generation, flight, leader, theirs)) = inflight
              .flights
              .get(message_id)
--            .filter(|(_, _, _, started)| {
+-            .filter(|(_, _, _, started, _)| {
 -                workload != Workload::Stream || *started == Workload::Stream
 +            .filter(|current| {
 +                workload != Workload::Stream
 +                    || current.workload == Workload::Stream
 +                    || current.leader.as_ref().is_some_and(|wait| !wait.withdraw())
              })
--            .and_then(|(generation, weak, leader, _)| {
--                Some((*generation, weak.upgrade()?, leader.clone()))
+-            .and_then(|(generation, weak, leader, _, theirs)| {
+-                Some((*generation, weak.upgrade()?, leader.clone(), *theirs))
 +            .and_then(|current| {
 +                Some((
 +                    current.generation,
 +                    current.flight.upgrade()?,
 +                    current.leader.clone(),
++                    current.expect,
 +                ))
              })
          {
              drop(inflight);
-@@ -367,7 +378,13 @@ impl Cache {
+@@ -514,7 +526,13 @@ impl Cache {
          }
          inflight.generation += 1;
          let generation = inflight.generation;
@@ -191,7 +196,7 @@ index 1e0a1104..71ccc371 100644
          if let Some(wait) = &leader {
              wait.lead(generation);
          }
-@@ -376,7 +393,10 @@ impl Cache {
+@@ -523,7 +541,10 @@ impl Cache {
              key: message_id.into(),
              generation,
          };
@@ -201,30 +206,38 @@ index 1e0a1104..71ccc371 100644
 +        let withdrawn = move || own.as_ref().is_some_and(|wait| wait.withdrawn());
 +        let (replaced, replacement) = oneshot::channel::<Flight>();
          let flight = async move {
+             let mut passed_over = false;
              if let Some(disk) = cache.disk()
-                 && let Some(data) = disk.get(&landing.key, probe.as_ref()).await
-@@ -384,25 +404,44 @@ impl Cache {
-                 cache.remember(&landing.key, data.clone());
-                 return Ok((data, true));
+@@ -538,30 +559,49 @@ impl Cache {
+                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
+                 passed_over = true;
              }
 -            let body = cache
--                .direct(
--                    &client,
--                    &landing.key,
--                    workload,
--                    expected,
--                    probe.as_ref(),
--                    progress.as_ref(),
--                )
+-                .provided(&landing.key, expect, passed_over, async {
+-                    client
+-                        .provider_body_expecting(
+-                            &landing.key,
+-                            workload,
+-                            probe.as_ref(),
+-                            progress.as_ref(),
+-                            expect,
+-                            expected,
+-                        )
+-                        .await
+-                })
 -                .await;
-+            let direct = cache.direct(
-+                &client,
-+                &landing.key,
-+                workload,
-+                expected,
-+                probe.as_ref(),
-+                progress.as_ref(),
-+            );
++            let direct = cache.provided(&landing.key, expect, passed_over, async {
++                client
++                    .provider_body_expecting(
++                        &landing.key,
++                        workload,
++                        probe.as_ref(),
++                        progress.as_ref(),
++                        expect,
++                        expected,
++                    )
++                    .await
++            });
 +            // Polled first, so a woken flight that was replaced never sends its request.
 +            let body = match select(replacement, pin!(direct)).await {
 +                Either::Left((Ok(playback), _)) => return playback.await,
@@ -242,35 +255,35 @@ index 1e0a1104..71ccc371 100644
          .boxed()
          .shared();
          if let Some(weak) = flight.downgrade() {
--            inflight
--                .flights
--                .insert(message_id.into(), (generation, weak, leader, workload));
+-            inflight.flights.insert(
 +            let previous = inflight.flights.insert(
-+                message_id.into(),
+                 message_id.into(),
+-                (generation, weak, leader, workload, expect),
 +                WeakFlight {
 +                    generation,
 +                    flight: weak,
 +                    leader,
 +                    workload,
++                    expect,
 +                    replaced: (workload != Workload::Stream).then_some(replaced),
 +                },
-+            );
+             );
 +            if let Some(tx) = previous.and_then(|p| p.replaced) {
 +                let _ = tx.send(flight.clone());
 +            }
          }
          drop(inflight);
-         (flight, false)
-@@ -429,7 +468,7 @@ impl Drop for Landing {
+         (flight, None)
+@@ -593,7 +633,7 @@ impl Drop for Landing {
          if inflight
              .flights
              .get(&self.key)
--            .is_some_and(|(generation, _, _, _)| *generation == self.generation)
+-            .is_some_and(|(generation, _, _, _, _)| *generation == self.generation)
 +            .is_some_and(|current| current.generation == self.generation)
          {
              inflight.flights.remove(&self.key);
          }
-@@ -477,6 +516,50 @@ mod tests {
+@@ -658,6 +698,52 @@ mod tests {
          }
      }
  
@@ -285,6 +298,7 @@ index 1e0a1104..71ccc371 100644
 +            segment: 0,
 +            hedge: false,
 +            size: 0,
++            held: None,
 +            reader: 0,
 +        };
 +        let flight = |workload| {
@@ -292,6 +306,7 @@ index 1e0a1104..71ccc371 100644
 +                &client,
 +                "wire@test",
 +                workload,
++                None,
 +                BodyExpectation::NONE,
 +                Some(&probe),
 +                None,
@@ -306,14 +321,14 @@ index 1e0a1104..71ccc371 100644
 +        let (warm, _) = flight(Workload::Warm);
 +        let queued = leader();
 +        let (replacement, joined) = flight(Workload::Stream);
-+        assert!(!joined, "a queued background request is replaced");
++        assert!(joined.is_none(), "a queued background request is replaced");
 +        assert!(!queued.send(), "and may no longer be sent");
 +        drop((warm, replacement));
 +
 +        let (warm, _) = flight(Workload::Warm);
 +        assert!(leader().send());
 +        let (_shared, joined) = flight(Workload::Stream);
-+        assert!(joined, "a sent background request is joined");
++        assert!(joined.is_some(), "a sent background request is joined");
 +        assert!(leader().send(), "a retry may still be sent");
 +        drop(warm);
 +    }
@@ -322,10 +337,10 @@ index 1e0a1104..71ccc371 100644
      fn disable_clears_an_insertion_paused_after_its_enabled_check() {
          let cache = Arc::new(Cache::new(true, 1 << 20));
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 98809cf3..91065aa3 100644
+index d66f5cff..1e3645db 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -643,7 +643,10 @@ impl SegmentReader {
+@@ -778,7 +778,10 @@ impl SegmentReader {
      /// the opening size per segment read, so an open does not queue the whole prefetch.
      fn ahead(&self) -> usize {
          if self.workload == Workload::Warm {

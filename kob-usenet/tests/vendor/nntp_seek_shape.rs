@@ -130,6 +130,7 @@ fn probe(reader: u64) -> Probe {
         segment: 0,
         hedge: false,
         size: ARTICLE as u32,
+        held: None,
         reader,
     }
 }

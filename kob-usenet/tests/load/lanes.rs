@@ -123,7 +123,6 @@ async fn saturating_downloads_outrank_warm_and_health_work_with_a_backup_tier() 
     assert_eq!(rig.backup_bodies(), 0, "the backup only serves misses");
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_jobs_together_keep_a_large_pool_busy() {
     const CONNECTIONS: usize = 49;

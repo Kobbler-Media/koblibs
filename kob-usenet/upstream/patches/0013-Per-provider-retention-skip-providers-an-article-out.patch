@@ -1,7 +1,7 @@
-From 343a3ee8a24f3daa3bbf211dbbcc67e0a5addc93 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 00:44:15 +1100
-Subject: [PATCH 13/13] Per-provider retention: skip providers an article
+Subject: [PATCH 13/51] Per-provider retention: skip providers an article
  outlived
 
 Pool::with_retention sets how long a provider keeps articles, and
@@ -11,21 +11,23 @@ does not remember, so a release no provider retains ends NotFound without a
 request. Imports date every request by the NZB's newest file; a SegmentReader
 or vfs::Reader takes the date with with_posted.
 ---
- crates/nntp/src/article.rs         |  4 ++
- crates/nntp/src/client.rs          | 23 ++++++++++-
- crates/nntp/src/pool.rs            | 17 ++++++++
- crates/nntp/tests/client.rs        | 65 +++++++++++++++++++++++++++++-
- crates/queue/src/import.rs         | 36 ++++++++++++++---
- crates/queue/src/import/inspect.rs | 10 ++++-
- crates/stream/src/lib.rs           | 29 +++++++++++--
- crates/vfs/src/reader.rs           |  6 +++
- 8 files changed, 178 insertions(+), 12 deletions(-)
+ crates/nntp/src/article.rs          |  4 ++
+ crates/nntp/src/client.rs           | 28 ++++++++++++-
+ crates/nntp/src/pool.rs             | 17 ++++++++
+ crates/nntp/tests/client.rs         | 65 ++++++++++++++++++++++++++++-
+ crates/queue/src/import.rs          | 38 +++++++++++++++--
+ crates/queue/src/import/articles.rs |  6 ++-
+ crates/queue/src/import/inspect.rs  | 13 +++++-
+ crates/queue/src/import/tests.rs    |  7 ++++
+ crates/stream/src/lib.rs            | 63 ++++++++++++++--------------
+ crates/vfs/src/reader.rs            |  6 +++
+ 10 files changed, 206 insertions(+), 41 deletions(-)
 
 diff --git a/crates/nntp/src/article.rs b/crates/nntp/src/article.rs
-index ca88b895..75ac9ca5 100644
+index c472d3e7..0904a298 100644
 --- a/crates/nntp/src/article.rs
 +++ b/crates/nntp/src/article.rs
-@@ -31,6 +31,9 @@ pub struct BodyExpectation {
+@@ -150,6 +150,9 @@ pub struct BodyExpectation {
      pub file_size: Option<u64>,
      pub offset: Option<u64>,
      pub decoded_len: Option<u64>,
@@ -35,7 +37,7 @@ index ca88b895..75ac9ca5 100644
  }
  impl BodyExpectation {
      /// Nothing known: every body passes.
-@@ -40,6 +43,7 @@ impl BodyExpectation {
+@@ -159,6 +162,7 @@ impl BodyExpectation {
          file_size: None,
          offset: None,
          decoded_len: None,
@@ -44,13 +46,38 @@ index ca88b895..75ac9ca5 100644
  
      /// Only the expected `=ypart` offset, when known.
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index e1f46e26..2aec663d 100644
+index 74b10945..fb3b7d46 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
-@@ -504,13 +504,15 @@ impl Client {
+@@ -728,7 +728,8 @@ impl Client {
          )
          .await
      }
+-    /// [`provider_body_with`](Self::provider_body_with) in one operation's lane.
++    /// [`provider_body_with`](Self::provider_body_with) in one operation's lane, checked
++    /// against `expected` as in [`provider_body_expecting`](Self::provider_body_expecting).
+     pub async fn provider_body_in_lane(
+         &self,
+         message_id: &str,
+@@ -736,6 +737,7 @@ impl Client {
+         workload: Workload,
+         probe: Option<&Probe>,
+         expect: Option<Expect>,
++        expected: BodyExpectation,
+     ) -> Result<Body, Error> {
+         self.provider_body_tagged(
+             message_id,
+@@ -744,19 +746,22 @@ impl Client {
+                 workload,
+                 probe: probe.cloned(),
+                 expect,
++                expected,
+                 ..Tag::UNTRACKED
+             },
+         )
+         .await
+     }
+ 
 -    /// A STAT in the same connection lane as that operation's BODY requests.
 +    /// A STAT in the same connection lane as that operation's BODY requests; `posted`
 +    /// as in [`BodyExpectation::posted`].
@@ -64,7 +91,7 @@ index e1f46e26..2aec663d 100644
      ) -> Result<(), Error> {
          self.request(
              Command::Stat,
-@@ -519,6 +521,10 @@ impl Client {
+@@ -765,6 +770,10 @@ impl Client {
                  lane: Some(lane),
                  workload,
                  probe: probe.cloned(),
@@ -75,8 +102,8 @@ index e1f46e26..2aec663d 100644
                  ..Tag::UNTRACKED
              },
          )
-@@ -684,6 +690,15 @@ impl Client {
-         }
+@@ -1013,6 +1022,15 @@ impl Client {
+         let mut retired = false;
          let mut order: Vec<_> = providers.iter().collect();
          order.sort_by_cached_key(|entry| entry.preference(workload));
 +        let age = base.expected.posted.and_then(|posted| {
@@ -91,7 +118,7 @@ index e1f46e26..2aec663d 100644
  
          let mut last_error = None;
          let mut skipped = false;
-@@ -707,6 +722,12 @@ impl Client {
+@@ -1038,6 +1056,12 @@ impl Client {
                      skipped = true;
                      continue;
                  }
@@ -105,10 +132,10 @@ index e1f46e26..2aec663d 100644
                      missed.extend(backbone);
                      first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 11f8c67c..57decbbd 100644
+index 2377ca88..15d9816e 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -87,6 +87,8 @@ pub struct Pool {
+@@ -95,6 +95,8 @@ pub struct Pool {
      stream_wait: Duration,
      /// `weight-large` experiment: articles of [`LARGE_ARTICLE`] or more weigh a full depth.
      weight_large: bool,
@@ -117,7 +144,7 @@ index 11f8c67c..57decbbd 100644
  }
  
  /// Articles this large are never pipelined under `weight-large`.
-@@ -351,6 +353,7 @@ impl Pool {
+@@ -497,6 +499,7 @@ impl Pool {
              stats: Arc::default(),
              stream_wait: STREAM_WAIT,
              weight_large: false,
@@ -125,7 +152,7 @@ index 11f8c67c..57decbbd 100644
          })
      }
  
-@@ -364,6 +367,20 @@ impl Pool {
+@@ -510,6 +513,20 @@ impl Pool {
          self
      }
  
@@ -147,10 +174,10 @@ index 11f8c67c..57decbbd 100644
      /// connection's permits whatever the depth.
      #[must_use]
 diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
-index 6e799bb0..a4e69ff7 100644
+index a6167645..355a569c 100644
 --- a/crates/nntp/tests/client.rs
 +++ b/crates/nntp/tests/client.rs
-@@ -459,6 +459,69 @@ async fn another_files_first_part_fails_over_before_any_byte_streams() {
+@@ -709,6 +709,69 @@ async fn another_files_first_part_fails_over_before_any_byte_streams() {
      assert_eq!(downloads.available_permits(), 16);
  }
  
@@ -187,7 +214,7 @@ index 6e799bb0..a4e69ff7 100644
 +    let lane = infinidysk_nntp::Lane::default();
 +
 +    let body = both
-+        .body_expecting(id, Workload::Stream, None, None, at(40))
++        .body_expecting(id, Workload::Stream, None, None, None, at(40))
 +        .await
 +        .unwrap();
 +    assert_eq!(body.data, corpus.data);
@@ -196,7 +223,7 @@ index 6e799bb0..a4e69ff7 100644
 +        .unwrap();
 +    assert_eq!(short.body_commands(), 0, "past retention");
 +    assert!(matches!(
-+        only.body_expecting(id, Workload::Stream, None, None, at(40))
++        only.body_expecting(id, Workload::Stream, None, None, None, at(40))
 +            .await,
 +        Err(Error::NotFound)
 +    ));
@@ -209,7 +236,7 @@ index 6e799bb0..a4e69ff7 100644
 +
 +    for expected in [at(10), BodyExpectation::NONE] {
 +        let body = only
-+            .body_expecting(id, Workload::Stream, None, None, expected)
++            .body_expecting(id, Workload::Stream, None, None, None, expected)
 +            .await
 +            .unwrap();
 +        assert_eq!(body.data, corpus.data);
@@ -220,7 +247,7 @@ index 6e799bb0..a4e69ff7 100644
  /// Answers every BODY with `chunks`, written 100 ms apart so each arrives as its own read.
  async fn raw_body_server(chunks: Vec<Vec<u8>>) -> u16 {
      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-@@ -1337,7 +1400,7 @@ async fn independent_lanes_do_not_pipeline_behind_another_jobs_stalled_reply() {
+@@ -1806,7 +1869,7 @@ async fn independent_lanes_do_not_pipeline_behind_another_jobs_stalled_reply() {
          let client = Arc::clone(&client);
          tokio::spawn(async move {
              client
@@ -230,10 +257,10 @@ index 6e799bb0..a4e69ff7 100644
          })
      };
 diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
-index a5d70a53..2d071a08 100644
+index 7994a91c..512d3031 100644
 --- a/crates/queue/src/import.rs
 +++ b/crates/queue/src/import.rs
-@@ -328,6 +328,9 @@ struct Job {
+@@ -477,6 +477,9 @@ struct Job {
      requests: Semaphore,
      /// The permits of `requests`.
      concurrency: usize,
@@ -243,7 +270,7 @@ index a5d70a53..2d071a08 100644
      progress: Arc<Progress>,
      /// Extra filename globs to drop.
      blocklist: Vec<String>,
-@@ -390,7 +393,7 @@ impl Articles for Job {
+@@ -595,7 +598,7 @@ impl Articles for Job {
              self.progress.request();
              let found = self
                  .client
@@ -252,19 +279,40 @@ index a5d70a53..2d071a08 100644
                  .await;
              self.progress.answer();
              self.done(&probe);
-@@ -413,7 +416,10 @@ impl Articles for Job {
-                     self.lane,
-                     Workload::Queue,
-                     Some(&probe),
--                    BodyExpectation::at(begin),
-+                    BodyExpectation {
-+                        posted: self.posted,
-+                        ..BodyExpectation::at(begin)
-+                    },
-                 )
-                 .await;
-             self.progress.answer();
-@@ -423,6 +429,11 @@ impl Articles for Job {
+@@ -621,6 +624,10 @@ impl Articles for Job {
+             }
+             let (_slot, probe) = self.slot().await;
+             self.progress.request();
++            let dated = BodyExpectation {
++                posted: self.posted,
++                ..BodyExpectation::NONE
++            };
+             let body = async {
+                 if let Some(body) = self.client.repaired(id, expect).await? {
+                     return Ok(body.data);
+@@ -636,12 +643,19 @@ impl Articles for Job {
+                             Workload::Queue,
+                             Some(&probe),
+                             expect,
+-                            BodyExpectation::NONE,
++                            dated,
+                         )
+                         .await?
+                 } else {
+                     self.client
+-                        .provider_body_in_lane(id, self.lane, Workload::Queue, Some(&probe), expect)
++                        .provider_body_in_lane(
++                            id,
++                            self.lane,
++                            Workload::Queue,
++                            Some(&probe),
++                            expect,
++                            dated,
++                        )
+                         .await?
+                 };
+                 Ok(body.data)
+@@ -674,6 +688,11 @@ impl Articles for Job {
      }
  }
  
@@ -276,15 +324,15 @@ index a5d70a53..2d071a08 100644
  /// One attempt's access to the providers; with `inspection` it is a dry run.
  fn job(
      client: &Arc<Client>,
-@@ -430,6 +441,7 @@ fn job(
-     password: Option<&str>,
-     progress: Arc<Progress>,
+@@ -683,6 +702,7 @@ fn job(
      inspection: Option<Arc<inspect::Run>>,
+     source: Option<(BlobId, i64)>,
+     repair: bool,
 +    posted: Option<i64>,
  ) -> Arc<Job> {
      let concurrency = rules.concurrency.max(1);
      Arc::new(Job {
-@@ -437,6 +449,7 @@ fn job(
+@@ -692,6 +712,7 @@ fn job(
          lane: Lane::default(),
          requests: Semaphore::new(concurrency),
          concurrency,
@@ -292,18 +340,31 @@ index a5d70a53..2d071a08 100644
          progress,
          blocklist: rules.blocklist.clone(),
          bodies: Mutex::default(),
-@@ -689,7 +702,7 @@ pub async fn import(
-     verifier: Option<&dyn Verifier>,
+@@ -983,7 +1004,16 @@ pub async fn import(
+     repair: bool,
  ) -> Result<Imported, Error> {
      let started = Instant::now();
--    let job = &job(client, rules, password, progress, None);
-+    let job = &job(client, rules, password, progress, None, posted(nzb));
+-    let job = &job(client, rules, password, progress, None, source, repair);
++    let job = &job(
++        client,
++        rules,
++        password,
++        progress,
++        None,
++        source,
++        repair,
++        posted(nzb),
++    );
      let mut at = Timings::default();
-     let outputs = plan(job, nzb, rules.check_percent, started, &mut at).await?;
+     let (outputs, dropped_missing) = plan(job, nzb, rules.check_percent, started, &mut at).await?;
      let [firsts_at, par2_at, layouts_at, sets_at] =
-@@ -863,6 +876,10 @@ enum Fetched {
- /// [`fetch`] of a body that must match `expected`; one that does not counts as corrupt.
- async fn fetch_expecting(job: &Job, id: &str, expected: BodyExpectation) -> Result<Fetched, Error> {
+diff --git a/crates/queue/src/import/articles.rs b/crates/queue/src/import/articles.rs
+index a313469e..1e9c0bd8 100644
+--- a/crates/queue/src/import/articles.rs
++++ b/crates/queue/src/import/articles.rs
+@@ -76,6 +76,10 @@ pub(super) async fn fetch_expecting(
+     expected: BodyExpectation,
+ ) -> Result<Fetched, Error> {
      use infinidysk_nntp::Error as E;
 +    let expected = BodyExpectation {
 +        posted: job.posted,
@@ -312,7 +373,7 @@ index a5d70a53..2d071a08 100644
      let (_slot, probe) = job.slot().await;
      // After the slot: only the requests in flight can pass the budget.
      job.charge()?;
-@@ -903,7 +920,7 @@ async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
+@@ -134,7 +138,7 @@ pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
          job.progress.request();
          let found = job
              .client
@@ -321,71 +382,109 @@ index a5d70a53..2d071a08 100644
              .await;
          job.progress.answer();
          match found {
-@@ -2253,7 +2270,14 @@ mod tests {
-                 priority: 0,
-                 backbone: None,
-             }]));
--            let job = job(&client, &rules, None, Arc::new(Progress::default()), None);
-+            let job = job(
-+                &client,
-+                &rules,
-+                None,
-+                Arc::new(Progress::default()),
-+                None,
-+                None,
-+            );
-             let output = Output {
-                 path: vec!["media.mkv".to_owned()],
-                 meta: FileMeta::Nzb(NzbFile {
-@@ -2289,6 +2313,7 @@ mod tests {
-             Some("secret".to_owned()).as_deref(),
-             Arc::new(Progress::default()),
-             None,
-+            None,
-         );
-         let kdf = Kdf::SevenZip {
-             salt: Vec::new(),
-@@ -2327,6 +2352,7 @@ mod tests {
-             Some("p".repeat(4096)).as_deref(),
-             Arc::new(Progress::default()),
-             None,
-+            None,
-         );
-         // 2^24 rounds over a long password take minutes when nothing stops them.
-         let kdf = Kdf::SevenZip {
 diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
-index 17f72e16..6d66da73 100644
+index 9aebd6ce..21841adf 100644
 --- a/crates/queue/src/import/inspect.rs
 +++ b/crates/queue/src/import/inspect.rs
-@@ -533,7 +533,14 @@ impl Inspector {
+@@ -533,7 +533,16 @@ impl Inspector {
          let started = Instant::now();
          let limits = self.run.limits;
          let (progress, run) = (Arc::clone(&self.progress), Arc::clone(&self.run));
--        let job = &super::job(client, rules, password, progress, Some(run));
+-        let job = &super::job(client, rules, password, progress, Some(run), None, false);
 +        let job = &super::job(
 +            client,
 +            rules,
 +            password,
 +            progress,
 +            Some(run),
++            None,
++            false,
 +            super::posted(nzb),
 +        );
          let mut timings = Timings::default();
          self.files_read = self.files_read.saturating_add(nzb.files.len());
          let (planned, step) = if self.files_read > limits.files {
-@@ -895,6 +902,7 @@ mod tests {
-             None,
-             Arc::clone(&inspector.progress),
+@@ -902,6 +911,7 @@ mod tests {
              Some(Arc::clone(&inspector.run)),
+             None,
+             false,
 +            None,
          );
          let output = Output {
              path: vec!["Readable Name.txt".to_owned()],
+@@ -998,6 +1008,7 @@ mod tests {
+             requests: tokio::sync::Semaphore::new(CONCURRENCY),
+             lane: infinidysk_nntp::Lane::default(),
+             concurrency: CONCURRENCY,
++            posted: None,
+             progress: Arc::new(Progress::default()),
+             blocklist: vec![],
+             bodies: Mutex::default(),
+diff --git a/crates/queue/src/import/tests.rs b/crates/queue/src/import/tests.rs
+index c3cff0a7..0fe8f74b 100644
+--- a/crates/queue/src/import/tests.rs
++++ b/crates/queue/src/import/tests.rs
+@@ -260,6 +260,7 @@ async fn plan_cached(
+         None,
+         None,
+         false,
++        None,
+     );
+     let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+         .await
+@@ -433,6 +434,7 @@ async fn bodies_the_cache_lets_go_of_are_cut_as_the_job_grows() {
+         None,
+         None,
+         false,
++        None,
+     );
+     let body = || Bytes::from(vec![7; 100_000]);
+     let cut = |data: Bytes| Held::cut(0, data, HEAD, 100_000 - TAIL);
+@@ -464,6 +466,7 @@ async fn growth_sweeps_visit_a_linear_number_of_entries() {
+         None,
+         None,
+         false,
++        None,
+     );
+     let mut next = SWEEP_EVERY;
+     let mut visits = 0;
+@@ -578,6 +581,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+         requests: Semaphore::new(CONCURRENCY),
+         lane: infinidysk_nntp::Lane::default(),
+         concurrency: CONCURRENCY,
++        posted: None,
+         progress: Arc::new(Progress::default()),
+         blocklist: vec![],
+         bodies: Mutex::default(),
+@@ -748,6 +752,7 @@ async fn a_full_check_fails_at_the_first_missing_video_segment() {
+             None,
+             None,
+             false,
++            None,
+         );
+         let output = Output {
+             path: vec!["media.mkv".to_owned()],
+@@ -785,6 +790,7 @@ async fn key_derivations_wait_for_a_free_slot() {
+         requests: Semaphore::new(CONCURRENCY),
+         lane: infinidysk_nntp::Lane::default(),
+         concurrency: CONCURRENCY,
++        posted: None,
+         progress: Arc::new(Progress::default()),
+         blocklist: Vec::new(),
+         bodies: Mutex::default(),
+@@ -831,6 +837,7 @@ async fn a_dropped_key_derivation_frees_its_slot() {
+         requests: Semaphore::new(CONCURRENCY),
+         lane: infinidysk_nntp::Lane::default(),
+         concurrency: CONCURRENCY,
++        posted: None,
+         progress: Arc::new(Progress::default()),
+         blocklist: Vec::new(),
+         bodies: Mutex::default(),
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 91065aa3..607c617e 100644
+index 1e3645db..18080b79 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -333,6 +333,8 @@ pub struct SegmentReader {
+@@ -441,6 +441,8 @@ pub struct SegmentReader {
      /// Fails instead of filling, padding or cutting, and serves bodies only once whole.
      strict: bool,
      workload: Workload,
@@ -394,7 +493,7 @@ index 91065aa3..607c617e 100644
      warm_floor: usize,
      budget: Option<Budget>,
      cache: Option<Arc<Cache>>,
-@@ -390,6 +392,7 @@ impl SegmentReader {
+@@ -504,6 +506,7 @@ impl SegmentReader {
              prewarm: true,
              strict: false,
              workload: Workload::Stream,
@@ -402,7 +501,7 @@ index 91065aa3..607c617e 100644
              warm_floor: 2,
              budget: None,
              cache: None,
-@@ -445,6 +448,13 @@ impl SegmentReader {
+@@ -562,6 +565,13 @@ impl SegmentReader {
          self
      }
  
@@ -416,7 +515,7 @@ index 91065aa3..607c617e 100644
      /// Fetches on `workload` ([`Workload::Stream`] by default). Only playback hedges a
      /// slow head; health and warming reads never fetch a failed head again on demand.
      #[must_use]
-@@ -672,7 +682,7 @@ impl SegmentReader {
+@@ -807,7 +817,7 @@ impl SegmentReader {
          // The segment being read is always fetched, even past the range end.
          let end = self.end.max(read_index + 1).min(self.layout.segments.len());
          while self.next < end && self.next - self.head < ahead {
@@ -425,15 +524,23 @@ index 91065aa3..607c617e 100644
                  Arc::clone(&self.client),
                  Arc::clone(&self.layout),
                  self.cache.clone(),
-@@ -680,6 +690,7 @@ impl SegmentReader {
+@@ -815,6 +825,7 @@ impl SegmentReader {
                  self.next,
                  self.strict,
                  self.workload,
 +                self.posted,
              );
-             if !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index)) {
-                 let size = usize::try_from(layout.segments[index].size).unwrap_or(0);
-@@ -763,6 +774,7 @@ impl SegmentReader {
+             if !strict
+                 && !client.may_repair(match &hole.omitted {
+@@ -834,6 +845,7 @@ impl SegmentReader {
+                             &hole,
+                             workload,
+                             false,
++                            posted,
+                         )
+                         .await?;
+                         Ok(((data, None, filled), Duration::ZERO))
+@@ -912,6 +924,7 @@ impl SegmentReader {
                          &hole,
                          workload,
                          strict,
@@ -441,7 +548,7 @@ index 91065aa3..607c617e 100644
                      )
                      .await?;
                      Ok(((data, permit, filled), started.elapsed()))
-@@ -821,7 +833,7 @@ impl SegmentReader {
+@@ -970,7 +983,7 @@ impl SegmentReader {
      /// Replaces the head fetch with a new one that skips the budget and, unless strict,
      /// streams in, as a fetch the reader waits on may.
      fn refetch_head(&mut self) {
@@ -450,7 +557,7 @@ index 91065aa3..607c617e 100644
              Arc::clone(&self.client),
              Arc::clone(&self.layout),
              self.cache.clone(),
-@@ -829,6 +841,7 @@ impl SegmentReader {
+@@ -978,6 +991,7 @@ impl SegmentReader {
              self.head,
              self.workload,
              self.strict,
@@ -458,7 +565,7 @@ index 91065aa3..607c617e 100644
          );
          let wait = Some(Arc::new(Wait::default()));
          let probe = self.probe(index, wait.clone(), false);
-@@ -865,6 +878,7 @@ impl SegmentReader {
+@@ -1009,6 +1023,7 @@ impl SegmentReader {
                  &hole,
                  workload,
                  strict,
@@ -466,7 +573,7 @@ index 91065aa3..607c617e 100644
              )
              .await?;
              Ok(((data, None, filled), started.elapsed()))
-@@ -964,13 +978,14 @@ impl SegmentReader {
+@@ -1113,13 +1128,14 @@ impl SegmentReader {
                          u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
                      )))
          {
@@ -482,7 +589,7 @@ index 91065aa3..607c617e 100644
              );
              tracing::debug!(segment = index, "hedging slow segment");
              self.note(Event::Hedge {
-@@ -988,6 +1003,7 @@ impl SegmentReader {
+@@ -1137,6 +1153,7 @@ impl SegmentReader {
                      &hole,
                      Workload::Stream,
                      strict,
@@ -490,28 +597,92 @@ index 91065aa3..607c617e 100644
                  )
                  .await
              }));
-@@ -1192,10 +1208,15 @@ async fn fetch(
+@@ -1387,6 +1404,7 @@ async fn fetch(
      hole: &Hole,
      workload: Workload,
      strict: bool,
 +    posted: Option<i64>,
  ) -> io::Result<(Bytes, bool)> {
+     if let Some(access) = &hole.access {
+         access(&segment.message_id).await?;
+@@ -1394,6 +1412,10 @@ async fn fetch(
      let size = usize::try_from(segment.size)
          .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
--    let (id, expected) = (&segment.message_id, segment.expected);
-+    let id = &segment.message_id;
+     let id = &segment.message_id;
 +    let expected = BodyExpectation {
 +        posted,
 +        ..segment.expected
 +    };
-     let body = match source {
-         Source::Direct => client
-             .body_expecting(id, workload, probe, progress.as_ref(), expected)
+     // An untrusted layout's guess is checked until the file has shown it is wrong.
+     let expect = segment.expect.filter(|_| {
+         segment.trusted
+@@ -1445,14 +1467,7 @@ async fn fetch(
+     } else {
+         let resend = progress.clone();
+         let body = request(
+-            client,
+-            source,
+-            id,
+-            workload,
+-            expect,
+-            segment.expected,
+-            probe,
+-            progress,
++            client, source, id, workload, expect, expected, probe, progress,
+         )
+         .await;
+         match body {
+@@ -1460,18 +1475,9 @@ async fn fetch(
+             Err(error) if !segment.trusted => match &*error {
+                 Error::Placement(placement) => {
+                     unresolved(segment, hole, expect, placement);
+-                    request(
+-                        client,
+-                        source,
+-                        id,
+-                        workload,
+-                        None,
+-                        segment.expected,
+-                        probe,
+-                        resend,
+-                    )
+-                    .await
+-                    .map(|data| (data, true))
++                    request(client, source, id, workload, None, expected, probe, resend)
++                        .await
++                        .map(|data| (data, true))
+                 }
+                 _ => Err(error),
+             },
+@@ -1486,21 +1492,14 @@ async fn fetch(
+             Ok((data, explained)) if cached && data.len() != size => {
+                 let expect = expect.filter(|_| !explained);
+                 match client
+-                    .provider_body_expecting(id, workload, probe, None, expect, segment.expected)
++                    .provider_body_expecting(id, workload, probe, None, expect, expected)
+                     .await
+                 {
+                     // As above: no copy fits an untrusted guess, so play one as posted.
+                     Err(Error::Placement(placement)) if !segment.trusted => {
+                         unresolved(segment, hole, expect, &placement);
+                         client
+-                            .provider_body_expecting(
+-                                id,
+-                                workload,
+-                                probe,
+-                                None,
+-                                None,
+-                                segment.expected,
+-                            )
++                            .provider_body_expecting(id, workload, probe, None, None, expected)
+                             .await
+                             .map(|body| (body.data, true))
+                             .map_err(Arc::new)
 diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
-index a1fecdad..31856fad 100644
+index a340a386..13bb64c4 100644
 --- a/crates/vfs/src/reader.rs
 +++ b/crates/vfs/src/reader.rs
-@@ -201,6 +201,12 @@ impl Reader {
+@@ -325,6 +325,12 @@ impl Reader {
          self.map_segments(|r| r.strict(strict))
      }
  

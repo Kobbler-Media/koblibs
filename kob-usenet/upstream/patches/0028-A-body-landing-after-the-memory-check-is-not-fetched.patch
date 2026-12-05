@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Mon, 23 Nov 2026 20:42:16 +1100
+Subject: [PATCH 28/51] A body landing after the memory check is not fetched
+ again
+
+---
+ crates/nntp/src/downloads.rs |  6 ++++-
+ crates/stream/src/cache.rs   | 46 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/crates/nntp/src/downloads.rs b/crates/nntp/src/downloads.rs
+index 914fde2a..4dbf0930 100644
+--- a/crates/nntp/src/downloads.rs
++++ b/crates/nntp/src/downloads.rs
+@@ -67,7 +67,11 @@ impl Lanes {
+     }
+ 
+     const fn take(&mut self, weight: usize) {
+-        let paid = if weight < self.free { weight } else { self.free };
++        let paid = if weight < self.free {
++            weight
++        } else {
++            self.free
++        };
+         self.free -= paid;
+         self.owed += weight - paid;
+     }
+diff --git a/crates/stream/src/cache.rs b/crates/stream/src/cache.rs
+index 019d6ba3..ec9de101 100644
+--- a/crates/stream/src/cache.rs
++++ b/crates/stream/src/cache.rs
+@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
+ use std::time::Duration;
+ 
+ use bytes::Bytes;
+-use futures_util::future::{BoxFuture, Either, FutureExt, Shared, WeakShared, select};
++use futures_util::future::{BoxFuture, Either, FutureExt, Shared, WeakShared, ready, select};
+ use infinidysk_core::trace::{Event, Probe, Step, Tier};
+ use infinidysk_core::wait::Wait;
+ use infinidysk_nntp::{Body, BodyExpectation, Client, Error, Expect, Progress, Workload};
+@@ -524,6 +524,17 @@ impl Cache {
+             }
+             return (flight, Some(Joined { expect: theirs }));
+         }
++        // A fetch inserts before it leaves the map, so one that landed since the caller's
++        // memory check is found here.
++        if self.enabled.load(Ordering::Relaxed)
++            && let Some(entry) = self.memory.get(message_id)
++            && entry.fits(expect)
++        {
++            return (
++                ready(Ok((entry, false))).boxed().shared(),
++                Some(Joined { expect }),
++            );
++        }
+         inflight.generation += 1;
+         let generation = inflight.generation;
+         // Every traced flight gets a wait, so playback can tell whether a background
+@@ -662,6 +673,39 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_body_landing_after_the_memory_check_is_not_fetched_again() {
++        let client = Arc::new(Client::new([]));
++        let cache = Arc::new(Cache::new(true, 1 << 20));
++        cache.remember("landed@test", entry(b"body"), false);
++        for workload in [Workload::Stream, Workload::Cache, Workload::Queue] {
++            let (flight, joined) = cache.flight(
++                &client,
++                "landed@test",
++                workload,
++                Some(Expect::at(0)),
++                BodyExpectation::NONE,
++                None,
++                None,
++            );
++            assert!(joined.is_some(), "{workload:?}");
++            let (entry, from_disk) = flight.now_or_never().unwrap().unwrap();
++            assert_eq!((&entry.data[..], from_disk), (&b"body"[..], false));
++        }
++        assert_eq!(cache.stats().misses, 0);
++        // A copy placed elsewhere in the file is not what this caller asked for.
++        let (_, joined) = cache.flight(
++            &client,
++            "landed@test",
++            Workload::Stream,
++            Some(Expect::at(4)),
++            BodyExpectation::NONE,
++            None,
++            None,
++        );
++        assert!(joined.is_none());
++    }
++
+     #[test]
+     fn replacing_background_flights_preserves_sharing_and_cleanup() {
+         for background in [Workload::Health, Workload::Queue] {

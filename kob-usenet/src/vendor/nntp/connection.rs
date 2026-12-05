@@ -1,12 +1,14 @@
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::vendor::core::wait::{age, now_ns};
 use crate::vendor::yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
+use bytes::Bytes;
 use rustls::pki_types::ServerName;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
@@ -18,11 +20,13 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
+use tokio_util::sync::CancellationToken;
 
 use crate::vendor::nntp::article::{
-    Body, BodyExpectation, MAX_DECODED_LEN, MISMATCH, crc_field, field, name_crc,
+    Body, BodyExpectation, Expect, MAX_DECODED_LEN, MISMATCH, Placement, crc_field, field, name_crc,
 };
 use crate::vendor::nntp::lines::{BROKEN, Lines};
+use crate::vendor::nntp::socks::{self, Proxy};
 use crate::vendor::nntp::stages::ConnectTimes;
 use crate::vendor::nntp::{Bandwidth, Credentials, Error, Usage, resolve, tls};
 
@@ -37,10 +41,12 @@ const MAX_REPLY_LEN: usize = 120;
 /// Extra decode capacity so `\r\n=yend` is reached without growing the body buffer.
 const DECODE_SLACK: usize = 64;
 const SHORT: Error = Error::Yenc("article ended before its announced size");
-const OTHER_PART: Error = Error::Yenc("article is another part of the file");
 /// Longest TCP connect to an address with another one after it; also at most half the
 /// time left, so a silent address cannot use up the connect deadline.
 const ADDRESS_WAIT: Duration = Duration::from_secs(5);
+/// Longest goodbye: QUIT, its reply and the close. A provider that is slow to answer
+/// only loses the reply.
+const QUIT_WAIT: Duration = Duration::from_secs(2);
 
 type Stream = Either<TcpStream, TlsStream<TcpStream>>;
 
@@ -81,6 +87,33 @@ where
             "could not resolve to any address",
         ))
     }))
+}
+
+/// A failure before the tunnel opened is the proxy's, whatever error it took.
+fn proxy_fault(stage: Stage, error: Error) -> Error {
+    let reason = match (stage, error) {
+        // A provider slow to accept is the provider's, whoever waits for it.
+        (Stage::Tunnel, error @ Error::Timeout)
+        | (Stage::Tls | Stage::Greeting | Stage::Auth, error)
+        // A retired route stopped the dial.
+        | (_, error @ (Error::Proxy(_) | Error::Tunnel(_) | Error::Closed)) => return error,
+        (_, Error::Timeout) => "did not answer in time".to_owned(),
+        (Stage::Tunnel, error) => {
+            format!("closed the connection before the tunnel opened: {}", detail(&error))
+        }
+        (Stage::Resolve, error) => format!("could not be looked up: {}", detail(&error)),
+        (Stage::Tcp, error) => format!("is unreachable: {}", detail(&error)),
+        (Stage::Proxy, error) => format!("ended the handshake: {}", detail(&error)),
+    };
+    Error::Proxy(reason.into())
+}
+
+/// The I/O error itself, without the "connection i/o failed" wrapper.
+fn detail(error: &Error) -> String {
+    match error {
+        Error::Io(io) => io.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Counts the NNTP bytes read (after TLS) into the provider's [`Usage`] and the
@@ -202,15 +235,21 @@ impl Phase {
 /// Where a connect failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
+    /// Looking up the first hop: the provider, or the SOCKS5 proxy on that route.
     Resolve,
     Tcp,
+    /// SOCKS5 greeting and login, and the rest of a CONNECT reply that said success.
+    Proxy,
+    /// Waiting for the SOCKS5 proxy to connect to the provider.
+    Tunnel,
     Tls,
     Greeting,
     Auth,
 }
 
 impl Stage {
-    /// Whether the server had accepted the TCP connection.
+    /// Whether the server had accepted the TCP connection; through a proxy, whether the
+    /// tunnel to it was open.
     pub(crate) const fn reached(self) -> bool {
         matches!(self, Self::Tls | Self::Greeting | Self::Auth)
     }
@@ -219,6 +258,8 @@ impl Stage {
         match self {
             Self::Resolve => "resolve",
             Self::Tcp => "tcp",
+            Self::Proxy => "proxy",
+            Self::Tunnel => "tunnel",
             Self::Tls => "tls",
             Self::Greeting => "greeting",
             Self::Auth => "auth",
@@ -353,21 +394,132 @@ impl AsyncWrite for Metered {
     }
 }
 
-/// Receives a body's decoded bytes as they arrive, as `(offset, chunk)`, for a reader
-/// that cannot wait for the whole article. Nothing is copied until `wanted` is set; the
-/// first chunk after that starts at offset 0 and holds everything decoded so far. A
-/// retry on another provider starts again at offset 0. Bytes are sent before the
-/// article's CRC is checked.
+/// Shares a body's decoded bytes as they arrive with a reader that cannot wait for the
+/// whole article. Nothing is shared until `wanted` is set. After that, each response
+/// sends its [`Streamed`] body on `tx`, and sends it again each time more bytes are
+/// published. A retry, on this provider or another, is a new response with a new
+/// [`Streamed`]. Bytes are published before the article's CRC is checked.
 #[derive(Clone, Debug)]
 pub struct Progress {
-    pub tx: tokio::sync::mpsc::UnboundedSender<(usize, Vec<u8>)>,
+    pub tx: tokio::sync::mpsc::UnboundedSender<Arc<Streamed>>,
     /// Set by the reader once it may read this body before the whole article is in.
     /// Never cleared.
     pub wanted: Arc<AtomicBool>,
-    /// For a reader that must not take a damaged copy's bytes as verified: the headers
-    /// must be admitted, the lines keep their structure, a failed copy sends a rewind as
-    /// soon as that shows, and its article stops streaming for a while.
+    /// For a reader that must not take a damaged copy's bytes as verified: a copy whose
+    /// headers name another article than the layout expects fails before any byte is
+    /// published, and one whose raw lines break yEnc's structure is marked
+    /// [`Streamed::is_broken`] as soon as that shows.
     pub strict: bool,
+}
+
+/// One response's decode buffer, shared with a reader while it fills, so the reader
+/// copies streamed bytes straight from it. Only published bytes are visible: bytes of a
+/// misplaced article are never published.
+#[derive(Default)]
+pub struct Streamed(Mutex<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    /// The decode buffer until the article ends.
+    filling: Vec<u8>,
+    /// The whole body once the article ended; `filling` is then empty.
+    done: Option<Bytes>,
+    /// Leading bytes the reader may take.
+    published: usize,
+    /// The raw lines broke yEnc's structure; the response drains before it fails.
+    broken: bool,
+}
+
+impl Streamed {
+    /// Bytes published so far.
+    pub fn len(&self) -> usize {
+        self.lock().published
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether this copy is already known to be damaged, before its response ends.
+    pub fn is_broken(&self) -> bool {
+        self.lock().broken
+    }
+
+    /// Calls `f` with the bytes published so far. The decoder waits meanwhile, so `f`
+    /// must be short.
+    pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let shared = self.lock();
+        let data = shared.done.as_deref().unwrap_or(&shared.filling);
+        f(&data[..shared.published.min(data.len())])
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Streamed")
+            .field("published", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A body's decode buffer: owned until a reader wants it, then shared.
+enum Sink {
+    Owned(Vec<u8>),
+    Shared(Arc<Streamed>),
+}
+
+impl Sink {
+    /// Runs `f` on the decode buffer, under the lock once shared. `f` must not wait.
+    fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        match self {
+            Self::Owned(data) => f(data),
+            Self::Shared(streamed) => f(&mut streamed.lock().filling),
+        }
+    }
+
+    /// Publishes the first `len` bytes and returns the shared body to send.
+    fn publish(&mut self, len: usize) -> Arc<Streamed> {
+        let streamed = match self {
+            Self::Shared(streamed) => Arc::clone(streamed),
+            Self::Owned(data) => {
+                let streamed = Arc::new(Streamed(Mutex::new(Shared {
+                    filling: std::mem::take(data),
+                    done: None,
+                    published: 0,
+                    broken: false,
+                })));
+                *self = Self::Shared(Arc::clone(&streamed));
+                streamed
+            }
+        };
+        streamed.lock().published = len;
+        streamed
+    }
+
+    /// Marks a shared body damaged and wakes its reader.
+    fn break_off(&self, progress: Option<&Progress>) {
+        if let (Self::Shared(streamed), Some(progress)) = (self, progress) {
+            streamed.lock().broken = true;
+            let _ = progress.tx.send(Arc::clone(streamed));
+        }
+    }
+
+    /// The whole body; a shared one stays readable as it was published.
+    fn finish(self) -> Bytes {
+        match self {
+            Self::Owned(data) => data.into(),
+            Self::Shared(streamed) => {
+                let mut shared = streamed.lock();
+                let body = Bytes::from(std::mem::take(&mut shared.filling));
+                shared.done = Some(body.clone());
+                body
+            }
+        }
+    }
 }
 
 /// How to reach and log in to one provider. Build once and share: TLS sessions are
@@ -381,6 +533,7 @@ pub struct Endpoint {
     timeout: Duration,
     usage: Option<Arc<Usage>>,
     bandwidth: Option<Arc<Bandwidth>>,
+    pub(crate) route: ProviderRoute,
     family: Family,
 }
 
@@ -414,6 +567,33 @@ impl Family {
     }
 }
 
+/// The route used to dial providers. Clones share its lifetime across provider edits.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderRoute {
+    proxy: Option<Arc<Proxy>>,
+    pub(crate) retired: CancellationToken,
+}
+
+impl ProviderRoute {
+    #[must_use]
+    pub fn new(proxy: Option<Arc<Proxy>>) -> Self {
+        Self {
+            proxy,
+            retired: CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn proxied(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// Stop outstanding and future dials on this route, including standalone checks.
+    pub fn retire(&self) {
+        self.retired.cancel();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsMode {
     Plain,
@@ -436,8 +616,34 @@ impl Endpoint {
         self.usage.as_ref()
     }
 
+    pub(crate) fn proxy(&self) -> Option<&Proxy> {
+        self.route.proxy.as_deref()
+    }
+
+    /// Connects through `proxy`, or directly when `None`. TLS still checks the
+    /// provider's certificate and name.
+    #[must_use]
+    pub fn with_proxy(self, proxy: Option<Arc<Proxy>>) -> Self {
+        self.with_route(ProviderRoute::new(proxy))
+    }
+
+    /// Use the same route as other endpoints and standalone checks.
+    #[must_use]
+    pub fn with_route(mut self, route: ProviderRoute) -> Self {
+        self.route = route;
+        self
+    }
+
     pub(crate) const fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Replaces the timeout [`new`](Self::new) took, for a one-off check with a shorter
+    /// limit.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Counts every byte read on connections from this endpoint into `usage`.
@@ -488,6 +694,7 @@ impl Endpoint {
             timeout,
             usage: None,
             bandwidth: None,
+            route: ProviderRoute::default(),
             family: Family::Any,
         })
     }
@@ -496,12 +703,15 @@ impl Endpoint {
 /// One NNTP connection. BODY and STAT requests may be pipelined: queue with
 /// [`send_body`](Self::send_body) / [`send_stat`](Self::send_stat),
 /// [`flush`](Self::flush), then read the replies in order with
-/// [`read_body`](Self::read_body) / [`read_stat`](Self::read_stat).
+/// [`read_body`](Self::read_body) / [`read_stat`](Self::read_stat). A 222 or 223 that
+/// names another article than the one its request asked for fails as
+/// [`Error::WrongArticle`].
 pub struct Connection {
     stream: BufReader<Metered>,
     line: Vec<u8>,
     write_buf: Vec<u8>,
-    pending: usize,
+    /// Message-ids of the requests sent or queued and not yet answered, oldest first.
+    pending: VecDeque<String>,
     timeout: Duration,
     timing: Timing,
     connect_times: ConnectTimes,
@@ -546,47 +756,44 @@ impl Connection {
 
     /// [`connect`](Self::connect), with the stage a failure happened in.
     pub(crate) async fn connect_staged(endpoint: &Endpoint) -> Result<Self, (Stage, Error)> {
-        Self::connect_staged_until(endpoint, tokio::time::Instant::now() + endpoint.timeout).await
+        let deadline = tokio::time::Instant::now() + endpoint.timeout;
+        Self::connect_staged_until(endpoint, deadline, &endpoint.route.retired).await
     }
 
     /// [`connect_staged`](Self::connect_staged), with all of it ending by `deadline`.
+    /// `retired` stops it with [`Error::Closed`] until the provider is reached: through
+    /// lookup, TCP connect and SOCKS5. A handshake with the provider runs on.
     pub(crate) async fn connect_staged_until(
         endpoint: &Endpoint,
         deadline: tokio::time::Instant,
+        retired: &CancellationToken,
     ) -> Result<Self, (Stage, Error)> {
         let mut stage = Stage::Resolve;
-        match tokio::time::timeout_at(deadline, Self::connect_at(endpoint, &mut stage, deadline))
+        let connect = Self::connect_at(endpoint, &mut stage, deadline, retired);
+        let result = tokio::time::timeout_at(deadline, connect)
             .await
-        {
-            Ok(result) => result.map_err(|error| (stage, error)),
-            Err(_) => Err((stage, Error::Timeout)),
-        }
+            .unwrap_or(Err(Error::Timeout));
+        result.map_err(|error| match endpoint.proxy() {
+            Some(_) => (stage, proxy_fault(stage, error)),
+            None => (stage, error),
+        })
     }
 
     async fn connect_at(
         endpoint: &Endpoint,
         stage: &mut Stage,
         deadline: tokio::time::Instant,
+        retired: &CancellationToken,
     ) -> Result<Self, Error> {
         let timeout_after = endpoint.timeout;
         let started = Instant::now();
-        let addrs = endpoint.family.order(
-            resolve::PROVIDERS
-                .resolve(&endpoint.host, endpoint.port, resolve::system)
-                .await?,
-        );
-        let resolved = Instant::now();
-        *stage = Stage::Tcp;
-        let tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
-        let connected = Instant::now();
-        let peer = tcp.peer_addr().ok();
-        tcp.set_nodelay(true)?;
-        SockRef::from(&tcp).set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(Duration::from_secs(60))
-                .with_interval(Duration::from_secs(5))
-                .with_retries(3),
-        )?;
+        // Checked first, so a retired route never dials.
+        let (tcp, resolved, connected, peer) = tokio::select! {
+            biased;
+            () = retired.cancelled() => return Err(Error::Closed),
+            dialed = Self::dial(endpoint, stage, deadline) => dialed?,
+        };
+        let tunneled = Instant::now();
         *stage = Stage::Tls;
         let stream = match &endpoint.tls {
             None => Either::Left(tcp),
@@ -618,7 +825,7 @@ impl Connection {
             ),
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
-            pending: 0,
+            pending: VecDeque::new(),
             timeout: timeout_after,
             timing: Timing::default(),
             connect_times: ConnectTimes::default(),
@@ -629,7 +836,13 @@ impl Connection {
         *stage = Stage::Greeting;
         match conn.read_status().await? {
             200 | 201 => {}
-            code => return Err(conn.unexpected(code)),
+            code => {
+                let reply = conn.reply();
+                return Err(match greeting_reply(code, &reply) {
+                    Refusal::Limit => Error::ConnectionLimit { code, reply },
+                    _ => Error::Status { code, reply },
+                });
+            }
         }
         let greeted = Instant::now();
         *stage = Stage::Auth;
@@ -649,7 +862,9 @@ impl Connection {
             peer = ?peer,
             dns_ms = ms(started, resolved),
             tcp_ms = ms(resolved, connected),
-            tls_ms = ms(connected, secured),
+            proxied = endpoint.route.proxied(),
+            proxy_ms = ms(connected, tunneled),
+            tls_ms = ms(tunneled, secured),
             tls_resumed = resumed,
             greeting_ms = ms(secured, greeted),
             auth_ms = ms(greeted, Instant::now()),
@@ -659,10 +874,49 @@ impl Connection {
         Ok(conn)
     }
 
+    /// Opens TCP to the provider, or to the proxy and through it to the provider. Returns
+    /// when the lookup and the TCP connect finished, and the TCP peer: the proxy on
+    /// that route.
+    async fn dial(
+        endpoint: &Endpoint,
+        stage: &mut Stage,
+        deadline: tokio::time::Instant,
+    ) -> Result<(TcpStream, Instant, Instant, Option<std::net::SocketAddr>), Error> {
+        // The first hop. A proxy looks up the provider's name itself.
+        let (hop, hop_port, lookups) = endpoint.proxy().map_or(
+            (endpoint.host.as_str(), endpoint.port, &resolve::PROVIDERS),
+            |proxy| (proxy.host(), proxy.port(), &resolve::PROXIES),
+        );
+        let addrs = lookups.resolve(hop, hop_port, resolve::system).await?;
+        // The family picks among the provider's own addresses; a proxy's stay as resolved.
+        let addrs = if endpoint.proxy().is_some() {
+            addrs
+        } else {
+            endpoint.family.order(addrs)
+        };
+        let resolved = Instant::now();
+        *stage = Stage::Tcp;
+        let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
+        let connected = Instant::now();
+        let peer = tcp.peer_addr().ok();
+        tcp.set_nodelay(true)?;
+        SockRef::from(&tcp).set_tcp_keepalive(
+            &TcpKeepalive::new()
+                .with_time(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(5))
+                .with_retries(3),
+        )?;
+        if let Some(proxy) = endpoint.proxy() {
+            *stage = Stage::Proxy;
+            socks::connect(&mut tcp, proxy, &endpoint.host, endpoint.port, stage).await?;
+        }
+        Ok((tcp, resolved, connected, peer))
+    }
+
     /// Requests not yet answered by [`read_body`](Self::read_body).
     #[must_use]
-    pub const fn pending(&self) -> usize {
-        self.pending
+    pub fn pending(&self) -> usize {
+        self.pending.len()
     }
 
     /// Fetches and decodes one body (message-id without angle brackets).
@@ -687,7 +941,7 @@ impl Connection {
         self.write_buf.extend_from_slice(command);
         self.write_buf.extend_from_slice(message_id.as_bytes());
         self.write_buf.extend_from_slice(b">\r\n");
-        self.pending += 1;
+        self.pending.push_back(message_id.to_owned());
         Ok(())
     }
 
@@ -730,56 +984,63 @@ impl Connection {
         Arc::clone(&self.stream.get_ref().outbox)
     }
 
-    /// Counts commands written through the [`Outbox`] as awaiting their replies.
-    pub(crate) const fn adopt_sent(&mut self, commands: usize) {
-        self.pending += commands;
+    /// Records commands written through the [`Outbox`], by message-id in send order, as
+    /// awaiting their replies.
+    pub(crate) fn adopt_sent(&mut self, message_ids: Vec<String>) {
+        self.pending.extend(message_ids);
     }
 
     /// Reads the reply to the oldest pending STAT request: `Ok` when the article exists.
     pub async fn read_stat(&mut self) -> Result<(), Error> {
-        self.take_pending()?;
+        let requested = self.take_pending()?;
         match self.read_status().await? {
-            223 => Ok(()),
+            223 => check_reply_id(&self.line, &requested),
             423 | 430 | 451 => Err(Error::NotFound),
             code => Err(self.unexpected(code)),
         }
     }
 
-    fn take_pending(&mut self) -> Result<(), Error> {
-        self.pending = self
-            .pending
-            .checked_sub(1)
-            .ok_or(Error::InvalidArgument("no pending request"))?;
-        Ok(())
+    fn take_pending(&mut self) -> Result<String, Error> {
+        self.pending
+            .pop_front()
+            .ok_or(Error::InvalidArgument("no pending request"))
     }
 
-    /// Cheap round trip that keeps an idle connection alive and proves it still works.
-    pub async fn keepalive(&mut self) -> Result<(), Error> {
-        if self.pending > 0 {
-            return Err(Error::InvalidArgument("requests pending"));
-        }
-        self.write_buf.extend_from_slice(b"DATE\r\n");
-        self.flush().await?;
-        match self.read_status().await? {
-            111 => Ok(()),
-            code => Err(self.unexpected(code)),
+    /// Waits silently on an idle connection until the provider closes it or sends
+    /// something unasked (an idle-timeout notice); either way the connection is done.
+    /// Sends nothing, since downloaders never ping idle connections. Cancel safe: it
+    /// consumes no bytes, so a request may still use the connection if this loses a race.
+    pub(crate) async fn hung_up(&mut self) {
+        let _ = self.stream.fill_buf().await;
+    }
+
+    /// After [`hung_up`](Self::hung_up): why the provider ended the connection.
+    pub(crate) async fn hang_up_reason(&mut self) -> Error {
+        match timeout(QUIT_WAIT, self.read_status()).await {
+            Ok(Ok(code)) => self.unexpected(code),
+            Ok(Err(error)) => error,
+            Err(_) => Error::Timeout,
         }
     }
 
-    /// Logs out and waits for the provider to close, so it no longer counts this
-    /// connection against the account's limit. Best effort, within the timeout.
-    pub async fn quit(&mut self) {
-        if self.pending > 0 {
+    /// Ends the connection the way downloaders do: QUIT, the 205 reply, then a clean
+    /// close. Best effort within [`QUIT_WAIT`]. With replies still owed it only closes,
+    /// since QUIT would queue behind them.
+    pub async fn quit(mut self) {
+        if !self.pending.is_empty() {
             return;
         }
+        self.write_buf.clear();
         self.write_buf.extend_from_slice(b"QUIT\r\n");
-        if self.flush().await.is_err() {
-            return;
-        }
-        let _ = timeout(self.timeout, async {
-            let _ = self.read_status().await;
+        let _ = timeout(QUIT_WAIT, async {
+            self.flush().await?;
+            self.read_status().await?;
+            self.stream.get_mut().shutdown().await?;
+            // Until the provider closes too, it may count the connection against the
+            // account's limit.
             let mut rest = [0; 64];
             while matches!(self.stream.read(&mut rest).await, Ok(n) if n > 0) {}
+            Ok::<(), Error>(())
         })
         .await;
     }
@@ -804,31 +1065,29 @@ impl Connection {
 
     /// Reads the reply to the oldest pending BODY request.
     pub async fn read_body(&mut self) -> Result<Body, Error> {
-        self.read_body_with(None, BodyExpectation::NONE, || {})
+        self.read_body_with(None, None, BodyExpectation::NONE, || {})
             .await
     }
 
     /// [`read_body`](Self::read_body), sending decoded bytes to `progress` as they arrive
     /// once it is wanted.
-    /// An article for another part of the posted file (its `=ypart` offset is not
-    /// `expected.offset`), or whose `=ybegin` names another file size or part number,
-    /// fails as [`Error::Yenc`] before any byte reaches `progress`. With a strict
-    /// `progress`, the headers must also show exactly the article the layout expects
-    /// ([`BodyExpectation::admits_stream`]), and the raw lines keep yEnc's structure while
-    /// the body streams; a copy that fails either, or its CRC, sends `progress` a rewind
-    /// to offset 0 as soon as that shows. The rest of `expected` is the caller's to check
-    /// once the body is whole.
+    /// With `expect`, an article posted elsewhere (its `=ypart` offset
+    /// does not fit) fails as [`Error::Placement`] before any byte reaches `progress`, and
+    /// a mismatched announced length withholds progress until decoded length is known.
+    /// An article whose `=ybegin` names another file size or part number than `expected`
+    /// fails as [`Error::Yenc`] before any byte reaches `progress`. The rest of
+    /// `expected` is the caller's to check once the body is whole.
     /// `replied` runs once the status line is in.
     pub async fn read_body_with(
         &mut self,
         progress: Option<&Progress>,
+        expect: Option<Expect>,
         expected: BodyExpectation,
         replied: impl FnOnce(),
     ) -> Result<Body, Error> {
         let geometry = expected;
-        let begin = expected.offset;
-        let streamed = progress.is_some_and(|p| p.strict);
-        self.take_pending()?;
+        let strict = progress.is_some_and(|p| p.strict);
+        let requested = self.take_pending()?;
         self.timing = Timing::default();
         let code = self.read_status().await?;
         replied();
@@ -837,7 +1096,9 @@ impl Connection {
             link.set(Phase::Transfer);
         }
         match code {
-            222 => {}
+            // Before any line of the article is read, so nothing of another article is
+            // decoded, published or delivered.
+            222 => check_reply_id(&self.line, &requested)?,
             // 451 is a provider-specific "article unavailable".
             423 | 430 | 451 => return Err(Error::NotFound),
             code => return Err(self.unexpected(code)),
@@ -864,14 +1125,29 @@ impl Connection {
         if expected.rejects_header(file_size, part) {
             return self.fail_drained(MISMATCH).await;
         }
-        let admits = |range| !streamed || geometry.admits_stream(file_size, part, name, range);
 
-        let other_part = |offset: u64| begin.is_some_and(|begin| begin != offset);
+        let wrong_offset = |offset| expect.is_some_and(|expect| expect.offset != offset);
+        let misplaced = |offset: u64, len: usize| {
+            expect.is_some_and(|expect| !expect.admits(offset, len as u64))
+        };
+        let placement = move |offset: u64, len: usize, decoded: Option<usize>| {
+            Error::Placement(Box::new(Placement {
+                offset,
+                len: len as u64,
+                decoded: decoded.map(|n| n as u64),
+                file_size,
+                part,
+                total,
+                provider: 0,
+                providers: 1,
+                agree: true,
+            }))
+        };
         let mut offset = 0;
         let mut expected = usize::try_from(file_size).unwrap_or(usize::MAX);
         // `expected` is this article's own length: from `=ypart`, or a single-part size.
         let mut ranged = part.is_none();
-        // Whether the offset was checked against `begin`; a `=ypart` line split across
+        // Whether the placement was checked against `expect`; a `=ypart` line split across
         // reads is only seen by the decoder, so the check waits for it or the first byte.
         let mut checked = false;
         if self.fill().await?.starts_with(b"=ypart ") {
@@ -880,31 +1156,26 @@ impl Connection {
                 Some((begin, len)) => (offset, expected, ranged) = (begin, len, true),
                 None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
             }
-            if other_part(offset) {
-                return self.fail_drained(OTHER_PART).await;
-            }
-            if !admits(Some((offset, expected))) {
-                return self.fail_drained(MISMATCH).await;
+            if wrong_offset(offset) {
+                return self.fail_drained(placement(offset, expected, None)).await;
             }
             checked = true;
         }
 
-        let mut data = Vec::with_capacity(expected.min(MAX_DECODED_LEN) + DECODE_SLACK);
+        let mut sink = Sink::Owned(Vec::with_capacity(
+            expected.min(MAX_DECODED_LEN) + DECODE_SLACK,
+        ));
+        // Decoded bytes kept, and of those, published to `progress`.
+        let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();
         let mut crc = 0;
         let mut lines = Lines::new(line);
-        // Decoded bytes already sent to `progress`.
-        let mut sent = 0;
-        // Another part found mid-data: decoded to its end and discarded, so the
+        // A misplaced article found mid-data: decoded to its end and discarded, so the
         // connection stays in step without draining from inside an encoded line.
         let mut wrong = false;
         loop {
-            if data.len() > MAX_DECODED_LEN {
-                retract(progress, sent);
+            if len > MAX_DECODED_LEN {
                 return Err(Error::TooLarge);
-            }
-            if data.capacity() == data.len() {
-                data.reserve(READ_BUFFER_LEN);
             }
             self.fill().await?;
             self.stream
@@ -913,42 +1184,70 @@ impl Connection {
                 .last_body
                 .store(now_ns(), Ordering::Relaxed);
             let buf = self.stream.buffer();
-            let decoded = data.len();
             let started = Instant::now();
-            let (used, end) = decode_incremental(buf, &mut data, &mut state);
-            crc = crc32(crc, &data[decoded..]);
-            let broken =
-                streamed && !wrong && (lines.scan(&buf[..used]).is_err() || data.len() > expected);
+            // A reader of a shared buffer waits for this decode, never for the socket.
+            let (used, end) = sink.with(|data| {
+                if data.capacity() == data.len() {
+                    data.reserve(READ_BUFFER_LEN);
+                }
+                let decoded = data.len();
+                let (used, end) = decode_incremental(buf, data, &mut state);
+                crc = crc32(crc, &data[decoded..]);
+                if !checked && data.len() > decoded {
+                    checked = true;
+                    wrong = wrong_offset(offset);
+                }
+                // Before anything of it is published: `checked` is set by the first
+                // decoded byte, and nothing is published before that.
+                if wrong {
+                    data.clear();
+                }
+                len = data.len();
+                (used, end)
+            });
+            let broken = strict && !wrong && (lines.scan(&buf[..used]).is_err() || len > expected);
             self.timing.decode += started.elapsed();
             self.stream.consume(used);
             if broken {
-                retract(progress, sent);
+                sink.break_off(progress);
                 return self.fail_drained(BROKEN).await;
             }
-            if !checked && data.len() > decoded {
-                checked = true;
-                wrong = other_part(offset) || !admits(ranged.then_some((offset, expected)));
+            // A strict reader's bytes stream only from the exact article its layout names;
+            // any other copy fails, so the next provider's is tried.
+            let admitted = !strict
+                || geometry.admits_stream(
+                    expect,
+                    file_size,
+                    part,
+                    name,
+                    ranged.then_some((offset, expected)),
+                );
+            if checked && !wrong && !admitted {
+                return self.fail_drained(MISMATCH).await;
             }
-            if wrong {
-                data.clear();
-            } else if let Some(progress) = progress
-                && data.len() > sent
+            if !wrong
+                && !misplaced(offset, expected)
+                && admitted
+                && let Some(progress) = progress
+                && len > sent
                 && progress.wanted.load(Ordering::Relaxed)
                 && !progress.tx.is_closed()
             {
-                let _ = progress.tx.send((sent, data[sent..].to_vec()));
-                sent = data.len();
+                let _ = progress.tx.send(sink.publish(len));
+                sent = len;
             }
             match end {
                 DecodeEnd::None => {}
                 DecodeEnd::Article => {
-                    if wrong || (!checked && other_part(offset)) {
-                        return Err(OTHER_PART);
+                    if wrong || (!checked && wrong_offset(offset)) {
+                        return Err(placement(offset, expected, None));
                     }
                     // Without `=yend`, only the length shows the article is whole.
-                    if data.len() < expected {
-                        retract(progress, sent);
+                    if len < expected {
                         return Err(SHORT);
+                    }
+                    if misplaced(offset, len) {
+                        return Err(placement(offset, expected, Some(len)));
                     }
                     break;
                 }
@@ -960,22 +1259,21 @@ impl Connection {
                     if wrong {
                         if self.line.starts_with(b"end") {
                             self.drain().await?;
-                            return Err(OTHER_PART);
+                            return Err(placement(offset, expected, None));
                         }
                     } else if self.line.starts_with(b"part ") {
                         match parse_ypart(&self.line) {
-                            Some((begin, _)) if other_part(begin) => {
-                                return self.fail_drained(OTHER_PART).await;
+                            Some((begin, len)) if wrong_offset(begin) => {
+                                return self.fail_drained(placement(begin, len, None)).await;
                             }
                             Some((begin, len)) => {
-                                if !checked && !admits(Some((begin, len))) {
-                                    return self.fail_drained(MISMATCH).await;
-                                }
                                 (offset, expected, ranged) = (begin, len, true);
                                 let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
-                                if data.is_empty() && data.capacity() > fits {
-                                    data = Vec::with_capacity(fits);
-                                }
+                                sink.with(|data| {
+                                    if data.is_empty() && data.capacity() > fits {
+                                        *data = Vec::with_capacity(fits);
+                                    }
+                                });
                             }
                             None if !checked => {
                                 return self.fail_drained(Error::Yenc("invalid =ypart")).await;
@@ -986,40 +1284,44 @@ impl Connection {
                     } else if self.line.starts_with(b"end") {
                         let key: &[u8] = if part.is_some() { b"pcrc32" } else { b"crc32" };
                         let posted = crc_field(&self.line, key);
-                        let verdict = if !checked && other_part(offset) {
-                            Err(OTHER_PART)
-                        } else if let Some(expected) = posted
-                            && expected != crc
-                        {
-                            Err(Error::CrcMismatch {
-                                expected,
-                                actual: crc,
-                            })
-                        } else if ranged && data.len() < expected {
-                            // A CRC over fewer bytes than `=ypart` (or `=ybegin size`)
-                            // announces still leaves the rest of the range unposted.
-                            Err(SHORT)
-                        } else {
-                            Ok(())
-                        };
-                        // Told before the drain, which may take as long as the rest of
-                        // an early `=yend`'s article.
-                        if verdict.is_err() {
-                            retract(progress, sent);
+                        // Strict geometry is exact, so any other length fails too.
+                        if strict && (posted.is_some_and(|p| p != crc) || len != expected) {
+                            sink.break_off(progress);
                         }
                         self.drain().await?;
-                        verdict?;
+                        if !checked && wrong_offset(offset) {
+                            return Err(placement(offset, expected, None));
+                        }
+                        if let Some(expected) = posted
+                            && expected != crc
+                        {
+                            return Err(Error::CrcMismatch {
+                                expected,
+                                actual: crc,
+                            });
+                        }
+                        // A CRC over fewer bytes than `=ypart` (or `=ybegin size`)
+                        // announces still leaves the rest of the range unposted.
+                        if ranged && len < expected {
+                            return Err(SHORT);
+                        }
+                        // SABnzbd keeps an article whose decoded length differs from its
+                        // headers; only a caller's layout makes that length wrong.
+                        if misplaced(offset, len) {
+                            return Err(placement(offset, expected, Some(len)));
+                        }
                         break;
                     }
                 }
             }
         }
         Ok(Body {
-            data: data.into(),
+            data: sink.finish(),
             offset,
             file_size,
             part,
             total,
+            announced: expected as u64,
             name_crc: name,
         })
     }
@@ -1040,7 +1342,7 @@ impl Connection {
         match self.read_status().await? {
             281 => return Ok(()),
             381 => {}
-            code => return Err(self.rejected(code)),
+            code => return Err(self.login_failed(code, password)),
         }
         self.write_buf.extend_from_slice(b"AUTHINFO PASS ");
         self.write_buf.extend_from_slice(password.as_bytes());
@@ -1048,7 +1350,7 @@ impl Connection {
         self.flush().await?;
         match self.read_status().await? {
             281 => Ok(()),
-            code => Err(self.rejected(code)),
+            code => Err(self.login_failed(code, password)),
         }
     }
 
@@ -1121,23 +1423,29 @@ impl Connection {
         }
     }
 
-    fn rejected(&self, code: u16) -> Error {
-        Error::AuthRejected {
-            code,
-            reply: self.reply(),
+    /// A failed AUTHINFO reply as a rejected login, a connection limit, or an
+    /// unexplained status. Classified on the server's own words; the password is masked
+    /// in the whole reply before it is cut to length, in case the server echoes it.
+    fn login_failed(&self, code: u16, password: &str) -> Error {
+        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
+        let refusal = login_reply(code, &text);
+        let reply = if password.is_empty() {
+            clean_reply(&text)
+        } else {
+            clean_reply(&text.replace(password, "***"))
+        };
+        match refusal {
+            Refusal::Limit => Error::ConnectionLimit { code, reply },
+            Refusal::Login => Error::AuthRejected { code, reply },
+            Refusal::Unexplained => Error::Status { code, reply },
         }
     }
 
     /// Text of the status line just read, cleaned for logs.
     fn reply(&self) -> Box<str> {
-        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
-        let reply: String = text.chars().filter(|c| !c.is_control()).collect();
-        let reply = reply.trim();
-        let mut end = reply.len().min(MAX_REPLY_LEN);
-        while !reply.is_char_boundary(end) {
-            end -= 1;
-        }
-        reply[..end].into()
+        clean_reply(&String::from_utf8_lossy(
+            self.line.get(3..).unwrap_or_default(),
+        ))
     }
 
     /// Skips lines through the article terminator.
@@ -1156,25 +1464,142 @@ impl Connection {
     }
 }
 
-pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
-    if message_id.is_empty()
-        || message_id.len() > MAX_MESSAGE_ID_LEN
-        || !message_id
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+/// Reply text without control characters, trimmed and cut to [`MAX_REPLY_LEN`] bytes.
+fn clean_reply(text: &str) -> Box<str> {
+    let reply: String = text.chars().filter(|c| !c.is_control()).collect();
+    let reply = reply.trim();
+    let mut end = reply.len().min(MAX_REPLY_LEN);
+    while !reply.is_char_boundary(end) {
+        end -= 1;
+    }
+    reply[..end].into()
+}
+
+/// What a refused greeting or login says about the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// No free connection for this account; the login itself may be fine.
+    Limit,
+    /// The credentials or the account were refused.
+    Login,
+    /// Nothing definite: treated like any other failed connect.
+    Unexplained,
+}
+
+/// A greeting other than 200 or 201: only explicit connection-limit text is definite.
+fn greeting_reply(code: u16, reply: &str) -> Refusal {
+    if matches!(code, 400 | 481 | 482 | 502) && names_connection_limit(reply) {
+        Refusal::Limit
+    } else {
+        Refusal::Unexplained
+    }
+}
+
+/// A refused `AUTHINFO USER` or `AUTHINFO PASS`. Connection-limit text comes first:
+/// providers send it with 481 too (as SABnzbd and the C# client also treat it).
+fn login_reply(code: u16, reply: &str) -> Refusal {
+    match code {
+        400 | 481 | 482 | 502 if names_connection_limit(reply) => Refusal::Limit,
+        // RFC 4643 §2.3.2: 481 rejected, 482 out of sequence; RFC 2980: 452 rejected.
+        452 | 481 | 482 => Refusal::Login,
+        500 | 502 if names_login_problem(reply) => Refusal::Login,
+        _ => Refusal::Unexplained,
+    }
+}
+
+/// "Too many connections", "connection limit (8) reached", "maximum 20 connections".
+/// Byte and download quotas are account problems, not connection limits.
+fn names_connection_limit(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    if ["quota", "byte", "download"]
+        .iter()
+        .any(|w| lower.contains(w))
     {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let connections = |w: &&str| matches!(*w, "connection" | "connections" | "sessions" | "logins");
+    words.iter().enumerate().any(|(i, word)| {
+        let ahead = |skip: usize, within: usize| words.iter().skip(i + skip).take(within);
+        match *word {
+            "connection" | "connections" => words.get(i + 1) == Some(&"limit"),
+            "too" if words.get(i + 1) == Some(&"many") => {
+                ahead(2, 3).any(|w| connections(w) || *w == "users")
+            }
+            "max" | "maximum" => ahead(1, 3).any(connections),
+            _ => false,
+        }
+    })
+}
+
+/// Words a 500 or 502 to AUTHINFO uses for refused credentials or a closed account.
+fn names_login_problem(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    [
+        "username",
+        "password",
+        "authen",
+        "invalid",
+        "access denied",
+        "account",
+        "expired",
+        "suspended",
+        "disabled",
+        "credits",
+        "paym",
+        "quota",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
+    if !is_message_id(message_id.as_bytes()) {
         return Err(Error::InvalidArgument("message-id"));
     }
     Ok(())
 }
 
-/// Tells a strict reader that bytes it was sent belong to a copy that failed.
-fn retract(progress: Option<&Progress>, sent: usize) {
-    if let Some(progress) = progress
-        && progress.strict
-        && sent > 0
-    {
-        let _ = progress.tx.send((0, Vec::new()));
+/// A message-id without its angle brackets that we would send.
+fn is_message_id(id: &[u8]) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MESSAGE_ID_LEN
+        && id
+            .iter()
+            .all(|&b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+}
+
+/// Checks the message-id a 222 or 223 status line names against the one requested.
+/// The id is the first word after the code, or the second when the first is the article
+/// number; later words are free text. A reply without one (`222 body follows`, `223 0`)
+/// passes. A named id must match byte for byte: two ids differing only in case are two
+/// articles. A word that starts like an id but is not one we could have sent (`<`, `<>`,
+/// `<a`, `<a><b>`) fails as [`Error::Protocol`], never as another article.
+fn check_reply_id(line: &[u8], requested: &str) -> Result<(), Error> {
+    let mut words = line
+        .get(3..)
+        .unwrap_or_default()
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    let mut word = words.next();
+    if word.is_some_and(|w| w.iter().all(u8::is_ascii_digit)) {
+        word = words.next();
+    }
+    let Some(word) = word.filter(|w| w.first() == Some(&b'<')) else {
+        return Ok(());
+    };
+    match word.strip_prefix(b"<").and_then(|w| w.strip_suffix(b">")) {
+        Some(id) if is_message_id(id) => {
+            if id == requested.as_bytes() {
+                Ok(())
+            } else {
+                Err(Error::WrongArticle)
+            }
+        }
+        _ => Err(Error::Protocol),
     }
 }
 
@@ -1244,6 +1669,21 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn a_connect_failing_at_the_proxy_never_counts_as_reaching_the_provider() {
+        // `reached` limits the pool as if the provider turned a connect away.
+        assert!(!Stage::Proxy.reached());
+        assert!(!Stage::Tunnel.reached());
+        assert!(Stage::Tls.reached());
+        let fault = proxy_fault(Stage::Tunnel, Error::Timeout);
+        assert!(
+            matches!(fault, Error::Timeout),
+            "the provider was slow: {fault:?}"
+        );
+        let fault = proxy_fault(Stage::Proxy, Error::Timeout);
+        assert!(matches!(fault, Error::Proxy(_)), "{fault:?}");
     }
 
     #[tokio::test]
@@ -1377,5 +1817,39 @@ mod tests {
         payment.await;
         assert_eq!(conn.stream.get_ref().unpaid, 0);
         assert_eq!(usage.used(), debt);
+    }
+
+    #[test]
+    fn a_reply_id_is_checked_only_where_the_id_belongs() {
+        let check = |line: &str| check_reply_id(line.as_bytes(), "a@test");
+        // Named and matching, with or without the article number.
+        assert!(check("222 0 <a@test> body follows\r\n").is_ok());
+        assert!(check("223 <a@test>\r\n").is_ok());
+        assert!(check("222 12\t<a@test>\r\n").is_ok());
+        // Omitted: short replies pass, and free text after the id field is never read.
+        assert!(check("222 body follows\r\n").is_ok());
+        assert!(check("223 0\r\n").is_ok());
+        assert!(check("222\r\n").is_ok());
+        assert!(check("222 0 body follows <b@test>\r\n").is_ok());
+        // Another article, including one differing only in case.
+        assert!(matches!(
+            check("223 0 <b@test>\r\n"),
+            Err(Error::WrongArticle)
+        ));
+        assert!(matches!(
+            check("222 <A@test>\r\n"),
+            Err(Error::WrongArticle)
+        ));
+        // A damaged id where the server meant to send one.
+        for line in [
+            "222 0 <\r\n",
+            "222 0 <>\r\n",
+            "223 <a@test\r\n",
+            "222 0 <a b>\r\n",
+            "222 0 <a@test><b@test>\r\n",
+            "223 0 <<a@test>>\r\n",
+        ] {
+            assert!(matches!(check(line), Err(Error::Protocol)), "{line:?}");
+        }
     }
 }

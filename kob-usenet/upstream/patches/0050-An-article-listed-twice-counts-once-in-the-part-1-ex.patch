@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Sat, 5 Dec 2026 22:25:09 +1100
+Subject: [PATCH 50/51] An article listed twice counts once in the part-1
+ expectation
+
+Upstream's #2093 lets an NZB list the same article twice. Patch 0008's part-1
+expectation took the listed segment count as the post's total, so such an NZB found
+no matching part 1 and took the fallback with a warning. The total now counts
+distinct articles, and a part 1 whose post has more parts than the NZB lists is
+taken quietly: the layout check already reports the missing segments.
+---
+ crates/queue/src/import.rs | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
+index 1e6205eb..3c416acb 100644
+--- a/crates/queue/src/import.rs
++++ b/crates/queue/src/import.rs
+@@ -764,9 +764,16 @@ async fn plan(
+     job.step(Step::Headers, nzb.files.len() + rest);
+     let firsts = join_all(nzb.files.iter().map(|f| {
+         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
++        // An article listed twice is one part of the post (#2093).
++        let parts = f
++            .segments
++            .iter()
++            .map(|s| s.id.as_str())
++            .collect::<HashSet<_>>()
++            .len();
+         let first = BodyExpectation {
+             part: Some(1),
+-            total: u32::try_from(n).ok(),
++            total: u32::try_from(parts).ok(),
+             ..BodyExpectation::at(Some(0))
+         };
+         async move {
+@@ -778,13 +785,26 @@ async fn plan(
+                 Fetched::Missing => None,
+                 Fetched::Corrupt => {
+                     let any = fetch(&job, &id, Some(0)).await?;
+-                    if let Some(body) = &any {
+-                        tracing::warn!(
++                    match &any {
++                        // The NZB lacks segments of this post; the layout check reports it.
++                        Some(body)
++                            if body.part == Some(1)
++                                && body.total.is_some_and(|t| t as usize > parts) =>
++                        {
++                            tracing::debug!(
++                                message_id = %id,
++                                total = ?body.total,
++                                listed = parts,
++                                "the NZB lists fewer parts than the post; using its part 1"
++                            );
++                        }
++                        Some(body) => tracing::warn!(
+                             message_id = %id,
+                             part = ?body.part,
+                             total = ?body.total,
+                             "no provider serves this file's part 1 as listed; using the copy found"
+-                        );
++                        ),
++                        None => {}
+                     }
+                     any
+                 }

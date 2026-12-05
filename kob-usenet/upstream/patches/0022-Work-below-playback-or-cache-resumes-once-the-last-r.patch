@@ -1,8 +1,8 @@
-From 744911fdec2147c7a8aef262b0bd5799f18a551a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Mon, 23 Nov 2026 14:48:01 +1100
-Subject: [PATCH] Work below playback or cache resumes once the last reader
- leaves
+Subject: [PATCH 22/51] Work below playback or cache resumes once the last
+ reader leaves
 
 A playback or cache request's presence bounds the work below it, and that work
 parks with no timer while the request is present. Leaving never woke it: when
@@ -13,14 +13,14 @@ it starved parked for good. The presence now wakes waiters as it leaves, so
 they wait out the linger on a timer, and a parked playback request wakes them
 when it stops waiting.
 ---
- crates/nntp/src/pool.rs | 101 ++++++++++++++++++++++++++++++++++------
- 1 file changed, 87 insertions(+), 14 deletions(-)
+ crates/nntp/src/pool.rs | 107 ++++++++++++++++++++++++++++++++++------
+ 1 file changed, 93 insertions(+), 14 deletions(-)
 
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index cb898a4b..93b4365e 100644
+index eddd14ba..d1d6d79a 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -642,8 +642,8 @@ impl Pool {
+@@ -942,8 +942,8 @@ impl Pool {
          // Shared by retries; only admission waits spend it, not transfers.
          let mut budget = self.stream_wait;
          let _present = match tag.workload {
@@ -31,8 +31,8 @@ index cb898a4b..93b4365e 100644
              _ => None,
          };
          let lane = if stream {
-@@ -669,7 +669,7 @@ impl Pool {
-             .ok_or(Failure::Request(Error::Closed))?;
+@@ -976,7 +976,7 @@ impl Pool {
+             let held = Held::count(tag.probe.as_ref(), &download);
              tag.step(Step::Permitted { provider });
              let parked = match tag.workload {
 -                Workload::Stream => Some(Load::acquire(&self.stream_parked)),
@@ -40,7 +40,7 @@ index cb898a4b..93b4365e 100644
                  Workload::Cache => Some(Load::watched(&self.cache_parked, &self.changed)),
                  _ => None,
              };
-@@ -1174,28 +1174,35 @@ impl Presence {
+@@ -1594,28 +1594,35 @@ impl Presence {
      }
  }
  
@@ -87,8 +87,8 @@ index cb898a4b..93b4365e 100644
      }
  }
  
-@@ -1465,6 +1472,72 @@ mod tests {
-         pool.abort();
+@@ -2355,6 +2362,78 @@ mod tests {
+         );
      }
  
 +    async fn loopback_pool(max_connections: usize) -> (Pool, infinidysk_testkit::LoopbackServer) {
@@ -130,8 +130,11 @@ index cb898a4b..93b4365e 100644
 +        pending(&mut queued).await;
 +        drop(stream);
 +        drop(cache);
-+        let resumed = timeout(STREAM_LINGER * 3, queued).await;
-+        assert!(matches!(resumed, Ok(Ok(_))), "background work stayed parked");
++        let resumed = tokio::time::timeout(STREAM_LINGER * 3, queued).await;
++        assert!(
++            matches!(resumed, Ok(Ok(_))),
++            "background work stayed parked"
++        );
 +        pool.abort();
 +    }
 +
@@ -151,8 +154,11 @@ index cb898a4b..93b4365e 100644
 +        let mut queued = Box::pin(pool.worker(Workload::Queue, false, None, None));
 +        pending(&mut queued).await;
 +        drop(playback);
-+        let resumed = timeout(Duration::from_secs(1), queued).await;
-+        assert!(matches!(resumed, Ok(Ok(_))), "background work stayed parked");
++        let resumed = tokio::time::timeout(Duration::from_secs(1), queued).await;
++        assert!(
++            matches!(resumed, Ok(Ok(_))),
++            "background work stayed parked"
++        );
 +        drop(held);
 +        pool.abort();
 +    }
