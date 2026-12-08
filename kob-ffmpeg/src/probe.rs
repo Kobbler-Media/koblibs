@@ -48,6 +48,8 @@ pub struct VideoStream {
 #[derive(Debug, Clone)]
 pub struct AudioStream {
     pub index: i32,
+    /// The container's own id for the stream: a transport stream's PID.
+    pub id: i64,
     pub codec: String,
     pub channels: i32,
     pub sample_rate: Option<i32>,
@@ -61,6 +63,8 @@ pub struct AudioStream {
 #[derive(Debug, Clone)]
 pub struct SubtitleStream {
     pub index: i32,
+    /// The container's own id for the stream: a transport stream's PID.
+    pub id: i64,
     pub codec: String,
     pub language: Option<String>,
     pub title: Option<String>,
@@ -412,6 +416,7 @@ fn extract_audio_stream(stream: &crate::format::input::Stream<'_>) -> AudioStrea
 
     AudioStream {
         index: stream.index(),
+        id: stream.id(),
         codec,
         channels,
         sample_rate: if sample_rate > 0 {
@@ -454,6 +459,7 @@ fn extract_subtitle_stream(stream: &crate::format::input::Stream<'_>) -> Subtitl
 
     SubtitleStream {
         index: stream.index(),
+        id: stream.id(),
         codec,
         language: meta.get("language").filter(|l| l != "und"),
         title: meta.get("title"),

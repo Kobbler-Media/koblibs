@@ -1,12 +1,26 @@
 //! Input format context wrapper (AVFormatContext for reading).
 
 use std::ffi::CString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::ffi;
 use crate::packet::Packet;
 use crate::{Result, ff_check};
+
+const BLURAY_SCHEME: &str = "bluray:";
+const PLAYLIST_MARK: &str = "#playlist=";
+
+/// A path that every opener here taking a `&Path` reads as one playlist of a
+/// Blu-ray image or `BDMV` folder. ffmpeg's `bluray:` protocol takes the
+/// playlist as an option, which a path has no room for.
+pub fn bluray_playlist(disc: &Path, playlist: u32) -> PathBuf {
+    PathBuf::from(format!("{BLURAY_SCHEME}{}{PLAYLIST_MARK}{playlist}", disc.display()))
+}
+
+fn split_bluray_playlist(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix(BLURAY_SCHEME)?.rsplit_once(PLAYLIST_MARK)
+}
 
 /// Owns an `AVFormatContext` opened for reading.
 /// Automatically closed on drop.
@@ -203,11 +217,15 @@ impl InputContext {
         Ok(Self { ptr })
     }
 
-    /// Open a media file from a filesystem path.
+    /// Open a media file from a filesystem path, or one playlist of a Blu-ray
+    /// disc named by [`bluray_playlist`].
     pub fn open_path(path: &Path) -> Result<Self> {
         let s = path.to_str().ok_or_else(|| {
             crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "path is not valid UTF-8")
         })?;
+        if let Some((disc, playlist)) = split_bluray_playlist(s) {
+            return Self::open_with_options(&format!("{BLURAY_SCHEME}{disc}"), &[("playlist", playlist)]);
+        }
         Self::open(s)
     }
 
@@ -457,6 +475,11 @@ impl Stream<'_> {
     /// Stream index within the format context.
     pub fn index(&self) -> i32 {
         unsafe { ffi::kff_stream_index(self.ptr) }
+    }
+
+    /// The container's own id for the stream: a transport stream's PID, an MP4 track id.
+    pub fn id(&self) -> i64 {
+        i64::from(unsafe { ffi::kff_stream_id(self.ptr) })
     }
 
     /// Codec parameters for this stream.
