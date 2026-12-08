@@ -15,7 +15,10 @@ const PLAYLIST_MARK: &str = "#playlist=";
 /// Blu-ray image or `BDMV` folder. ffmpeg's `bluray:` protocol takes the
 /// playlist as an option, which a path has no room for.
 pub fn bluray_playlist(disc: &Path, playlist: u32) -> PathBuf {
-    PathBuf::from(format!("{BLURAY_SCHEME}{}{PLAYLIST_MARK}{playlist}", disc.display()))
+    PathBuf::from(format!(
+        "{BLURAY_SCHEME}{}{PLAYLIST_MARK}{playlist}",
+        disc.display()
+    ))
 }
 
 fn split_bluray_playlist(path: &str) -> Option<(&str, &str)> {
@@ -224,7 +227,10 @@ impl InputContext {
             crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "path is not valid UTF-8")
         })?;
         if let Some((disc, playlist)) = split_bluray_playlist(s) {
-            return Self::open_with_options(&format!("{BLURAY_SCHEME}{disc}"), &[("playlist", playlist)]);
+            return Self::open_with_options(
+                &format!("{BLURAY_SCHEME}{disc}"),
+                &[("playlist", playlist)],
+            );
         }
         Self::open(s)
     }

@@ -113,9 +113,11 @@ pub fn extract_frames_sequential_from(
         crate::error::FfmpegError::new(ffi::AVERROR_STREAM_NOT_FOUND, "no video stream")
     })?;
 
-    // Seek to start
+    // Times are into the media; a source whose clock starts elsewhere (MPEG-TS, a
+    // Blu-ray playlist at its first clip's in-time) is seeked and read against that.
+    let origin_secs = ctx.start_time_us().unwrap_or(0) as f64 / ffi::AV_TIME_BASE as f64;
     if start_secs > 0.5 {
-        let seek_ts = (start_secs * ffi::AV_TIME_BASE as f64) as i64;
+        let seek_ts = ((origin_secs + start_secs) * ffi::AV_TIME_BASE as f64) as i64;
         ctx.seek(-1, seek_ts, ffi::AVSEEK_FLAG_BACKWARD as i32)?;
     }
 
@@ -169,7 +171,7 @@ pub fn extract_frames_sequential_from(
         if pts == ffi::AV_NOPTS_VALUE {
             return Ok(false);
         }
-        let frame_time = pts as f64 * tb_f64;
+        let frame_time = pts as f64 * tb_f64 - origin_secs;
         if frame_time > end_secs + 0.5 {
             return Ok(true);
         }
