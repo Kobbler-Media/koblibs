@@ -176,8 +176,8 @@ pub fn remux_to_fragmented_mp4(
         stream_map.push(out_idx);
     }
 
-    // Set fragmented MP4 flags
-    out_ctx.set_option("movflags", "frag_keyframe+empty_moov")?;
+    // TrueHD's moov needs its first packet: without delay_moov the header is refused.
+    out_ctx.set_option("movflags", "frag_keyframe+empty_moov+delay_moov")?;
     out_ctx.write_header()?;
 
     let mut packet = Packet::new()?;

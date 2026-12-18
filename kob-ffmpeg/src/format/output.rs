@@ -324,6 +324,9 @@ impl OutputContext {
             let out_stream = *streams.add(idx as usize);
             ffi::kff_stream_set_time_base(out_stream, stream.time_base());
         }
+        // A copy carries whatever the source does, and the mp4 muxer refuses some codecs
+        // (TrueHD) as experimental unless the whole output opts in; hls passes it to mp4.
+        self.set_option("strict", "experimental")?;
 
         // Auto-attach aac_adtstoasc BSF for AAC streams going into MP4-family formats.
         // MPEG-TS delivers AAC with ADTS framing; MP4 expects raw AAC with

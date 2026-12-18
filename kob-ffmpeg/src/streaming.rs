@@ -92,7 +92,8 @@ pub fn remux_probed_to_fragmented_mp4(
         crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "output path not valid UTF-8")
     })?;
     let mut out_ctx = OutputContext::create_with_format(output_str, "mp4")?;
-    out_ctx.set_option("movflags", "frag_keyframe+empty_moov")?;
+    // TrueHD's moov needs its first packet: without delay_moov the header is refused.
+    out_ctx.set_option("movflags", "frag_keyframe+empty_moov+delay_moov")?;
 
     remux_probed_to_output(probed, &mut out_ctx, run)
 }

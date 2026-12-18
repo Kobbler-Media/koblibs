@@ -25,6 +25,7 @@ static UNEVEN_GOP_VIDEO: OnceLock<PathBuf> = OnceLock::new();
 static HDR10_VIDEO: OnceLock<PathBuf> = OnceLock::new();
 static DUBBED_MKV: OnceLock<PathBuf> = OnceLock::new();
 static FULL_HD_60: OnceLock<PathBuf> = OnceLock::new();
+static TRUEHD_TS: OnceLock<PathBuf> = OnceLock::new();
 
 fn fixture_dir() -> &'static Path {
     FIXTURE_DIR
@@ -725,6 +726,42 @@ pub fn dubbed_mkv() -> PathBuf {
                     "default",
                     "-disposition:a:1",
                     "0",
+                    "-shortest",
+                ],
+                &path,
+            );
+            path
+        })
+        .clone()
+}
+
+/// MPEG-TS: H.264 160x120 @ 10fps + TrueHD audio, 2 seconds — a Blu-ray title's pairing.
+pub fn truehd_ts() -> PathBuf {
+    TRUEHD_TS
+        .get_or_init(|| {
+            let path = fixture_dir().join("truehd.ts");
+            run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=duration=2:size=160x120:rate=10",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "45",
+                    "-g",
+                    "10",
+                    "-c:a",
+                    "truehd",
+                    "-strict",
+                    "experimental",
                     "-shortest",
                 ],
                 &path,
