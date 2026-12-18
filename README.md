@@ -25,12 +25,110 @@ domain types from kobbler or kobload leak in.
 | **`kob-audio-norm`** | Peak loudness normalisation for short voice-clone reference clips, pure Rust with no FFmpeg dependency. Peak rather than EBU R128 on purpose: clone-from-clip TTS engines reproduce the reference envelope, and R128's dynamic-range compression smears clone character. |
 | **`kob-normalize`** | Canonical title normalisation for scene-style release matching — lowercase, diacritic-free, smart-quote-normalised, with predicates that hide the scene's apostrophe/hyphen ambiguity from callers. |
 
-## Svelte package
+## Svelte package: `@koblibs/ui`
 
-`@koblibs/ui` (the repo root `src/`) holds the Svelte 5 components and helpers shared by the
-three web frontends: `Modal`, `Toast`, `InfiniteScroll`, `SearchSelect` / `MultiSearchSelect`,
-`WaveformTrim`, `FaTranscript`, an overlay store, SSE and NDJSON stream parsers, audio/WAV
-helpers and formatting utilities. See `src/index.ts` for the full export surface.
+`@koblibs/ui` (the repo root `src/`) is the shared Svelte 5 package and the single source of
+the Kobbler look: kobbler's web-v2 is built on it, and kobload's redesign and the installer
+build on it next. See `src/index.ts` for the full export surface.
+
+### What's in it
+
+| Area | Exports |
+|---|---|
+| Tokens and base styles | `@koblibs/ui/styles/tokens.css`, `@koblibs/ui/styles/base.css` (opt-in CSS, see below) |
+| Overlays | `Modal` (dialogs and long-form sheets), `Confirm`, `Menu` (the ⋯ menu), `ActionSheet` (phone menus), `EditorSheet` (edit/create form in a sheet) |
+| Page pieces | `Tabs`, `EmptyState`, `StatusPill` (+ `type Tone`), `ManageCard`, `Avatar`, `AlphaBar` (+ `letterKeys`, `ALPHABET`), `Splash` |
+| Selection | `BulkBar` (sticky bar: two primary buttons, More as a menu or, on phones, an action sheet), `longpress` action |
+| Feedback | `toasts` (`show`, `error`, `dismiss`) rendered by one `<Toaster />`, `copyText` |
+| Settings | `SectionCard`, `SettingRow`, `Switch`, `FieldControl`, `ActionRow`, `SettingsSearch`, the `advanced` view switch, `flash` for `?find=` targets, catalogue types (`FieldDef`, `SectionDef`, `GroupDef`, `isShown`) and form helpers (`toDraft`, `fromDraft`, `buildPatch`, `fieldForError`, `humanizeError`) |
+| Older pieces | `InfiniteScroll`, `ScrollToTop`, `SearchSelect` / `MultiSearchSelect`, `WaveformTrim`, `FaTranscript`, the overlay store, SSE and NDJSON parsers, audio/WAV and formatting helpers |
+| Legacy look | `Toast`, `DeleteConfirmModal`, `MultiSelectBar`, `ExpandableSidebar` and `styles/shared.css` serve kobbler's classic web, kobload and koblem as they look today. New screens use `toasts`/`Toaster`, `Confirm` and `BulkBar` instead; delete these once the last of those apps moves over. |
+
+Components take what they need through props and snippets and never import app state, an API
+client or a router. The settings pieces render a catalogue the app owns: the app keeps its
+catalogue data and passes each `SectionCard` its `title`, `help` and `advancedOnly`, and gives
+`SettingsSearch` its `search`, `href`, `place` and `go` functions.
+
+### Tokens
+
+`tokens.css` defines everything on `:root`, with colours under `[data-theme="dark"]` and
+`[data-theme="light"]` on `<html>`. Use these in components, never raw values.
+
+| Group | Tokens |
+|---|---|
+| Surfaces and text | `--bg`, `--elev1`..`--elev3`, `--line`, `--line-soft`, `--text-hi`, `--text-md`, `--text-lo`, `--text-xlo` |
+| Action and state | `--action` / `--on-action` (the primary button), `--ok`, `--warn`, `--err` |
+| Area accents | `--acc-home`, `--acc-movies`, `--acc-tv`, `--acc-books`, `--acc-audio`, `--acc-wanted`, `--acc-down`, … |
+| Effects | `--scrim`, `--shadow-lift`, `--progress-track`, `--cover-text`, hero scrim and art strengths |
+| Spacing | `--s1`..`--s7` (4, 8, 12, 16, 24, 32, 48 px) |
+| Radii | `--r1`..`--r4` (6, 10, 14, 20 px), `--pill` |
+| Type | `--font` (Inter), `--font-display` (Inter Tight), `--fs-xs` (12px, the floor) to `--fs-3xl` |
+| Motion and targets | `--ease`, `--hit` (44px) |
+| Layers | `--z-spotlight`, `--z-content`, `--z-topbar`, `--z-nav`, `--z-menu`, `--z-miniplayer`, `--z-modal`, `--z-palette`, `--z-toast` |
+| Shell | `--sidebar-w`, `--sidebar-w-collapsed`, `--topbar-h` |
+
+It also maps the older `Modal`/`SearchSelect` vocabulary (`--accent`, `--card`, `--ink`,
+`--ring`, …) onto the tokens so those components match.
+
+`base.css` imports the tokens and adds the reset, type, the `:focus-visible` ring, and the
+shared classes: `.btn` with `.btn-primary`, `.btn-ghost`, `.btn-quiet`, `.btn-danger`,
+`.btn-sm`; `.icon-btn` (`.ringed`); `.input`, `.select`, `.check-hit`; `.seg-bar`;
+`.list-tools` / `.list-search`; `.page`, `.page-head`, `.muted`, `.empty`, `.pill`,
+`.sr-only`, `.find-flash`; and reduced-motion handling.
+
+Both are opt-in. Importing the package's components adds no global styles, so kobbler's classic
+web, kobload and koblem keep their look until they import `base.css`.
+
+### Design rules
+
+1. Real artwork first where there is any; a flat tint is only the fallback.
+2. One primary action per screen. At most two secondary actions, then a ⋯ `Menu` whose
+   destructive item is last, red (`class="danger"`), behind an `<hr>`, and confirmed with
+   `Confirm`.
+3. Admin work is one click away (a Manage tab, an account menu), not on the page.
+4. One `StatusPill` per item.
+5. Plain language: no config keys outside an Advanced view, no file paths or job ids on
+   user-facing screens, no emoji, no em dashes.
+6. No blur.
+7. Tokens only: no raw hex in components. Hit targets are 44px (`--hit`; draw smaller and pad
+   with `::after` as `.btn-sm` does), focus shows the `base.css` ring, nothing under 12px.
+8. Works at 390, 768, 1024, 1440 and 2560 px wide with no sideways page scroll.
+
+### Starting a new app on `@koblibs/ui`
+
+1. Depend on it by path and add the fonts:
+   ```json
+   "@koblibs/ui": "file:../../koblibs",
+   "@fontsource-variable/inter": "…",
+   "@fontsource-variable/inter-tight": "…"
+   ```
+2. Import the fonts and base styles once, in the root layout:
+   ```svelte
+   <script lang="ts">
+   	import '@fontsource-variable/inter';
+   	import '@fontsource-variable/inter-tight';
+   	import '@koblibs/ui/styles/base.css';
+   	import { Toaster } from '@koblibs/ui';
+   </script>
+
+   {@render children()}
+   <Toaster />
+   ```
+   The fonts stay an app dependency: image builds copy koblibs without `node_modules`, so
+   nothing under `src/` may import a package other than `svelte`.
+3. Set the theme on `<html>` before first paint, in `app.html`:
+   ```html
+   <html lang="en" data-theme="dark">
+   	<head>
+   		<meta name="color-scheme" content="dark light" />
+   		<script>
+   			try {
+   				document.documentElement.dataset.theme = localStorage.getItem('my-app-theme') === 'light' ? 'light' : 'dark';
+   			} catch (e) {}
+   		</script>
+   ```
+   Switching theme later is `document.documentElement.dataset.theme = 'light'` plus saving it.
+4. Build screens from the classes and components above; `kobbler/web-v2` is the reference.
 
 ## Consuming koblibs
 
@@ -105,6 +203,8 @@ docker compose -f docker-compose.nats.yml up -d
 
 ```bash
 npm install
+npm run check   # svelte-check, zero errors and zero warnings
+npm test        # vitest
 ```
 
 There is no build step — the package is published as source and compiled by each consuming

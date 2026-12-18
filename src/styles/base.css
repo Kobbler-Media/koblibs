@@ -1,0 +1,341 @@
+@import './tokens.css';
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+/* Canvas colour on html only: a body background would paint over the home spotlight (z-index -1). */
+html {
+	background: var(--bg);
+}
+
+html,
+body {
+	margin: 0;
+	padding: 0;
+	color: var(--text-hi);
+	font-family: var(--font);
+	font-size: var(--fs-md);
+	line-height: 1.45;
+	-webkit-font-smoothing: antialiased;
+	-webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2,
+h3,
+h4 {
+	font-family: var(--font-display);
+	font-weight: 650;
+	letter-spacing: -0.01em;
+	margin: 0;
+	line-height: 1.15;
+}
+
+p {
+	margin: 0;
+}
+
+a {
+	color: inherit;
+	text-decoration: none;
+}
+
+button,
+input,
+select,
+textarea {
+	font: inherit;
+	color: inherit;
+}
+
+button {
+	cursor: pointer;
+	background: none;
+	border: 0;
+	padding: 0;
+}
+
+img {
+	display: block;
+	max-width: 100%;
+}
+
+:focus {
+	outline: none;
+}
+
+:focus-visible {
+	outline: 2px solid var(--action);
+	outline-offset: 2px;
+	border-radius: var(--r1);
+}
+
+::selection {
+	background: color-mix(in srgb, var(--action) 40%, transparent);
+}
+
+* {
+	scrollbar-width: thin;
+	scrollbar-color: var(--line) transparent;
+}
+
+.sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+/* Buttons */
+.btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	min-height: var(--hit);
+	padding: 0 20px;
+	border-radius: var(--pill);
+	font-weight: 600;
+	font-size: var(--fs-md);
+	white-space: nowrap;
+	transition:
+		background 0.15s,
+		border-color 0.15s,
+		transform 0.1s;
+	border: 1px solid transparent;
+}
+.btn:active {
+	transform: scale(0.98);
+}
+.btn:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+.btn-primary {
+	background: var(--action);
+	color: var(--on-action);
+}
+.btn-primary:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--action) 88%, white);
+}
+.btn-ghost {
+	background: color-mix(in srgb, var(--bg) 55%, transparent);
+	border-color: color-mix(in srgb, var(--text-hi) 22%, transparent);
+	color: var(--text-hi);
+}
+.btn-ghost:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--text-hi) 12%, transparent);
+}
+.btn-quiet {
+	background: var(--elev2);
+	color: var(--text-hi);
+}
+.btn-quiet:hover:not(:disabled) {
+	background: var(--elev3);
+}
+.btn-danger {
+	background: var(--err);
+	color: var(--on-action);
+}
+.btn-sm {
+	position: relative;
+	min-height: 36px;
+	padding: 0 14px;
+	font-size: var(--fs-sm);
+}
+/* Drawn at 36px; the ::after pads the tap target out to --hit. */
+.btn-sm::after {
+	content: '';
+	position: absolute;
+	inset: calc((var(--hit) - 100%) / -2) 0;
+}
+
+/* Segmented filter bar: a 44px pill whose 36px options pad their target out to the bar's edge. */
+.seg-bar {
+	display: inline-flex;
+	flex-wrap: wrap;
+	padding: 3px;
+	border-radius: var(--pill);
+	background: var(--elev1);
+	border: 1px solid var(--line-soft);
+}
+.seg-bar > button {
+	position: relative;
+	min-height: 36px;
+	padding: 0 16px;
+	border-radius: var(--pill);
+	font-weight: 600;
+	color: var(--text-md);
+}
+.seg-bar > button::after {
+	content: '';
+	position: absolute;
+	inset: -4px 0;
+}
+.seg-bar > button:hover:not(:disabled) {
+	color: var(--text-hi);
+}
+.seg-bar > button[aria-pressed='true'],
+.seg-bar > button[aria-checked='true'] {
+	background: var(--elev3);
+	color: var(--text-hi);
+}
+
+.icon-btn {
+	display: inline-grid;
+	place-items: center;
+	width: var(--hit);
+	height: var(--hit);
+	border-radius: var(--pill);
+	color: var(--text-hi);
+	transition: background 0.15s;
+}
+.icon-btn:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--text-hi) 12%, transparent);
+}
+.icon-btn.ringed {
+	border: 1px solid color-mix(in srgb, var(--text-hi) 22%, transparent);
+	background: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+.icon-btn:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+
+/* Form controls */
+.input,
+.select {
+	min-height: var(--hit);
+	padding: 0 14px;
+	border-radius: var(--r2);
+	border: 1px solid var(--line);
+	background: var(--elev1);
+	color: var(--text-hi);
+	width: 100%;
+}
+.input:focus-visible,
+.select:focus-visible {
+	outline-offset: 0;
+	border-color: var(--action);
+}
+/* A list row's checkbox: the box stays 20px, the label around it is the 44px target. */
+.check-hit {
+	display: inline-grid;
+	place-items: center;
+	flex: none;
+	width: var(--hit);
+	height: var(--hit);
+	cursor: pointer;
+}
+.check-hit input {
+	width: 20px;
+	height: 20px;
+	margin: 0;
+	accent-color: var(--action);
+	cursor: inherit;
+}
+textarea.input {
+	padding: 10px 14px;
+	min-height: 96px;
+	resize: vertical;
+}
+
+/* Page scaffolding */
+.page {
+	padding: 24px clamp(16px, 3vw, 40px) 64px;
+	max-width: 1680px;
+}
+.page-head {
+	display: flex;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 16px;
+	margin-bottom: 24px;
+	flex-wrap: wrap;
+}
+.page-head h1 {
+	font-size: var(--fs-2xl);
+}
+.muted {
+	color: var(--text-lo);
+}
+/* A list page's search box and buttons: beside the title, wrapping under it, full width on phones. */
+.list-tools {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+.list-search {
+	position: relative;
+	display: flex;
+	align-items: center;
+	flex: 1 1 220px;
+	max-width: 360px;
+}
+.list-search > svg {
+	position: absolute;
+	left: 14px;
+	color: var(--text-lo);
+	pointer-events: none;
+}
+.list-search > .input {
+	padding-left: 42px;
+	border-radius: var(--pill);
+}
+@media (max-width: 600px) {
+	.list-tools,
+	.list-search {
+		flex-basis: 100%;
+		max-width: none;
+	}
+}
+.empty {
+	padding: 48px 16px;
+	text-align: center;
+	color: var(--text-lo);
+}
+
+.pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 26px;
+	padding: 0 10px;
+	border-radius: var(--pill);
+	font-size: var(--fs-xs);
+	font-weight: 600;
+	background: color-mix(in srgb, var(--bg) 60%, transparent);
+	border: 1px solid color-mix(in srgb, var(--text-hi) 14%, transparent);
+	color: var(--text-hi);
+	white-space: nowrap;
+}
+.pill .dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: currentColor;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		transition-duration: 0.01ms !important;
+		animation-duration: 0.01ms !important;
+	}
+}
+
+/* flash() target (settings/flash.ts): a ?find= hit in a settings page */
+.find-flash {
+	background: color-mix(in srgb, var(--action) 16%, transparent);
+	box-shadow: 0 0 0 8px color-mix(in srgb, var(--action) 16%, transparent);
+}

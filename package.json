@@ -6,18 +6,34 @@
   "type": "module",
   "svelte": "./src/index.ts",
   "types": "./src/index.ts",
+  "sideEffects": [
+    "**/*.css"
+  ],
   "exports": {
     ".": {
       "types": "./src/index.ts",
       "svelte": "./src/index.ts"
     },
-    "./styles/shared.css": "./src/styles/shared.css"
+    "./styles/shared.css": "./src/styles/shared.css",
+    "./styles/tokens.css": "./src/styles/tokens.css",
+    "./styles/base.css": "./src/styles/base.css"
+  },
+  "scripts": {
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "test": "vitest run"
   },
   "devDependencies": {
-    "svelte": "^5.57.3"
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   },
   "peerDependencies": {
     "svelte": "^5.0.0"
   },
-  "files": ["src"]
+  "files": [
+    "src"
+  ]
 }

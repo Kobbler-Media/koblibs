@@ -144,6 +144,10 @@ pub struct EpisodeRef {
     /// Episode title (e.g. "My First Day") for disambiguation boosting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Position counted from the show's first regular episode, for releases
+    /// numbered that way (anime) and for scene-numbering lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute: Option<u32>,
 }
 
 /// Structured media request (preferred over raw patterns for normal flows).
@@ -222,6 +226,10 @@ pub enum MediaWant {
         /// Episode title (e.g. "My First Day") for disambiguation boosting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         episode_title: Option<String>,
+        /// Position counted from the show's first regular episode, for releases
+        /// numbered that way (anime) and for scene-numbering lookups.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        absolute: Option<u32>,
         /// Earliest air date in the season (ISO 8601). Providers list binge-dropped
         /// seasons weekly, so once this has passed the episode's own date is no gate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +516,7 @@ mod tests {
     #[test]
     fn test_episode_ref_roundtrip_with_library_fields() {
         let ep = super::EpisodeRef {
+            absolute: None,
             season: "1".into(),
             episode: "5".into(),
             sort_order: Some(5),

@@ -1,0 +1,157 @@
+/* Palette from kobapp (KobappColors.kt, warm dark); light is the derived
+   warm-paper sibling. Theme switches via [data-theme] on <html>. */
+
+:root {
+	/* spacing (KobappDimens) */
+	--s1: 4px;
+	--s2: 8px;
+	--s3: 12px;
+	--s4: 16px;
+	--s5: 24px;
+	--s6: 32px;
+	--s7: 48px;
+	/* radii (KobappShapes) */
+	--r1: 6px;
+	--r2: 10px;
+	--r3: 14px;
+	--r4: 20px;
+	--pill: 999px;
+	--font: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+	--font-display: 'Inter Tight Variable', 'Inter Variable', system-ui, sans-serif;
+
+	--fs-xs: 12px;
+	--fs-sm: 13.5px;
+	--fs-md: 15px;
+	--fs-lg: 17px;
+	--fs-xl: 22px;
+	--fs-2xl: 30px;
+	--fs-3xl: 44px;
+
+	--ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+	--hit: 44px;
+
+	/* layering: one scale so overlays never fight */
+	--z-spotlight: -1;
+	--z-content: 1;
+	--z-topbar: 20;
+	--z-nav: 30;
+	--z-menu: 40;
+	--z-miniplayer: 45;
+	--z-modal: 50;
+	--z-palette: 60;
+	--z-toast: 70;
+
+	/* shell metrics */
+	--sidebar-w: 232px;
+	--sidebar-w-collapsed: 72px;
+	--topbar-h: 64px;
+}
+
+[data-theme="dark"] {
+	/* Rev 3 tone pass: same warm hues as kobapp, lifted a few notches brighter
+	   with more separation between layers — a premium launcher, not a cave. */
+	--bg: #24211b;
+	--elev1: #2e2a23;
+	--elev2: #38332b;
+	--elev3: #443e34;
+	--line: #50493e;
+	--line-soft: #3b362c;
+	--text-hi: #f7f4ed;
+	--text-md: #c2baae;
+	--text-lo: #a49c90;
+	--text-xlo: #91887c;
+
+	--acc-home: #f0c66a;
+	--acc-movies: #e8745a;
+	--acc-tv: #6dc3d6;
+	--acc-sports: #5fcf8a;
+	--acc-books: #d9b985;
+	--acc-audio: #d977c5;
+	--acc-live: #ee7d4f;
+	--acc-iptv: #7fa8b8;
+	--acc-wanted: #a98ce5;
+	--acc-down: #5fd5cf;
+	--acc-notif: #dcd070;
+	--acc-cal: #82a4e8;
+	--acc-set: #b1aca5;
+
+	--action: #f0be55;
+	--on-action: #241d0a;
+	--ok: #6bd694;
+	--warn: #e8c76c;
+	--err: #ea7460;
+
+	--scrim: rgba(12, 10, 8, 0.5);
+	--cover-text: rgba(255, 252, 245, 0.94);
+	--shadow-lift: 0 10px 28px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+	--progress-track: rgba(247, 244, 237, 0.28);
+	--art-op: 0.95; /* spotlight art strength — visible poster */
+	--hero-shadow: 0 2px 12px rgba(0, 0, 0, 0.75); /* billboard legibility */
+	--scrim-b1: 72%; /* bottom scrim alpha @60% height — kobapp SpotlightBackdrop.kt */
+	--scrim-b2: 94%; /* bottom scrim alpha @bottom — kobapp */
+	--scrim-side: 88%; /* side scrim alpha @left — kobapp */
+}
+
+[data-theme="light"] {
+	/* Derived warm-paper sibling: same warm hues, surfaces inverted,
+	   accents darkened to hold contrast on paper. Rev 3: warmer, richer paper. */
+	--bg: #f7f1e2;
+	--elev1: #fdfbf3;
+	--elev2: #f2ebd9;
+	--elev3: #e7dfc9;
+	--line: #d8cfb9;
+	--line-soft: #eae3d0;
+	--text-hi: #24211a;
+	--text-md: #5b5445;
+	--text-lo: #7a7261;
+	--text-xlo: #918977;
+
+	--acc-home: #96690c;
+	--acc-movies: #bb4222;
+	--acc-tv: #17687c;
+	--acc-sports: #17803e;
+	--acc-books: #7c5313;
+	--acc-audio: #a02887;
+	--acc-live: #b04617;
+	--acc-iptv: #3d6076;
+	--acc-wanted: #5b36be;
+	--acc-down: #0b7570;
+	--acc-notif: #7c6a06;
+	--acc-cal: #28489c;
+	--acc-set: #5f594e;
+
+	--action: #edb54a;
+	--on-action: #241d0a;
+	--ok: #1e7a43;
+	--warn: #7c640e;
+	--err: #b23e28;
+
+	--scrim: rgba(60, 52, 36, 0.3);
+	--cover-text: rgba(255, 253, 248, 0.95);
+	--shadow-lift: 0 10px 28px rgba(70, 58, 34, 0.22), 0 2px 8px rgba(70, 58, 34, 0.12);
+	--progress-track: rgba(36, 33, 26, 0.2);
+	--art-op: 0.5;
+	--hero-shadow: 0 1px 10px rgba(247, 241, 226, 0.85);
+	--scrim-b1: 60%;
+	--scrim-b2: 90%;
+	--scrim-side: 80%;
+}
+
+/* @koblibs/ui components read the shared.css vocabulary. */
+:root {
+	--accent: var(--action);
+	--card: var(--elev1);
+	--ink: var(--text-hi);
+	--muted: var(--text-lo);
+	--ring: var(--line);
+	--bg-2: var(--elev2);
+	--danger: var(--err);
+	--success: var(--ok);
+}
+
+[data-theme='dark'] {
+	color-scheme: dark;
+}
+[data-theme='light'] {
+	color-scheme: light;
+}
