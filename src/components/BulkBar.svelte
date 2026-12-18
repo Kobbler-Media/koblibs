@@ -39,15 +39,31 @@
 		{@render actions()}
 		{#if more}
 			<div class="more">
-				<button type="button" class="btn btn-quiet" aria-haspopup="menu" aria-expanded={open} onclick={() => (open = !open)}>
+				<button
+					type="button"
+					class="btn btn-quiet"
+					aria-haspopup="menu"
+					aria-expanded={open}
+					onclick={() => (open = !open)}
+				>
 					More{#if !phone}<Icon name="chevron-up" size={16} />{/if}
 				</button>
 				{#if !phone}
-					<Menu {open} onClose={() => (open = false)} label="More actions" placement="above" width="320px">{@render more()}</Menu>
+					<Menu
+						{open}
+						onClose={() => (open = false)}
+						label="More actions"
+						placement="above"
+						width="320px"
+					>
+						{@render more()}
+					</Menu>
 				{/if}
 			</div>
 		{/if}
-		<button type="button" class="icon-btn clear" aria-label="Clear selection" onclick={onClear}><Icon name="x" size={20} /></button>
+		<button type="button" class="icon-btn clear" aria-label="Clear selection" onclick={onClear}>
+			<Icon name="x" size={20} />
+		</button>
 	</div>
 </div>
 

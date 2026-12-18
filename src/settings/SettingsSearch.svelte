@@ -69,7 +69,9 @@
 		}
 	}
 
-	const showList = $derived(open && !!q.trim() && (hits.length > 0 || searched === q.trim() || failed));
+	const showList = $derived(
+		open && !!q.trim() && (hits.length > 0 || searched === q.trim() || failed)
+	);
 </script>
 
 <div class="find" class:compact role="search">
@@ -95,14 +97,26 @@
 		<ul class="list" id="{id}-list" role="listbox" aria-label="Matching settings">
 			{#each hits as h, i (h.id)}
 				<li role="option" id="{id}-{i}" aria-selected={i === active}>
-					<a href={href(h)} class:active={i === active} onmousedown={(e) => e.preventDefault()} onclick={(e) => { e.preventDefault(); pick(h); }}>
+					<a
+						href={href(h)}
+						class:active={i === active}
+						onmousedown={(e) => e.preventDefault()}
+						onclick={(e) => {
+							e.preventDefault();
+							pick(h);
+						}}
+					>
 						<span class="label">{h.label}</span>
 						<span class="place">{place(h)}{h.advanced ? ' · Advanced' : ''}</span>
 						{#if !compact && h.help}<span class="help">{h.help}</span>{/if}
 					</a>
 				</li>
 			{:else}
-				<li class="none" role="presentation">{failed ? 'Search is not answering. Try again in a moment.' : `Nothing matches "${q.trim()}".`}</li>
+				<li class="none" role="presentation">
+					{failed
+						? 'Search is not answering. Try again in a moment.'
+						: `Nothing matches "${q.trim()}".`}
+				</li>
 			{/each}
 		</ul>
 	{/if}

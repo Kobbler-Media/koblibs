@@ -2,7 +2,8 @@
 	import type { Snippet } from 'svelte';
 
 	/** A finished or empty list: one headline, one line of what happens next, an optional action. */
-	let { title, detail, children }: { title: string; detail?: string; children?: Snippet } = $props();
+	let { title, detail, children }: { title: string; detail?: string; children?: Snippet } =
+		$props();
 </script>
 
 <div class="empty" role="status">

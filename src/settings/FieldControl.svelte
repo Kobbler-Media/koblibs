@@ -1,17 +1,40 @@
 <script lang="ts">
-	import Icon from '../components/Icon.svelte';
+	import SecretInput from '../components/SecretInput.svelte';
 	import type { FieldDef } from './catalog';
 	import type { Draft } from './form';
 	import Switch from './Switch.svelte';
 
-	let { field, value, id, disabled = false, onchange }: { field: FieldDef; value: Draft; id: string; disabled?: boolean; onchange: (v: Draft) => void } = $props();
-	let reveal = $state(false);
+	let {
+		field,
+		value,
+		id,
+		disabled = false,
+		onchange
+	}: {
+		field: FieldDef;
+		value: Draft;
+		id: string;
+		disabled?: boolean;
+		onchange: (v: Draft) => void;
+	} = $props();
 </script>
 
 {#if field.kind === 'toggle'}
-	<Switch {id} checked={value === true} label={field.label} {disabled} onchange={(v) => onchange(v)} />
+	<Switch
+		{id}
+		checked={value === true}
+		label={field.label}
+		{disabled}
+		onchange={(v) => onchange(v)}
+	/>
 {:else if field.kind === 'select'}
-	<select {id} class="select" value={String(value)} {disabled} onchange={(e) => onchange(e.currentTarget.value)}>
+	<select
+		{id}
+		class="select"
+		value={String(value)}
+		{disabled}
+		onchange={(e) => onchange(e.currentTarget.value)}
+	>
 		{#each field.options ?? [] as o (o.value)}
 			<option value={o.value}>{o.label}</option>
 		{/each}
@@ -35,12 +58,22 @@
 		/>
 		{#if field.unit}<span class="unit">{field.unit}</span>{/if}
 	</span>
+{:else if field.kind === 'secret'}
+	<span class="text">
+		<SecretInput
+			{id}
+			value={String(value)}
+			placeholder={field.placeholder}
+			{disabled}
+			oninput={(v) => onchange(v)}
+		/>
+	</span>
 {:else}
 	<span class="text">
 		<input
 			{id}
 			class="input"
-			type={field.kind === 'secret' && !reveal ? 'password' : 'text'}
+			type="text"
 			autocomplete="off"
 			spellcheck="false"
 			placeholder={field.placeholder}
@@ -48,11 +81,6 @@
 			{disabled}
 			oninput={(e) => onchange(e.currentTarget.value)}
 		/>
-		{#if field.kind === 'secret'}
-			<button type="button" class="icon-btn" aria-label={reveal ? 'Hide' : 'Show'} aria-pressed={reveal} onclick={() => (reveal = !reveal)}>
-				<Icon name={reveal ? 'eye-off' : 'eye'} size={18} />
-			</button>
-		{/if}
 	</span>
 {/if}
 

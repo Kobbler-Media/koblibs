@@ -47,7 +47,7 @@
 	--topbar-h: 64px;
 }
 
-[data-theme="dark"] {
+[data-theme='dark'] {
 	/* Rev 3 tone pass: same warm hues as kobapp, lifted a few notches brighter
 	   with more separation between layers — a premium launcher, not a cave. */
 	--bg: #24211b;
@@ -92,7 +92,7 @@
 	--scrim-side: 88%; /* side scrim alpha @left — kobapp */
 }
 
-[data-theme="light"] {
+[data-theme='light'] {
 	/* Derived warm-paper sibling: same warm hues, surfaces inverted,
 	   accents darkened to hold contrast on paper. Rev 3: warmer, richer paper. */
 	--bg: #f7f1e2;

@@ -13,7 +13,15 @@
 		children: Snippet;
 	}
 
-	let { open, onClose, align = 'end', placement = 'below', width = '270px', label, children }: Props = $props();
+	let {
+		open,
+		onClose,
+		align = 'end',
+		placement = 'below',
+		width = '270px',
+		label,
+		children
+	}: Props = $props();
 
 	const id = `menu-${uid()}`;
 	let el = $state<HTMLDivElement>();
@@ -79,7 +87,6 @@
 </script>
 
 {#if open}
-	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<div
 		bind:this={el}
 		class="menu {align} {placement}"

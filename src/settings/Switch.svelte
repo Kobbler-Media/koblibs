@@ -5,10 +5,26 @@
 		disabled = false,
 		onchange,
 		id
-	}: { checked: boolean; label: string; disabled?: boolean; onchange: (v: boolean) => void; id?: string } = $props();
+	}: {
+		checked: boolean;
+		label: string;
+		disabled?: boolean;
+		onchange: (v: boolean) => void;
+		id?: string;
+	} = $props();
 </script>
 
-<button {id} type="button" role="switch" aria-checked={checked} aria-label={label} class="switch" class:on={checked} {disabled} onclick={() => onchange(!checked)}>
+<button
+	{id}
+	type="button"
+	role="switch"
+	aria-checked={checked}
+	aria-label={label}
+	class="switch"
+	class:on={checked}
+	{disabled}
+	onclick={() => onchange(!checked)}
+>
 	<span class="knob"></span>
 </button>
 
@@ -38,7 +54,9 @@
 		height: 24px;
 		border-radius: 50%;
 		background: var(--text-md);
-		transition: transform 0.15s var(--ease), background 0.15s;
+		transition:
+			transform 0.15s var(--ease),
+			background 0.15s;
 	}
 	.on {
 		background: var(--action);

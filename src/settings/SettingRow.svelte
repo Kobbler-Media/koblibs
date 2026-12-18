@@ -25,7 +25,9 @@
 
 <div class="row" class:stack data-field={field}>
 	<div class="text">
-		{#if forId}<label class="label" for={forId}>{label}</label>{:else}<span class="label">{label}</span>{/if}
+		{#if forId}<label class="label" for={forId}>{label}</label>{:else}<span class="label">
+				{label}
+			</span>{/if}
 		{#if help}<p class="help">{help}</p>{/if}
 		{#if field && advanced.on}<code class="key">{field}</code>{/if}
 		{#if error}<p class="error" role="alert">{error}</p>{/if}

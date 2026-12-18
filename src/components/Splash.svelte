@@ -20,8 +20,10 @@
 				busy = true;
 				await onRetry?.();
 				busy = false;
-			}}>{busy ? 'Trying…' : 'Try again now'}</button
+			}}
 		>
+			{busy ? 'Trying…' : 'Try again now'}
+		</button>
 	{:else}
 		<span class="sr-only">Loading {name}</span>
 	{/if}

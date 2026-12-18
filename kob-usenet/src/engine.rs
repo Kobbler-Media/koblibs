@@ -3,6 +3,7 @@ mod locks;
 mod maintenance;
 mod providers;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use quick_cache::sync::Cache;
@@ -259,6 +260,12 @@ impl Engine {
         self.jobs.add(spec)
     }
 
+    /// Bytes each account (by server id) has used of its allowance, kept across restarts.
+    #[must_use]
+    pub fn provider_usage(&self) -> HashMap<String, u64> {
+        self.providers.used()
+    }
+
     #[must_use]
     pub fn jobs(&self) -> Vec<JobStatus> {
         self.jobs.list()
@@ -271,6 +278,29 @@ impl Engine {
 
     pub async fn remove_job(&self, id: &str, delete_files: bool) -> Result<(), Error> {
         self.jobs.remove(id, delete_files).await
+    }
+
+    pub async fn pause_job(&self, id: &str) -> Result<JobStatus, Error> {
+        self.jobs.pause(id).await
+    }
+
+    pub async fn resume_job(&self, id: &str) -> Result<JobStatus, Error> {
+        self.jobs.resume(id).await
+    }
+
+    /// Pauses every job, and jobs added afterwards start paused, until `resume_jobs`.
+    /// Streams never pass through jobs, so they keep playing.
+    pub async fn pause_jobs(&self) {
+        self.jobs.pause_all().await;
+    }
+
+    pub async fn resume_jobs(&self) {
+        self.jobs.resume_all().await;
+    }
+
+    #[must_use]
+    pub fn jobs_paused(&self) -> bool {
+        self.jobs.all_paused()
     }
 
     #[must_use]

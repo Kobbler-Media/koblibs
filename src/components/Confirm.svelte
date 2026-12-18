@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Modal from './Modal.svelte';
+	import { errorText } from '../utils/error-text';
 
 	let {
 		title,
@@ -28,7 +29,7 @@
 		try {
 			await onConfirm();
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'That did not work.';
+			error = errorText(e, 'That did not work.');
 		} finally {
 			busy = false;
 		}

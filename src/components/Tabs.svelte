@@ -3,11 +3,15 @@
 		tabs,
 		value = $bindable(),
 		label
-	}: { tabs: { id: string; label: string; count?: number }[]; value: string; label: string } = $props();
+	}: {
+		tabs: { id: string; label: string; count?: number }[];
+		value: string;
+		label: string;
+	} = $props();
 
 	function onKeydown(e: KeyboardEvent) {
 		const i = tabs.findIndex((t) => t.id === value);
-		let j = i;
+		let j: number;
 		if (e.key === 'ArrowRight') j = (i + 1) % tabs.length;
 		else if (e.key === 'ArrowLeft') j = (i - 1 + tabs.length) % tabs.length;
 		else return;
@@ -26,8 +30,10 @@
 			aria-controls="panel-{t.id}"
 			tabindex={value === t.id ? 0 : -1}
 			class:on={value === t.id}
-			onclick={() => (value = t.id)}>{t.label}{#if t.count}<span class="count">{t.count.toLocaleString()}</span>{/if}</button
+			onclick={() => (value = t.id)}
 		>
+			{t.label}{#if t.count}<span class="count">{t.count.toLocaleString()}</span>{/if}
+		</button>
 	{/each}
 </div>
 

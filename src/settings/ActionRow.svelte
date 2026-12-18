@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Confirm from '../components/Confirm.svelte';
 	import { toasts } from '../stores/toasts.svelte';
+	import { errorText } from '../utils/error-text';
 	import SettingRow from './SettingRow.svelte';
 
 	let {
@@ -34,7 +35,7 @@
 		try {
 			result = (await run()) || 'Done.';
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'That did not work.';
+			error = errorText(e, 'That did not work.');
 			toasts.error(`${label} failed`, e);
 		} finally {
 			busy = false;
@@ -43,7 +44,12 @@
 </script>
 
 <SettingRow {label} {help} {error}>
-	<button class="btn btn-quiet btn-sm" class:danger-text={danger} disabled={busy || disabled} onclick={() => (confirm ? (asking = true) : go())}>
+	<button
+		class="btn btn-quiet btn-sm"
+		class:danger-text={danger}
+		disabled={busy || disabled}
+		onclick={() => (confirm ? (asking = true) : go())}
+	>
 		{busy ? 'Working…' : button}
 	</button>
 </SettingRow>

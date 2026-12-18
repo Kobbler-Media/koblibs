@@ -1,14 +1,24 @@
 <script lang="ts">
 	import { letterKeys } from '../utils/alphabet';
 
-	let { letters, busy = false, onjump }: { letters: string[]; busy?: boolean; onjump: (letter: string | null) => void } = $props();
+	let {
+		letters,
+		busy = false,
+		onjump
+	}: { letters: string[]; busy?: boolean; onjump: (letter: string | null) => void } = $props();
 	const keys = $derived(letterKeys(letters));
 </script>
 
 <nav class="alpha" aria-label="Jump to letter">
 	<button disabled={busy} onclick={() => onjump(null)} aria-label="Back to the start">Top</button>
 	{#each keys as k (k.letter)}
-		<button disabled={busy || !k.enabled} onclick={() => onjump(k.letter)} aria-label={k.label === k.letter ? undefined : k.label}>{k.letter}</button>
+		<button
+			disabled={busy || !k.enabled}
+			onclick={() => onjump(k.letter)}
+			aria-label={k.label === k.letter ? undefined : k.label}
+		>
+			{k.letter}
+		</button>
 	{/each}
 </nav>
 

@@ -1,9 +1,14 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import Modal from './Modal.svelte';
+	import { errorText } from '../utils/error-text';
 
 	let {
 		title,
+		subtitle,
+		headerAside,
+		footerStart,
+		bottomSheet = false,
 		submitLabel = 'Save',
 		busyLabel = 'Saving…',
 		onSubmit,
@@ -14,6 +19,13 @@
 		width = '640px'
 	}: {
 		title: string;
+		subtitle?: string;
+		/** Beside the title, e.g. the Advanced switch. */
+		headerAside?: Snippet;
+		/** Left end of the footer, e.g. a destructive Remove behind Confirm. */
+		footerStart?: Snippet;
+		/** A bottom sheet on phones instead of a full-screen page. */
+		bottomSheet?: boolean;
 		submitLabel?: string;
 		busyLabel?: string;
 		/** Throw to keep the sheet open with the error shown. */
@@ -37,14 +49,22 @@
 		try {
 			await onSubmit();
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'That did not work.';
+			error = errorText(err, 'That did not work.');
 		} finally {
 			busy = false;
 		}
 	}
 </script>
 
-<Modal {title} {onClose} width={art ? `max(${width}, 760px)` : width} sheet>
+<Modal
+	{title}
+	{subtitle}
+	{headerAside}
+	{onClose}
+	width={art ? `max(${width}, 760px)` : width}
+	sheet
+	{bottomSheet}
+>
 	<form id="sheet-{id}" class="sheet" class:with-art={!!art} onsubmit={submit}>
 		{#if art}<div class="art">{@render art()}</div>{/if}
 		<div class="fields">
@@ -54,12 +74,20 @@
 		</div>
 	</form>
 	{#snippet footer()}
+		{#if footerStart}<span class="start">{@render footerStart()}</span>{/if}
 		<button type="button" class="btn btn-quiet" onclick={onClose} disabled={busy}>Cancel</button>
-		<button type="submit" form="sheet-{id}" class="btn btn-primary" disabled={busy}>{busy ? busyLabel : submitLabel}</button>
+		<button type="submit" form="sheet-{id}" class="btn btn-primary" disabled={busy}>
+			{busy ? busyLabel : submitLabel}
+		</button>
 	{/snippet}
 </Modal>
 
 <style>
+	.start {
+		display: flex;
+		gap: 8px;
+		margin-right: auto;
+	}
 	.sheet.with-art {
 		display: grid;
 		grid-template-columns: minmax(160px, 220px) 1fr;

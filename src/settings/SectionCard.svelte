@@ -38,6 +38,7 @@
 		{#if footer && showFooter}<footer>{@render footer()}</footer>{/if}
 	</section>
 {/if}
+
 <style>
 	.card {
 		padding: 20px clamp(16px, 2vw, 24px);

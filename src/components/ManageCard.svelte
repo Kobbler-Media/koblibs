@@ -1,6 +1,10 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	let { title, id, children }: { title: string; /** Anchor for ?find= links. */ id?: string; children: Snippet } = $props();
+	let {
+		title,
+		id,
+		children
+	}: { title: string; /** Anchor for ?find= links. */ id?: string; children: Snippet } = $props();
 </script>
 
 <section class="card" id={id ? `section-${id}` : undefined}>

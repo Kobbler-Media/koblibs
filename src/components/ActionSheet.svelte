@@ -3,7 +3,12 @@
 	import { registerOverlay, unregisterOverlay } from '../stores/overlay.svelte';
 	import { uid } from '../utils/uid';
 
-	let { title, detail, onClose, children }: { title: string; detail?: string; onClose: () => void; children: Snippet } = $props();
+	let {
+		title,
+		detail,
+		onClose,
+		children
+	}: { title: string; detail?: string; onClose: () => void; children: Snippet } = $props();
 
 	const id = `sheet-${uid()}`;
 	let el = $state<HTMLDivElement>();
@@ -11,7 +16,9 @@
 	$effect(() => {
 		registerOverlay(id, onClose);
 		const back = document.activeElement as HTMLElement | null;
-		queueMicrotask(() => el?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus());
+		queueMicrotask(() =>
+			el?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus()
+		);
 		return () => {
 			unregisterOverlay(id);
 			back?.focus?.();

@@ -5,12 +5,26 @@
 
 <div class="toaster" aria-live="polite">
 	{#each toasts.items as t (t.id)}
-		<div class="toast" class:error={t.kind === 'error'} role={t.kind === 'error' ? 'alert' : 'status'}>
+		<div
+			class="toast"
+			class:error={t.kind === 'error'}
+			role={t.kind === 'error' ? 'alert' : 'status'}
+		>
 			<span>{t.message}</span>
 			{#if t.action}
-				<button class="act" onclick={() => { t.action?.run(); toasts.dismiss(t.id); }}>{t.action.label}</button>
+				<button
+					class="act"
+					onclick={() => {
+						t.action?.run();
+						toasts.dismiss(t.id);
+					}}
+				>
+					{t.action.label}
+				</button>
 			{/if}
-			<button class="x" aria-label="Dismiss" onclick={() => toasts.dismiss(t.id)}><Icon name="x" size={16} /></button>
+			<button class="x" aria-label="Dismiss" onclick={() => toasts.dismiss(t.id)}>
+				<Icon name="x" size={16} />
+			</button>
 		</div>
 	{/each}
 </div>

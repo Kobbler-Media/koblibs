@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use tokio::runtime::Handle;
@@ -82,6 +83,10 @@ impl Providers {
         let servers = self.servers.read().unwrap_or_else(PoisonError::into_inner);
         let usable = self.accounts.usable(&servers);
         usable.is_empty() || usable.iter().any(|s| s.retains(posted, now))
+    }
+
+    pub fn used(&self) -> HashMap<String, u64> {
+        self.accounts.used()
     }
 
     pub fn save_usage(&self) {

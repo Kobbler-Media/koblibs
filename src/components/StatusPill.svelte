@@ -9,6 +9,9 @@
 	.ok {
 		color: var(--ok);
 	}
+	.warn {
+		color: var(--warn);
+	}
 	.want {
 		color: var(--acc-wanted);
 	}

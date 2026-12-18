@@ -36,6 +36,7 @@ every entry point into the logic being changed.
 ```bash
 cd <crate> && cargo test
 cd <crate> && cargo clippy --all-targets
+make ui   # @koblibs/ui: prettier, eslint, svelte-check, vitest
 ```
 
 ## Downstream impact

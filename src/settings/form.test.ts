@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { buildPatch, fieldForError, fromDraft, humanizeError, toDraft } from './form';
 import type { FieldDef } from './catalog';
 
-const f = (over: Partial<FieldDef>): FieldDef => ({ key: 'activity_limit', label: 'Activity', help: '', kind: 'number', ...over });
+const f = (over: Partial<FieldDef>): FieldDef => ({
+	key: 'activity_limit',
+	label: 'Activity',
+	help: '',
+	kind: 'number',
+	...over
+});
 const GB = 1073741824;
 
 describe('toDraft', () => {
@@ -26,7 +32,13 @@ describe('fromDraft', () => {
 		['not a number', f({}), 'abc', 1, { ok: false, error: 'Enter a number.' }],
 		['empty number', f({}), '', 1, { ok: false, error: 'Enter a number.' }],
 		['empty with clearAs', f({ clear_as: -1 }), '', 1, { ok: true, value: -1 }],
-		['below min', f({ min: 10, max: 20, unit: 'seconds' }), '5', 1, { ok: false, error: 'Use a value from 10 to 20 seconds.' }],
+		[
+			'below min',
+			f({ min: 10, max: 20, unit: 'seconds' }),
+			'5',
+			1,
+			{ ok: false, error: 'Use a value from 10 to 20 seconds.' }
+		],
 		['above max', f({ max: 1 }), '2', 1, { ok: false, error: 'Use 1 or less.' }],
 		['list', f({ kind: 'list' }), ' en, ,fr ', [], { ok: true, value: ['en', 'fr'] }],
 		['empty list', f({ kind: 'list' }), '', [], { ok: true, value: [] }],
@@ -48,7 +60,12 @@ describe('buildPatch', () => {
 	it.each([
 		['nothing edited', {}, {}, {}],
 		['edited back to the same value', { activity_limit: '100', public_url: '' }, {}, {}],
-		['changed values only', { watcher_enabled: true, activity_limit: '100' }, { watcher_enabled: true }, {}],
+		[
+			'changed values only',
+			{ watcher_enabled: true, activity_limit: '100' },
+			{ watcher_enabled: true },
+			{}
+		],
 		['invalid value', { activity_limit: '3' }, {}, { activity_limit: 'Use 10 or more.' }],
 		['cleared text', { public_url: 'x' }, { public_url: 'x' }, {}]
 	])('%s', (_n, edits, patch, errors) => {

@@ -68,6 +68,29 @@ fn config(dir: &std::path::Path, servers: Vec<ServerConfig>) -> EngineConfig {
 }
 
 #[tokio::test]
+async fn provider_usage_is_reported_by_account_and_carried_across_a_restart() {
+    let fixture = Fixture::season();
+    let nntp = LoopbackServer::start(fixture.articles()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut block = server("a", &nntp, 0);
+    block.quota_bytes = Some(1 << 40);
+    let used = {
+        let engine = Engine::new(config(dir.path(), vec![block.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(engine.provider_usage().get("a").copied().unwrap_or(0), 0);
+        import(&engine, &fixture.standard_nzb(), None).await;
+        crate::support::read_all(&engine, &fixture).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let used = engine.provider_usage()["a"];
+        assert!(used > 0);
+        used
+    };
+    let restarted = Engine::new(config(dir.path(), vec![block])).await.unwrap();
+    assert_eq!(restarted.provider_usage()["a"], used);
+}
+
+#[tokio::test]
 async fn provider_usage_is_saved_while_running_and_a_corrupt_file_is_not_silently_reset() {
     let fixture = Fixture::season();
     let nntp = LoopbackServer::start(fixture.articles()).await.unwrap();

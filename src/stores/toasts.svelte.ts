@@ -1,3 +1,5 @@
+import { errorText } from '../utils/error-text';
+
 export interface ToastItem {
 	id: number;
 	message: string;
@@ -9,14 +11,18 @@ class Toasts {
 	items = $state<ToastItem[]>([]);
 	#next = 1;
 
-	show(message: string, opts: { kind?: 'info' | 'error'; action?: ToastItem['action']; ms?: number } = {}) {
+	show(
+		message: string,
+		opts: { kind?: 'info' | 'error'; action?: ToastItem['action']; ms?: number } = {}
+	) {
 		const id = this.#next++;
 		this.items = [...this.items, { id, message, kind: opts.kind ?? 'info', action: opts.action }];
 		setTimeout(() => this.dismiss(id), opts.ms ?? (opts.kind === 'error' ? 7000 : 3500));
 	}
 
 	error(message: string, err?: unknown) {
-		const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+		const explained = errorText(err, '');
+		const detail = explained ? `: ${explained}` : '';
 		this.show(message + detail, { kind: 'error' });
 	}
 

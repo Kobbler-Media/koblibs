@@ -1,0 +1,7 @@
+# Only the @koblibs/ui package is formatted; the Rust crates, their fixtures and .sqlx caches are not.
+/*
+!/src
+!/package.json
+!/tsconfig.json
+!/vite.config.ts
+!/eslint.config.js

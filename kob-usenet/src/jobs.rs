@@ -12,9 +12,7 @@ mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
-#[cfg(feature = "testkit")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +39,7 @@ pub struct JobSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobState {
     Queued,
+    Paused,
     Downloading,
     Verifying,
     Repairing,
@@ -96,6 +95,8 @@ impl JobStatus {
 
 pub(crate) struct Jobs {
     shared: Arc<Shared>,
+    control: tokio::sync::Mutex<()>,
+    paused: AtomicBool,
 }
 
 struct Shared {
@@ -161,9 +162,13 @@ impl Jobs {
         });
         let mut loaded = shared.store.load()?;
         loaded.sort_by_key(|(spec, _)| spec.seq);
-        let jobs = Self { shared };
+        let jobs = Self {
+            shared,
+            control: tokio::sync::Mutex::default(),
+            paused: AtomicBool::new(false),
+        };
         for (spec, mut status) in loaded {
-            let resume = !status.state.is_finished();
+            let resume = !status.state.is_finished() && status.state != JobState::Paused;
             if resume {
                 status.state = JobState::Queued;
             }
@@ -180,6 +185,7 @@ impl Jobs {
     }
 
     pub fn add(&self, spec: JobSpec) -> Result<JobStatus, Error> {
+        let held = self.paused.load(Ordering::Acquire);
         let mut status = self
             .shared
             .status
@@ -194,7 +200,11 @@ impl Jobs {
             id: spec.id.clone(),
             name: spec.name.clone(),
             category: spec.category.clone(),
-            state: JobState::Queued,
+            state: if held {
+                JobState::Paused
+            } else {
+                JobState::Queued
+            },
             bytes_total: 0,
             bytes_done: 0,
             segments_total: 0,
@@ -206,8 +216,80 @@ impl Jobs {
         self.shared.store.create(&stored, &spec.nzb, &created)?;
         status.insert(spec.id, (seq, created.clone()));
         drop(status);
-        self.spawn(stored);
+        if !held {
+            self.spawn(stored);
+        }
         Ok(created)
+    }
+
+    /// Stops a job that is waiting or fetching segments; its written segments stay on disk
+    /// and a resume picks up from them. Jobs already verifying, repairing or unpacking finish.
+    pub async fn pause(&self, id: &str) -> Result<JobStatus, Error> {
+        let _control = self.control.lock().await;
+        let status = self.known(id)?;
+        if !matches!(status.state, JobState::Queued | JobState::Downloading) {
+            return Ok(status);
+        }
+        self.stop(id).await;
+        self.shared.set_state(id, |s| {
+            if !s.state.is_finished() {
+                s.state = JobState::Paused;
+            }
+        });
+        self.known(id)
+    }
+
+    pub async fn resume(&self, id: &str) -> Result<JobStatus, Error> {
+        let _control = self.control.lock().await;
+        let status = self.known(id)?;
+        if status.state != JobState::Paused {
+            return Ok(status);
+        }
+        let spec = self.shared.store.spec(id)?;
+        self.shared.set_state(id, |s| s.state = JobState::Queued);
+        self.spawn(spec);
+        self.known(id)
+    }
+
+    pub async fn pause_all(&self) {
+        self.paused.store(true, Ordering::Release);
+        for job in self.list() {
+            if let Err(error) = self.pause(&job.id).await {
+                tracing::warn!(%error, job = job.id, "could not pause job");
+            }
+        }
+    }
+
+    pub async fn resume_all(&self) {
+        self.paused.store(false, Ordering::Release);
+        for job in self.list() {
+            if let Err(error) = self.resume(&job.id).await {
+                tracing::warn!(%error, job = job.id, "could not resume job");
+            }
+        }
+    }
+
+    pub fn all_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    fn known(&self, id: &str) -> Result<JobStatus, Error> {
+        self.shared
+            .status(id)
+            .ok_or_else(|| Error::UnknownJob(id.to_owned()))
+    }
+
+    async fn stop(&self, id: &str) {
+        let task = self
+            .shared
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     pub fn list(&self) -> Vec<JobStatus> {
@@ -226,19 +308,9 @@ impl Jobs {
     }
 
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), Error> {
-        let Some(status) = self.shared.status(id) else {
-            return Err(Error::UnknownJob(id.to_owned()));
-        };
-        let task = self
-            .shared
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        let _control = self.control.lock().await;
+        let status = self.known(id)?;
+        self.stop(id).await;
         let spec = self.shared.store.spec(id)?;
         self.shared.store.remove(id)?;
         self.shared

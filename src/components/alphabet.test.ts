@@ -3,7 +3,10 @@ import { render } from 'svelte/server';
 import AlphaBar from './AlphaBar.svelte';
 import { ALPHABET, letterKeys } from '../utils/alphabet';
 
-const enabled = (have: string[]) => letterKeys(have).filter((k) => k.enabled).map((k) => k.letter);
+const enabled = (have: string[]) =>
+	letterKeys(have)
+		.filter((k) => k.enabled)
+		.map((k) => k.letter);
 
 describe('letterKeys', () => {
 	it.each<[string, string[], string[]]>([
@@ -20,11 +23,14 @@ describe('letterKeys', () => {
 });
 
 describe('AlphaBar', () => {
-	const html = (props: { letters: string[]; busy?: boolean }) => render(AlphaBar, { props: { ...props, onjump: () => {} } }).body;
+	const html = (props: { letters: string[]; busy?: boolean }) =>
+		render(AlphaBar, { props: { ...props, onjump: () => {} } }).body;
 	const disabled = (h: string) => (h.match(/<button[^>]*disabled/g) ?? []).length;
 
 	it('renders Top then # and A to Z', () => {
-		const labels = [...html({ letters: [] }).matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+		const labels = [...html({ letters: [] }).matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(
+			(m) => m[1]
+		);
 		expect(labels).toEqual(['Top', ...ALPHABET]);
 	});
 
