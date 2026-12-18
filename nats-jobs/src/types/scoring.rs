@@ -311,12 +311,12 @@ impl std::fmt::Display for RejectReason {
 pub enum MatchedTarget {
     /// Single TV episode (from per-episode search or season episode fallback).
     Episode { season: String, episode: String },
-    /// XEM scene-numbered episode (maps to a different TVDB episode).
+    /// XEM scene-numbered episode, carried with the want's own numbering it maps to.
     SceneEpisode {
         scene_season: u32,
         scene_episode: u32,
-        tvdb_season: u32,
-        tvdb_episode: u32,
+        want_season: u32,
+        want_episode: u32,
     },
     /// Season pack.
     Season { season: String },
@@ -400,4 +400,29 @@ pub struct ProcessedReleaseDto {
     // ── Contextual analysis ──
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_flags: Vec<ContextFlag>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MatchedTarget;
+
+    #[test]
+    fn scene_episode_names_the_wants_own_numbering_on_the_wire() {
+        let target = MatchedTarget::SceneEpisode {
+            scene_season: 2,
+            scene_episode: 1,
+            want_season: 1,
+            want_episode: 13,
+        };
+        assert_eq!(
+            serde_json::to_value(&target).unwrap(),
+            serde_json::json!({
+                "type": "scene_episode",
+                "scene_season": 2,
+                "scene_episode": 1,
+                "want_season": 1,
+                "want_episode": 13,
+            })
+        );
+    }
 }

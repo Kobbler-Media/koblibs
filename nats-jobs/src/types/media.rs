@@ -52,6 +52,7 @@ pub struct TvIdentifiers {
     pub tmdb_id: Option<String>,
     pub tvdb_id: Option<String>,
     pub imdb_id: Option<String>,
+    pub tvmaze_id: Option<String>,
 }
 
 /// External identifiers for matching movies across metadata providers.
