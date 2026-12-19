@@ -1002,6 +1002,40 @@ fn extract_mov_text_batch_keeps_tracks_separate() {
 }
 
 #[test]
+fn extract_mov_text_skips_empty_samples() {
+    let input = fixtures::mov_text_empty_sample_mp4();
+    let tracks = kob_ffmpeg::subtitles::list_subtitle_tracks(&input).unwrap();
+    assert_eq!(tracks.len(), 2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |kind: &str, index: i32| dir.path().join(format!("{kind}-{index}.srt"));
+
+    let single: Vec<_> = tracks
+        .iter()
+        .map(|t| {
+            let output = path("single", t.stream_index);
+            kob_ffmpeg::subtitles::extract_subtitle(&input, t.stream_index, &output, None)
+        })
+        .collect();
+    let outputs: Vec<_> = tracks
+        .iter()
+        .map(|t| (t.stream_index, path("batch", t.stream_index)))
+        .collect();
+    let refs: Vec<_> = outputs.iter().map(|(i, p)| (*i, p.as_path())).collect();
+    let batch = kob_ffmpeg::subtitles::extract_subtitles_batch(&input, &refs, None);
+    assert!(
+        single.iter().all(Result::is_ok) && batch.is_ok(),
+        "single: {single:?}, batch: {batch:?}"
+    );
+
+    for (track, last_cue) in tracks.iter().zip(["Second line", "Bonjour, café !"]) {
+        for kind in ["single", "batch"] {
+            let srt = std::fs::read_to_string(path(kind, track.stream_index)).unwrap();
+            assert!(srt.trim_end().ends_with(last_cue), "{kind}: {srt}");
+        }
+    }
+}
+
+#[test]
 fn test_detect_silence_range() {
     let intervals = kob_ffmpeg::filter::detect::detect_silence_range(
         &fixtures::audio_with_silence(),

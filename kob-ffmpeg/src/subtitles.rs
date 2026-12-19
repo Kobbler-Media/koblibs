@@ -103,6 +103,10 @@ impl SubtitleOutput {
     }
 
     fn write(&mut self, input: &Packet) -> Result<()> {
+        // mov2textsub errors on a sample too short for its 2-byte text length.
+        if self.filter.is_some() && input.data().len() < 2 {
+            return Ok(());
+        }
         let mut packet = Packet::new()?;
         unsafe {
             ff_check!(

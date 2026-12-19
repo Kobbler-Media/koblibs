@@ -297,6 +297,36 @@ pub fn mov_text_mp4() -> PathBuf {
         .clone()
 }
 
+/// [`mov_text_mp4`] with each subtitle track's opening sample, the gap before its first cue, cut
+/// to 0 bytes. The spec wants at least a 2-byte text length there.
+pub fn mov_text_empty_sample_mp4() -> PathBuf {
+    static MOV_TEXT_EMPTY_SAMPLE: OnceLock<PathBuf> = OnceLock::new();
+    MOV_TEXT_EMPTY_SAMPLE
+        .get_or_init(|| {
+            let mut mp4 = std::fs::read(mov_text_mp4()).unwrap();
+            let boxes: Vec<usize> = mp4
+                .windows(4)
+                .enumerate()
+                .filter_map(|(at, tag)| (tag == b"stsz").then_some(at))
+                .collect();
+            let mut emptied = 0;
+            for at in boxes {
+                // After the tag: version and flags, fixed size, count, then one size per sample.
+                let read = |pos: usize| u32::from_be_bytes(mp4[pos..pos + 4].try_into().unwrap());
+                let first = at + 16;
+                if read(at + 8) == 0 && read(first) == 2 {
+                    mp4[first..first + 4].fill(0);
+                    emptied += 1;
+                }
+            }
+            assert_eq!(emptied, 2, "both subtitle tracks open with a gap");
+            let path = fixture_dir().join("mov_text_empty_sample.mp4");
+            std::fs::write(&path, mp4).unwrap();
+            path
+        })
+        .clone()
+}
+
 /// MP3 with ~1s silence gap: 0.5s tone + 1s silence + 0.5s tone.
 pub fn audio_with_silence() -> PathBuf {
     AUDIO_SILENCE
