@@ -214,6 +214,9 @@ pub struct StreamResolveRequest {
     /// The episode being played, so a pack resolves to that episode's file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<StreamEpisode>,
+    /// Listed length of the episode or film. Kobload refuses a file far shorter than it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

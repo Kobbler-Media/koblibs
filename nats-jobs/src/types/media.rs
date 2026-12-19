@@ -149,6 +149,9 @@ pub struct EpisodeRef {
     /// numbered that way (anime) and for scene-numbering lookups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absolute: Option<u32>,
+    /// Listed length of the episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_minutes: Option<u32>,
 }
 
 /// Structured media request (preferred over raw patterns for normal flows).
@@ -235,6 +238,9 @@ pub enum MediaWant {
         /// seasons weekly, so once this has passed the episode's own date is no gate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         season_premiere: Option<String>,
+        /// Listed length of the episode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_minutes: Option<u32>,
         quality_profile_id: Option<Uuid>,
         quality_overrides: Option<QualityOverrides>,
     },
@@ -269,6 +275,13 @@ pub enum MediaWant {
         /// Release date as ISO 8601 string (e.g. "2024-03-15").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release_date: Option<String>,
+        /// Earliest digital, disc or TV release anywhere (ISO 8601). Before it, the copies
+        /// about are mostly filmed in a cinema.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home_release_date: Option<String>,
+        /// Listed length of the film.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_minutes: Option<u32>,
         identifiers: Option<MovieIdentifiers>,
         /// Alternate movie titles from TMDB (e.g. regional or scene names).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,6 +498,8 @@ mod tests {
     #[test]
     fn test_alternate_titles_roundtrip() {
         let want = MediaWant::Movie {
+            home_release_date: None,
+            runtime_minutes: None,
             title: "Scream 7".into(),
             year: Some(2026),
             release_date: None,
@@ -517,6 +532,7 @@ mod tests {
     #[test]
     fn test_episode_ref_roundtrip_with_library_fields() {
         let ep = super::EpisodeRef {
+            runtime_minutes: None,
             absolute: None,
             season: "1".into(),
             episode: "5".into(),

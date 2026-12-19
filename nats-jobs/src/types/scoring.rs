@@ -153,6 +153,9 @@ pub enum StructuralRejectReason {
     /// A movie still new enough to be in cinemas, from a release with no
     /// source tag: in that window an unlabelled copy is a CAM/TS.
     UnsourcedNewMovie,
+    /// A film not out at home yet, from a group on the TRaSH low-quality list: the groups
+    /// that pass a CAM/TS off as WEB.
+    LowQualityGroupBeforeHomeRelease,
     /// A book release tagged for another language than the one wanted.
     LanguageMismatch,
 }
@@ -175,6 +178,7 @@ impl StructuralRejectReason {
                 | Self::UnairedEpisode
                 | Self::EventNotYetHeld
                 | Self::UnsourcedNewMovie
+                | Self::LowQualityGroupBeforeHomeRelease
                 | Self::LanguageMismatch
         )
     }
@@ -204,6 +208,9 @@ impl std::fmt::Display for StructuralRejectReason {
             Self::SessionMissing => write!(f, "session_missing"),
             Self::EventNotYetHeld => write!(f, "event_not_yet_held"),
             Self::UnsourcedNewMovie => write!(f, "unsourced_new_movie"),
+            Self::LowQualityGroupBeforeHomeRelease => {
+                write!(f, "low_quality_group_before_home_release")
+            }
             Self::LanguageMismatch => write!(f, "language_mismatch"),
         }
     }
