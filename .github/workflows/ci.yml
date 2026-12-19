@@ -38,7 +38,7 @@ jobs:
             clang libclang-dev pkg-config ffmpeg
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99"
+          toolchain: "1.100"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -108,7 +108,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake g++ unrar 7zip par2
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99"
+          toolchain: "1.100"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:

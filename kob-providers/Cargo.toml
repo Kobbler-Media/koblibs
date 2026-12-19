@@ -2,7 +2,7 @@
 name = "kob-providers"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "Provider traits for koblem service integrations"
 license = "AGPL-3.0-only"
 

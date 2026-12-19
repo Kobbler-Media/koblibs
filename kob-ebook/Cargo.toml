@@ -2,7 +2,7 @@
 name = "kob-ebook"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "Native ebook conversion: source formats -> EPUB via boko, EPUB -> KEPUB via in-process koboSpan injection"
 license = "AGPL-3.0-only"
 

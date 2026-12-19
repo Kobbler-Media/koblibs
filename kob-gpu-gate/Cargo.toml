@@ -2,7 +2,7 @@
 name = "kob-gpu-gate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "Priority-based GPU lock for TTS/STT/vision services sharing a single GPU"
 license = "AGPL-3.0-only"
 
