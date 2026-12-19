@@ -110,6 +110,7 @@ pub fn audio_layout_for(
 pub struct Encoder {
     ptr: *mut ffi::AVCodecContext,
     short_tail: Option<Frame>,
+    last_pts: Option<i64>,
 }
 
 unsafe impl Send for Encoder {}
@@ -256,6 +257,7 @@ impl Encoder {
         Ok(Self {
             ptr,
             short_tail: None,
+            last_pts: None,
         })
     }
 
@@ -367,6 +369,7 @@ impl Encoder {
         Ok(Self {
             ptr,
             short_tail: None,
+            last_pts: None,
         })
     }
 
@@ -377,7 +380,15 @@ impl Encoder {
     /// rejects any frame after it with EINVAL. A filter graph rebuilt mid-stream flushes
     /// exactly such a frame, so a short frame is held back until `send_eof`, and dropped
     /// (under a frame's worth of audio) if more audio follows.
+    ///
+    /// A frame that steps back over time already encoded is dropped rather than moved later,
+    /// which would leave its stream behind the others for good. A demuxer produces them by
+    /// timestamping the tail of a cut-off audio frame, then the two whole frames after it alike.
+    /// One that steps back over a second goes to the codec, whose packet the muxer then refuses.
     pub fn send_frame(&mut self, frame: &Frame) -> Result<bool> {
+        if self.overlaps_encoded(frame.pts()) {
+            return Ok(true);
+        }
         if self.takes_fixed_size_audio_frames() {
             self.short_tail = None;
             if frame.nb_samples() < self.frame_size() {
@@ -385,15 +396,25 @@ impl Encoder {
                 return Ok(true);
             }
         }
-        self.send_to_codec(frame.as_ptr())
+        self.send_to_codec(frame)
     }
 
-    fn send_to_codec(&mut self, frame: *const ffi::AVFrame) -> Result<bool> {
-        let ret = unsafe { ffi::avcodec_send_frame(self.ptr, frame) };
+    fn overlaps_encoded(&self, pts: i64) -> bool {
+        pts != ffi::AV_NOPTS_VALUE
+            && self.last_pts.is_some_and(|last| {
+                pts <= last && crate::timeline::is_overlap(last - pts, self.time_base())
+            })
+    }
+
+    fn send_to_codec(&mut self, frame: &Frame) -> Result<bool> {
+        let ret = unsafe { ffi::avcodec_send_frame(self.ptr, frame.as_ptr()) };
         if ret == ffi::AVERROR_EAGAIN {
             return Ok(false);
         }
         ff_check!(ret, "sending frame to encoder")?;
+        if frame.pts() != ffi::AV_NOPTS_VALUE {
+            self.last_pts = Some(frame.pts());
+        }
         Ok(true)
     }
 
@@ -405,7 +426,7 @@ impl Encoder {
     /// Call this when there are no more frames to encode.
     pub fn send_eof(&mut self) -> Result<()> {
         if let Some(tail) = self.short_tail.take() {
-            self.send_to_codec(tail.as_ptr())?;
+            self.send_to_codec(&tail)?;
         }
         let ret = unsafe { ffi::avcodec_send_frame(self.ptr, ptr::null()) };
         if ret == ffi::AVERROR_EOF {

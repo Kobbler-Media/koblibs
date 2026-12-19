@@ -14,17 +14,48 @@ use crate::{Result, ff_check};
 /// Some demuxer sources emit non-monotonic DTS: IPTV reconnects/feed switches
 /// reset timestamps mid-stream, and MKV + B-frames + backward seeks surface
 /// out-of-order packets as the reorder buffer refills. Newer FFmpeg rejects
-/// non-monotonic DTS with EINVAL instead of warning, so we shift timestamps
-/// forward here to keep the muxer happy. No-op for well-formed streams —
-/// offset stays 0 and every packet is a literal passthrough.
+/// non-monotonic DTS with EINVAL instead of warning. A timeline that starts over
+/// is moved to follow the one before it. A short overlap must not move anything
+/// after it, or the stream stays behind the others for good: audio packets in it
+/// are dropped, and the rest, which later ones may be decoded from, squeezed in.
 #[derive(Debug, Default)]
 struct DtsTracker {
-    /// Last DTS written to the muxer (in output time_base units).
-    last_dts: i64,
+    /// In output time_base units, `offset` included.
+    latest: Option<LatestDts>,
     /// Cumulative offset added to all timestamps for this stream.
     offset: i64,
-    /// Whether we've seen at least one packet (to initialize last_dts).
-    initialized: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LatestDts {
+    demuxed: i64,
+    written: i64,
+}
+
+impl DtsTracker {
+    /// The DTS to write for one demuxed at `dts`, or `None` to drop the packet.
+    fn correct(&mut self, dts: i64, time_base: ffi::AVRational, droppable: bool) -> Option<i64> {
+        let mut demuxed = dts + self.offset;
+        let Some(latest) = self.latest else {
+            self.latest = Some(LatestDts {
+                demuxed,
+                written: demuxed,
+            });
+            return Some(demuxed);
+        };
+        if !crate::timeline::is_overlap(latest.demuxed - demuxed, time_base) {
+            self.offset += latest.written + 1 - demuxed;
+            demuxed = latest.written + 1;
+        } else if droppable && demuxed < latest.demuxed {
+            return None;
+        }
+        let written = demuxed.max(latest.written + 1);
+        self.latest = Some(LatestDts {
+            demuxed: demuxed.max(latest.demuxed),
+            written,
+        });
+        Some(written)
+    }
 }
 
 /// Owns an `AVFormatContext` opened for writing.
@@ -37,6 +68,7 @@ pub struct OutputContext {
     /// the output rather than on the packet (a packet the muxer rejects leaves it intact).
     /// After an output failure, FFmpeg's HLS muxer has crashed writing a trailer.
     trailer_pending: bool,
+    packets_written: u64,
     /// Custom AVIO context for channel-based output. Holds the avio pointer and the
     /// boxed opaque data (channel sender) to keep it alive.
     custom_io: Option<(*mut ffi::AVIOContext, Box<Box<dyn std::any::Any + Send>>)>,
@@ -103,6 +135,7 @@ impl OutputContext {
         Ok(Self {
             ptr,
             trailer_pending: false,
+            packets_written: 0,
             custom_io: None,
             bsf_filters: Vec::new(),
             dts_correction: Vec::new(),
@@ -162,6 +195,7 @@ impl OutputContext {
         Ok(Self {
             ptr,
             trailer_pending: false,
+            packets_written: 0,
             custom_io: None,
             bsf_filters: Vec::new(),
             dts_correction: Vec::new(),
@@ -270,6 +304,7 @@ impl OutputContext {
         Ok(Self {
             ptr,
             trailer_pending: false,
+            packets_written: 0,
             custom_io: Some((avio_ctx, opaque)),
             bsf_filters: Vec::new(),
             dts_correction: Vec::new(),
@@ -513,8 +548,7 @@ impl OutputContext {
             // Always correct DTS monotonicity. Demuxer-side backward jumps happen on
             // IPTV reconnects/feed switches and on MKV + B-frames after a backward seek
             // (reorder-buffer refill). Newer FFmpeg's check_packet rejects non-monotonic
-            // DTS with EINVAL, so this runs unconditionally. No-op for well-formed
-            // streams: offset stays 0 and every packet passes through unchanged.
+            // DTS with EINVAL, so this runs unconditionally.
             let idx = out_stream_idx as usize;
             while self.dts_correction.len() <= idx {
                 self.dts_correction.push(DtsTracker::default());
@@ -523,20 +557,15 @@ impl OutputContext {
             let dts = (*pkt).dts;
 
             if dts != crate::ffi::AV_NOPTS_VALUE {
-                let corrected_dts = dts + tracker.offset;
-                if tracker.initialized && corrected_dts <= tracker.last_dts {
-                    // Backward jump — bump offset so next DTS is last_dts + 1
-                    let gap = tracker.last_dts - corrected_dts + 1;
-                    tracker.offset += gap;
-                }
-                let final_dts = dts + tracker.offset;
-                let shift = tracker.offset;
-                (*pkt).dts = final_dts;
+                let out_par = ffi::kff_stream_codecpar(*out_streams.add(idx));
+                let droppable = (*out_par).codec_type == ffi::AVMEDIA_TYPE_AUDIO;
+                let Some(written) = tracker.correct(dts, out_tb, droppable) else {
+                    return Ok(());
+                };
+                (*pkt).dts = written;
                 if (*pkt).pts != crate::ffi::AV_NOPTS_VALUE {
-                    (*pkt).pts += shift;
+                    (*pkt).pts = ((*pkt).pts + tracker.offset).max(written);
                 }
-                tracker.last_dts = final_dts;
-                tracker.initialized = true;
             }
         }
         let written = unsafe {
@@ -568,7 +597,11 @@ impl OutputContext {
         {
             self.trailer_pending = false;
         }
-        written.map(|_| ())
+        written.map(|_| self.packets_written += 1)
+    }
+
+    pub(crate) fn packets_written(&self) -> u64 {
+        self.packets_written
     }
 
     /// Write the file trailer. Must be called before closing.

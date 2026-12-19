@@ -17,6 +17,7 @@ static CORRUPT_AUDIO_AVI: OnceLock<PathBuf> = OnceLock::new();
 static AC3_CHANNEL_CHANGE: OnceLock<PathBuf> = OnceLock::new();
 static AC3_CHANNEL_CHANGE_WITH_VIDEO: OnceLock<PathBuf> = OnceLock::new();
 static INTERLACED_TS: OnceLock<PathBuf> = OnceLock::new();
+static CLEAN_BROADCAST: OnceLock<PathBuf> = OnceLock::new();
 static NEAR_BLACK_VIDEO: OnceLock<PathBuf> = OnceLock::new();
 static MINUTE_VIDEO: OnceLock<PathBuf> = OnceLock::new();
 static ASS_MKV: OnceLock<PathBuf> = OnceLock::new();
@@ -833,4 +834,170 @@ pub fn truehd_ts() -> PathBuf {
             path
         })
         .clone()
+}
+
+/// What is wrong with a [`damaged_broadcast`].
+#[derive(Debug, Clone, Copy)]
+pub enum Damage {
+    None,
+    /// AC-3 frames straddle PES packets, so the first one opens with the tail of a frame
+    /// whose head aired before the tune.
+    JoinedMidFrame,
+    /// Sound from the tune on, pictures only from the next keyframe.
+    JoinedMidGop,
+    AudioFrameGarbled,
+    /// Straddling frames, half of one lost in reception.
+    AudioBytesLost,
+    AudioGap,
+    /// From the keyframe at one second on, every timestamp is this much earlier.
+    SplicedBack {
+        millis: i64,
+    },
+}
+
+struct TsPacket {
+    stream: i32,
+    data: Vec<u8>,
+    pts: i64,
+    dts: i64,
+    flags: i32,
+}
+
+/// Three seconds of MPEG-TS, H.264 and AC-3, going from black and silent to white with a
+/// tone at 1.5 s.
+pub fn damaged_broadcast(damage: Damage) -> PathBuf {
+    let clean = CLEAN_BROADCAST
+        .get_or_init(|| {
+            let path = fixture_dir().join("broadcast.ts");
+            run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=black:s=320x240:r=25:d=1.5[a];color=white:s=320x240:r=25:d=1.5[b];[a][b]concat",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc='0.5*sin(2764*t)*gte(t,1.5)|0.5*sin(2764*t)*gte(t,1.5)':s=48000:d=3",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-g",
+                    "25",
+                    "-c:a",
+                    "ac3",
+                    "-b:a",
+                    "384k",
+                ],
+                &path,
+            );
+            path
+        })
+        .clone();
+
+    let mut input = kob_ffmpeg::format::input::InputContext::open_path(&clean).unwrap();
+    input.find_stream_info().unwrap();
+    let mut packet = kob_ffmpeg::packet::Packet::new().unwrap();
+    let mut video = Vec::new();
+    let mut audio = Vec::new();
+    while input.read_packet(&mut packet).unwrap() {
+        let read = TsPacket {
+            stream: packet.stream_index(),
+            data: packet.data().to_vec(),
+            pts: packet.pts(),
+            dts: packet.dts(),
+            flags: packet.flags(),
+        };
+        if read.stream == 0 {
+            video.push(read);
+        } else {
+            audio.push(read);
+        }
+    }
+
+    let mut spliced = None;
+    match damage {
+        Damage::None => {}
+        Damage::JoinedMidFrame => straddle_pes(&mut audio),
+        Damage::JoinedMidGop => {
+            video.drain(..25);
+        }
+        Damage::AudioFrameGarbled => audio[20].data[..64].fill(0xFF),
+        Damage::AudioBytesLost => {
+            straddle_pes(&mut audio);
+            let half = audio[20].data.len() / 2;
+            audio[20].data.truncate(half);
+        }
+        Damage::AudioGap => {
+            audio.drain(15..25);
+        }
+        Damage::SplicedBack { millis } => {
+            let cut = video[25].pts;
+            let mut after = video.split_off(25);
+            after.extend(audio.split_off(audio.partition_point(|p| p.pts < cut)));
+            for p in &mut after {
+                p.pts -= millis * 90;
+                p.dts -= millis * 90;
+            }
+            spliced = Some(after);
+        }
+    }
+    video.extend(audio);
+
+    let mut bytes = mux_ts(&input, video);
+    if let Some(after) = spliced {
+        bytes.extend(mux_ts(&input, after));
+    }
+    // Its own file every time: tests running side by side ask for the same damage.
+    let file = tempfile::Builder::new()
+        .suffix(".ts")
+        .tempfile_in(fixture_dir())
+        .unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    file.into_temp_path().keep().unwrap()
+}
+
+/// Each PES timestamps the first frame that *starts* in it, so it carries the end of the
+/// frame before and only the first half of its own.
+fn straddle_pes(audio: &mut Vec<TsPacket>) {
+    let mut tail = Vec::new();
+    for packet in audio.iter_mut() {
+        let next_tail = packet.data.split_off(packet.data.len() / 2);
+        packet
+            .data
+            .splice(0..0, std::mem::replace(&mut tail, next_tail));
+    }
+    audio.remove(0);
+}
+
+fn mux_ts(input: &kob_ffmpeg::format::input::InputContext, mut packets: Vec<TsPacket>) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.ts");
+    let mut out = kob_ffmpeg::format::output::OutputContext::create_with_format(
+        path.to_str().unwrap(),
+        "mpegts",
+    )
+    .unwrap();
+    out.set_option("pes_payload_size", "0").unwrap();
+    for stream in input.streams() {
+        out.add_stream_copy(&stream).unwrap();
+    }
+    out.write_header().unwrap();
+    packets.sort_by_key(|p| p.dts);
+    for p in &mut packets {
+        let mut packet = kob_ffmpeg::packet::Packet::new().unwrap();
+        unsafe {
+            let raw = packet.as_mut_ptr();
+            (*raw).data = p.data.as_mut_ptr();
+            (*raw).size = p.data.len() as i32;
+            (*raw).pts = p.pts;
+            (*raw).dts = p.dts;
+            (*raw).flags = p.flags;
+            (*raw).stream_index = p.stream;
+        }
+        out.write_packet_interleaved(&mut packet).unwrap();
+    }
+    out.write_trailer().unwrap();
+    std::fs::read(&path).unwrap()
 }

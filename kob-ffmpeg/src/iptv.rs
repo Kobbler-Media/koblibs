@@ -6,8 +6,9 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
-use crate::codec::decoder::DecodeResult;
-use crate::codec::encoder::{AudioEncoderConfig, EncodeResult, Encoder, VideoEncoderConfig};
+use crate::audio_track::{AudioTrack, TrackFormat};
+use crate::codec::decoder::{DecodeResult, Decoder};
+use crate::codec::encoder::{EncodeResult, Encoder, VideoEncoderConfig};
 use crate::format::input::{InputContext, MediaType};
 use crate::format::output::OutputContext;
 use crate::frame::Frame;
@@ -44,10 +45,8 @@ pub struct RecordResult {
 /// The output format is auto-detected from the file extension (e.g., `.mp4`).
 /// For MP4 output, `movflags=+faststart` is set for streaming compatibility.
 ///
-/// `max_duration_secs` limits recording by wall-clock time.
-// Deep video+audio decode/filter pipeline — collapsing the outer `if let`
-// chains here would need a risky reflow of every match arm body.
-#[allow(clippy::collapsible_if)]
+/// `max_duration_secs` limits recording by wall-clock time. A stream that dies, or a
+/// cancelled run, still leaves a playable file of what had arrived.
 pub fn record_and_encode(
     url: &str,
     output: &Path,
@@ -66,26 +65,166 @@ pub fn record_and_encode(
         ],
     )?;
     in_ctx.find_stream_info()?;
+    let mut out_ctx = create_output(output)?;
+    let _ = out_ctx.set_option("movflags", "+faststart");
+    let mut tracks = Tracks::open(
+        &mut in_ctx,
+        &mut out_ctx,
+        video_encoder,
+        audio_encoder,
+        audio_bitrate,
+    )?;
 
-    let video_idx = in_ctx.find_best_stream(MediaType::Video);
-    let audio_idx = in_ctx.find_best_stream(MediaType::Audio);
+    let start_time = std::time::Instant::now();
+    let mut packet = Packet::new()?;
+    let stopped_by = loop {
+        match tracks.next_packet(&mut in_ctx, &mut packet) {
+            Ok(true) => {}
+            Ok(false) => break None,
+            Err(e) if out_ctx.packets_written() > 0 => break Some(e),
+            Err(e) => return Err(e),
+        }
+        if let Err(e) = crate::progress::check_cancel(run) {
+            break Some(e);
+        }
+        if max_duration_secs.is_some_and(|max| start_time.elapsed().as_secs_f64() >= max) {
+            break None;
+        }
+        tracks.transcode(&packet, &mut out_ctx)?;
+    };
 
-    let output_str = output.to_str().ok_or_else(|| {
+    let finished = tracks
+        .finish(&mut out_ctx)
+        .and_then(|_| out_ctx.write_trailer());
+    match (stopped_by, finished) {
+        (_, Ok(())) => Ok(RecordResult {
+            packets_written: out_ctx.packets_written(),
+            duration_recorded_secs: start_time.elapsed().as_secs_f64(),
+        }),
+        (Some(stopped_by), Err(_)) => Err(stopped_by),
+        (None, Err(e)) => Err(e),
+    }
+}
+
+fn create_output(path: &Path) -> Result<OutputContext> {
+    let path = path.to_str().ok_or_else(|| {
         crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "output path not valid UTF-8")
     })?;
-    let mut out_ctx = OutputContext::create(output_str)?;
+    OutputContext::create(path)
+}
 
-    // Enable faststart for MP4 (moov atom at beginning for streaming)
-    let _ = out_ctx.set_option("movflags", "+faststart");
+/// The best video and audio stream of an input, each transcoded into an output stream.
+struct Tracks {
+    video: Option<(u32, VideoTrack)>,
+    audio: Option<(u32, AudioTrack)>,
+    /// Read while finding the audio's sample rate, ahead of everything still in the input.
+    held_packets: VecDeque<Packet>,
+}
 
-    // Set up video decoder + encoder
-    let mut video_decoder = None;
-    let mut video_encoder_ctx = None;
-    if let Some(v_idx) = video_idx {
-        let stream = in_ctx.stream(v_idx).unwrap();
+impl Tracks {
+    /// Also writes the output's header.
+    fn open(
+        in_ctx: &mut InputContext,
+        out_ctx: &mut OutputContext,
+        video_encoder: &str,
+        audio_encoder: &str,
+        audio_bitrate: i64,
+    ) -> Result<Self> {
+        let mut held_packets = VecDeque::new();
+        let mut held_frames = VecDeque::new();
+        let mut video = match in_ctx.find_best_stream(MediaType::Video) {
+            Some(idx) => Some((idx, VideoTrack::open(in_ctx, idx, video_encoder, out_ctx)?)),
+            None => None,
+        };
+        let mut audio = match in_ctx.find_best_stream(MediaType::Audio) {
+            Some(idx) => {
+                let track = AudioTrack::open(
+                    in_ctx,
+                    idx,
+                    audio_encoder,
+                    TrackFormat::Stereo {
+                        bit_rate: audio_bitrate,
+                    },
+                    out_ctx,
+                    &mut held_packets,
+                    &mut held_frames,
+                )?;
+                Some((idx, track))
+            }
+            None => None,
+        };
+
+        // Broadcasts carry wall-clock timestamps. One origin for both streams: sound usually
+        // starts ahead of the first keyframe, and has to stay that far ahead.
+        if let Some(start) = in_ctx.start_time_us() {
+            out_ctx.set_option("output_ts_offset", &format!("{}us", -start))?;
+        }
+        out_ctx.write_header()?;
+        if let Some((_, video)) = video.as_mut() {
+            video.start(out_ctx);
+        }
+        if let Some((_, audio)) = audio.as_mut() {
+            audio.start(out_ctx);
+            while let Some(mut frame) = held_frames.pop_front() {
+                audio.encode(&mut frame, out_ctx)?;
+            }
+        }
+        Ok(Self {
+            video,
+            audio,
+            held_packets,
+        })
+    }
+
+    fn next_packet(&mut self, in_ctx: &mut InputContext, packet: &mut Packet) -> Result<bool> {
+        if let Some(held) = self.held_packets.pop_front() {
+            *packet = held;
+            return Ok(true);
+        }
+        in_ctx.read_packet(packet)
+    }
+
+    fn transcode(&mut self, packet: &Packet, out_ctx: &mut OutputContext) -> Result<()> {
+        let stream = packet.stream_index() as u32;
+        match (&mut self.video, &mut self.audio) {
+            (Some((idx, video)), _) if *idx == stream => video.decode(packet, out_ctx),
+            (_, Some((idx, audio))) if *idx == stream => audio.decode(packet, out_ctx),
+            _ => Ok(()),
+        }
+    }
+
+    fn finish(&mut self, out_ctx: &mut OutputContext) -> Result<()> {
+        if let Some((_, video)) = self.video.as_mut() {
+            video.finish(out_ctx)?;
+        }
+        if let Some((_, audio)) = self.audio.as_mut() {
+            audio.finish(out_ctx)?;
+        }
+        Ok(())
+    }
+}
+
+/// One video stream decoded and encoded at its own size and frame rate.
+struct VideoTrack {
+    dec: Decoder,
+    enc: Encoder,
+    out_idx: i32,
+    out_tb: ffi::AVRational,
+    frame: Frame,
+    packet: Packet,
+}
+
+impl VideoTrack {
+    fn open(
+        in_ctx: &InputContext,
+        idx: u32,
+        codec_name: &str,
+        out_ctx: &mut OutputContext,
+    ) -> Result<Self> {
+        let stream = in_ctx.stream(idx).unwrap();
         let dec = stream.decoder()?;
         let enc = Encoder::video(VideoEncoderConfig {
-            codec_name: video_encoder.to_string(),
+            codec_name: codec_name.to_string(),
             width: dec.width(),
             height: dec.height(),
             pixel_format: dec.pixel_format(),
@@ -104,416 +243,56 @@ pub fn record_and_encode(
             },
             options: Vec::new(),
         })?;
-        out_ctx.add_stream_from_encoder(&enc)?;
-        video_decoder = Some(dec);
-        video_encoder_ctx = Some(enc);
+        let out_idx = out_ctx.add_stream_from_encoder(&enc)?;
+        Ok(Self {
+            out_tb: enc.time_base(),
+            dec,
+            enc,
+            out_idx,
+            frame: Frame::new()?,
+            packet: Packet::new()?,
+        })
     }
 
-    // Set up audio decoder + filter (stereo downmix + frame size) + encoder.
-    // Audio filter is created lazily from the first decoded frame's actual properties,
-    // not from the decoder context (AC3 channel layout mismatch).
-    let mut audio_decoder = None;
-    let mut audio_encoder_ctx = None;
-    let mut audio_filter: Option<crate::filter::graph::FilterGraph> = None;
-    let mut audio_filter_state: Option<crate::audio::AudioGraphState> = None;
-    let mut audio_filter_str: Option<String> = None;
-    let mut audio_filter_tb = ffi::AVRational { num: 0, den: 1 };
-    let mut buffered_audio_frames: VecDeque<Frame> = VecDeque::new();
-    let mut buffered_packets: VecDeque<Packet> = VecDeque::new();
-    if let Some(a_idx) = audio_idx {
-        let stream_tb = in_ctx.stream(a_idx).unwrap().time_base();
-        let mut dec = in_ctx.stream(a_idx).unwrap().decoder()?;
-        let effective_sample_rate = crate::audio::probe_audio_sample_rate(
-            &mut in_ctx,
-            a_idx,
-            &mut dec,
-            &mut buffered_packets,
-            &mut buffered_audio_frames,
-        )?;
-        let sample_format = crate::codec::encoder::default_audio_sample_format(audio_encoder)?;
-        let enc = Encoder::audio(AudioEncoderConfig {
-            codec_name: audio_encoder.to_string(),
-            sample_rate: effective_sample_rate,
-            channel_layout: crate::types::ChannelLayout::stereo(),
-            sample_format,
-            bit_rate: Some(audio_bitrate),
-            time_base: crate::types::TimeBase::new(1, effective_sample_rate),
-            global_header: out_ctx.requires_global_header(),
-        })?;
-
-        audio_filter_str = Some(format!(
-            "aformat=sample_fmts={}:sample_rates={}:channel_layouts=stereo,asetnsamples=n={}:p=0",
-            sample_format.name(),
-            effective_sample_rate,
-            enc.frame_size().max(1024),
-        ));
-        audio_filter_tb = stream_tb;
-
-        out_ctx.add_stream_from_encoder(&enc)?;
-        audio_decoder = Some(dec);
-        audio_encoder_ctx = Some(enc);
+    /// After the header is written: the muxer may have changed the stream's time base.
+    fn start(&mut self, out_ctx: &OutputContext) {
+        self.out_tb = unsafe {
+            ffi::kff_stream_time_base(
+                *ffi::kff_fmt_streams(out_ctx.as_ptr()).add(self.out_idx as usize),
+            )
+        };
     }
 
-    out_ctx.write_header()?;
-
-    let mut packet = Packet::new()?;
-    let mut frame = Frame::new()?;
-    let mut filtered_frame = Frame::new()?;
-    let mut out_packet = Packet::new()?;
-    let mut packets_written = 0u64;
-    let start_time = std::time::Instant::now();
-
-    // Track first PTS per stream so we can rebase to zero.
-    // Broadcast streams carry wall-clock PTS that inflate duration and desync A/V.
-    let mut video_pts_offset: Option<i64> = None;
-    let mut audio_pts_offset: Option<i64> = None;
-
-    // Drain frames captured during sample-rate pre-roll into filter+encoder.
-    if let Some(enc) = audio_encoder_ctx.as_mut() {
-        let audio_out_idx = if video_idx.is_some() { 1 } else { 0 };
-        while let Some(mut buf_frame) = buffered_audio_frames.pop_front() {
-            let pts = buf_frame.pts();
-            let offset = *audio_pts_offset.get_or_insert(pts);
-            buf_frame.set_pts(pts - offset);
-            if let Some(ref fs) = audio_filter_str
-                && crate::audio::AudioGraphState::needs_rebuild(&audio_filter_state, &buf_frame)
-            {
-                if let Some(ref mut af) = audio_filter {
-                    af.push_eof()?;
-                    while af.pull_frame(&mut filtered_frame)? {
-                        enc.send_frame(&filtered_frame)?;
-                        while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                            unsafe {
-                                (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                            }
-                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                            packets_written += 1;
-                        }
-                        filtered_frame.unref();
-                    }
-                }
-                crate::audio::AudioGraphState::rebuild_filter_graph(
-                    &mut audio_filter,
-                    &mut audio_filter_state,
-                    &buf_frame,
-                    audio_filter_tb,
-                    fs,
-                )?;
-            }
-            if let Some(ref mut af) = audio_filter {
-                af.push_frame(&mut buf_frame)?;
-                while af.pull_frame(&mut filtered_frame)? {
-                    enc.send_frame(&filtered_frame)?;
-                    while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                        unsafe {
-                            (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                        }
-                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                        packets_written += 1;
-                    }
-                    filtered_frame.unref();
-                }
-            } else {
-                enc.send_frame(&buf_frame)?;
-                while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                    unsafe {
-                        (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                    }
-                    out_ctx.write_packet_interleaved(&mut out_packet)?;
-                    packets_written += 1;
-                }
-            }
-        }
+    fn decode(&mut self, packet: &Packet, out_ctx: &mut OutputContext) -> Result<()> {
+        self.dec.send_packet(packet)?;
+        self.encode_decoded(out_ctx)
     }
 
-    // Main read → decode → encode → write loop.
-    // Stream errors are caught so we can flush encoders and write the trailer,
-    // producing a playable partial file instead of a corrupt one.
-    let read_error = 'read_loop: {
-        loop {
-            if let Some(buffered) = buffered_packets.pop_front() {
-                packet = buffered;
-            } else {
-                match in_ctx.read_packet(&mut packet) {
-                    Ok(true) => {}
-                    Ok(false) => break 'read_loop None, // EOF
-                    Err(e) => {
-                        if packets_written > 0 {
-                            // Stream died after writing data — break out to flush/trailer
-                            break 'read_loop Some(e);
-                        }
-                        // No data captured — nothing to salvage
-                        return Err(e);
-                    }
-                }
-            }
-
-            if let Err(e) = crate::progress::check_cancel(run) {
-                break 'read_loop Some(e);
-            }
-
-            if let Some(max_dur) = max_duration_secs
-                && start_time.elapsed().as_secs_f64() >= max_dur
-            {
-                break;
-            }
-
-            let pkt_stream = packet.stream_index();
-
-            if let Some(v_idx) = video_idx
-                && pkt_stream == v_idx as i32
-                && let (Some(dec), Some(enc)) = (&mut video_decoder, &mut video_encoder_ctx)
-            {
-                dec.send_packet(&packet)?;
-                loop {
-                    match dec.receive_frame(&mut frame)? {
-                        DecodeResult::Frame => {
-                            let pts = frame.pts();
-                            let offset = *video_pts_offset.get_or_insert(pts);
-                            frame.set_pts(pts - offset);
-                            enc.send_frame(&frame)?;
-                            while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                                unsafe {
-                                    (*out_packet.as_mut_ptr()).stream_index = 0;
-                                }
-                                out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                packets_written += 1;
-                            }
-                        }
-                        DecodeResult::NeedsInput | DecodeResult::Eof => break,
-                    }
-                }
-            }
-
-            if let Some(a_idx) = audio_idx
-                && pkt_stream == a_idx as i32
-            {
-                let audio_out_idx = if video_idx.is_some() { 1 } else { 0 };
-                if let (Some(dec), Some(enc)) = (&mut audio_decoder, &mut audio_encoder_ctx) {
-                    dec.send_packet(&packet)?;
-                    loop {
-                        match dec.receive_frame(&mut frame)? {
-                            DecodeResult::Frame => {
-                                let pts = frame.pts();
-                                let offset = *audio_pts_offset.get_or_insert(pts);
-                                frame.set_pts(pts - offset);
-                                // Rebuild audio filter if frame properties changed
-                                if let Some(ref fs) = audio_filter_str
-                                    && crate::audio::AudioGraphState::needs_rebuild(
-                                        &audio_filter_state,
-                                        &frame,
-                                    )
-                                {
-                                    if let Some(ref mut af) = audio_filter {
-                                        af.push_eof()?;
-                                        while af.pull_frame(&mut filtered_frame)? {
-                                            enc.send_frame(&filtered_frame)?;
-                                            while let EncodeResult::Packet =
-                                                enc.receive_packet(&mut out_packet)?
-                                            {
-                                                unsafe {
-                                                    (*out_packet.as_mut_ptr()).stream_index =
-                                                        audio_out_idx;
-                                                }
-                                                out_ctx
-                                                    .write_packet_interleaved(&mut out_packet)?;
-                                                packets_written += 1;
-                                            }
-                                            filtered_frame.unref();
-                                        }
-                                    }
-                                    crate::audio::AudioGraphState::rebuild_filter_graph(
-                                        &mut audio_filter,
-                                        &mut audio_filter_state,
-                                        &frame,
-                                        audio_filter_tb,
-                                        fs,
-                                    )?;
-                                }
-                                if let Some(ref mut af) = audio_filter {
-                                    af.push_frame(&mut frame)?;
-                                    while af.pull_frame(&mut filtered_frame)? {
-                                        enc.send_frame(&filtered_frame)?;
-                                        while let EncodeResult::Packet =
-                                            enc.receive_packet(&mut out_packet)?
-                                        {
-                                            unsafe {
-                                                (*out_packet.as_mut_ptr()).stream_index =
-                                                    audio_out_idx;
-                                            }
-                                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                            packets_written += 1;
-                                        }
-                                        filtered_frame.unref();
-                                    }
-                                } else {
-                                    enc.send_frame(&frame)?;
-                                    while let EncodeResult::Packet =
-                                        enc.receive_packet(&mut out_packet)?
-                                    {
-                                        unsafe {
-                                            (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                                        }
-                                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                        packets_written += 1;
-                                    }
-                                }
-                            }
-                            DecodeResult::NeedsInput | DecodeResult::Eof => break,
-                        }
-                    }
-                }
-            }
-        } // end loop
-        None // normal completion
-    }; // end 'read_loop block
-
-    // Flush and finalize — best-effort when stream died mid-recording.
-    // We must write the trailer to produce a playable MP4 (moov atom).
-    let flush_result: Result<()> = (|| {
-        // Flush video
-        if let (Some(dec), Some(enc)) = (&mut video_decoder, &mut video_encoder_ctx) {
-            dec.send_eof()?;
-            loop {
-                match dec.receive_frame(&mut frame)? {
-                    DecodeResult::Frame => {
-                        let pts = frame.pts();
-                        let offset = *video_pts_offset.get_or_insert(pts);
-                        frame.set_pts(pts - offset);
-                        enc.send_frame(&frame)?;
-                        while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                            unsafe {
-                                (*out_packet.as_mut_ptr()).stream_index = 0;
-                            }
-                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                            packets_written += 1;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            enc.send_eof()?;
-            while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                unsafe {
-                    (*out_packet.as_mut_ptr()).stream_index = 0;
-                }
-                out_ctx.write_packet_interleaved(&mut out_packet)?;
-                packets_written += 1;
-            }
+    fn encode_decoded(&mut self, out_ctx: &mut OutputContext) -> Result<()> {
+        while let DecodeResult::Frame = self.dec.receive_frame(&mut self.frame)? {
+            self.enc.send_frame(&self.frame)?;
+            self.write_encoded(out_ctx)?;
         }
-
-        // Flush audio
-        if let (Some(dec), Some(enc)) = (&mut audio_decoder, &mut audio_encoder_ctx) {
-            let audio_out_idx = if video_idx.is_some() { 1 } else { 0 };
-            dec.send_eof()?;
-            loop {
-                match dec.receive_frame(&mut frame)? {
-                    DecodeResult::Frame => {
-                        let pts = frame.pts();
-                        let offset = *audio_pts_offset.get_or_insert(pts);
-                        frame.set_pts(pts - offset);
-                        if let Some(ref fs) = audio_filter_str {
-                            if crate::audio::AudioGraphState::needs_rebuild(
-                                &audio_filter_state,
-                                &frame,
-                            ) {
-                                if let Some(ref mut af) = audio_filter {
-                                    af.push_eof()?;
-                                    while af.pull_frame(&mut filtered_frame)? {
-                                        enc.send_frame(&filtered_frame)?;
-                                        while let EncodeResult::Packet =
-                                            enc.receive_packet(&mut out_packet)?
-                                        {
-                                            unsafe {
-                                                (*out_packet.as_mut_ptr()).stream_index =
-                                                    audio_out_idx;
-                                            }
-                                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                            packets_written += 1;
-                                        }
-                                        filtered_frame.unref();
-                                    }
-                                }
-                                crate::audio::AudioGraphState::rebuild_filter_graph(
-                                    &mut audio_filter,
-                                    &mut audio_filter_state,
-                                    &frame,
-                                    audio_filter_tb,
-                                    fs,
-                                )?;
-                            }
-                        }
-                        if let Some(ref mut af) = audio_filter {
-                            af.push_frame(&mut frame)?;
-                            while af.pull_frame(&mut filtered_frame)? {
-                                enc.send_frame(&filtered_frame)?;
-                                while let EncodeResult::Packet =
-                                    enc.receive_packet(&mut out_packet)?
-                                {
-                                    unsafe {
-                                        (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                                    }
-                                    out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                    packets_written += 1;
-                                }
-                                filtered_frame.unref();
-                            }
-                        } else {
-                            enc.send_frame(&frame)?;
-                            while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                                unsafe {
-                                    (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                                }
-                                out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                packets_written += 1;
-                            }
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            if let Some(ref mut af) = audio_filter {
-                af.push_eof()?;
-                while af.pull_frame(&mut filtered_frame)? {
-                    enc.send_frame(&filtered_frame)?;
-                    while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                        unsafe {
-                            (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                        }
-                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                        packets_written += 1;
-                    }
-                    filtered_frame.unref();
-                }
-            }
-            enc.send_eof()?;
-            while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                unsafe {
-                    (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                }
-                out_ctx.write_packet_interleaved(&mut out_packet)?;
-                packets_written += 1;
-            }
-        }
-
-        out_ctx.write_trailer()?;
         Ok(())
-    })();
+    }
 
-    // If stream died but we successfully flushed and wrote the trailer,
-    // return the partial result as Ok so the caller can use the segment.
-    // If both the stream AND the flush failed, return the original read error.
-    match (read_error, flush_result) {
-        (None, Ok(())) => Ok(RecordResult {
-            packets_written,
-            duration_recorded_secs: start_time.elapsed().as_secs_f64(),
-        }),
-        (Some(_), Ok(())) => Ok(RecordResult {
-            packets_written,
-            duration_recorded_secs: start_time.elapsed().as_secs_f64(),
-        }),
-        (Some(read_err), Err(_)) => Err(read_err),
-        (None, Err(flush_err)) => Err(flush_err),
+    fn write_encoded(&mut self, out_ctx: &mut OutputContext) -> Result<()> {
+        while let EncodeResult::Packet = self.enc.receive_packet(&mut self.packet)? {
+            unsafe {
+                let packet = self.packet.as_mut_ptr();
+                (*packet).stream_index = self.out_idx;
+                ffi::av_packet_rescale_ts(packet, self.enc.time_base(), self.out_tb);
+            }
+            out_ctx.write_packet_interleaved(&mut self.packet)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out_ctx: &mut OutputContext) -> Result<()> {
+        self.dec.send_eof()?;
+        self.encode_decoded(out_ctx)?;
+        self.enc.send_eof()?;
+        self.write_encoded(out_ctx)
     }
 }
 
@@ -665,11 +444,6 @@ pub fn record_stream(
 }
 
 /// Transcode a recorded TS file to MKV with optional hardware acceleration.
-///
-/// Replaces the three-way branch in iptv/recording.rs (VAAPI, NVENC, software).
-// Deep video+audio transcode pipeline — collapsing the outer `if let` chains
-// here would need a risky reflow of every match arm body.
-#[allow(clippy::collapsible_if)]
 pub fn transcode_to_file(
     input: &Path,
     output: &Path,
@@ -680,391 +454,21 @@ pub fn transcode_to_file(
 ) -> Result<()> {
     let mut in_ctx = InputContext::open_path(input)?;
     in_ctx.find_stream_info()?;
-
-    let video_idx = in_ctx.find_best_stream(MediaType::Video);
-    let audio_idx = in_ctx.find_best_stream(MediaType::Audio);
-
-    let output_str = output.to_str().ok_or_else(|| {
-        crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "output path not valid UTF-8")
-    })?;
-    let mut out_ctx = OutputContext::create(output_str)?;
-
-    // Set up video
-    let mut video_decoder = None;
-    let mut video_encoder_ctx = None;
-    if let Some(v_idx) = video_idx {
-        let stream = in_ctx.stream(v_idx).unwrap();
-        let dec = stream.decoder()?;
-        let enc = Encoder::video(VideoEncoderConfig {
-            codec_name: video_encoder.to_string(),
-            width: dec.width(),
-            height: dec.height(),
-            pixel_format: dec.pixel_format(),
-            time_base: stream.time_base_native(),
-            bit_rate: None,
-            gop_size: None,
-            global_header: out_ctx.requires_global_header(),
-            quality: None,
-            hw_frames_ctx: None,
-            sample_aspect_ratio: None,
-            frame_rate: crate::codec::encoder::output_frame_rate(stream.r_frame_rate(), false),
-            color: unsafe {
-                crate::filter::graph::VideoColorInfo::from_codec_parameters(
-                    stream.codec_parameters(),
-                )
-            },
-            options: Vec::new(),
-        })?;
-        out_ctx.add_stream_from_encoder(&enc)?;
-        video_decoder = Some(dec);
-        video_encoder_ctx = Some(enc);
-    }
-
-    // Set up audio with filter for frame size adaptation + stereo downmix.
-    // Audio filter is created lazily from the first decoded frame's actual properties.
-    let mut audio_decoder = None;
-    let mut audio_encoder_ctx = None;
-    let mut audio_filter: Option<crate::filter::graph::FilterGraph> = None;
-    let mut audio_filter_state: Option<crate::audio::AudioGraphState> = None;
-    let mut audio_filter_str: Option<String> = None;
-    let mut audio_filter_tb = ffi::AVRational { num: 0, den: 1 };
-    let mut buffered_audio_frames: VecDeque<Frame> = VecDeque::new();
-    let mut buffered_packets: VecDeque<Packet> = VecDeque::new();
-    if let Some(a_idx) = audio_idx {
-        let stream_tb = in_ctx.stream(a_idx).unwrap().time_base();
-        let mut dec = in_ctx.stream(a_idx).unwrap().decoder()?;
-        let effective_sample_rate = crate::audio::probe_audio_sample_rate(
-            &mut in_ctx,
-            a_idx,
-            &mut dec,
-            &mut buffered_packets,
-            &mut buffered_audio_frames,
-        )?;
-        let sample_format = crate::codec::encoder::default_audio_sample_format(audio_encoder)?;
-        let enc = Encoder::audio(AudioEncoderConfig {
-            codec_name: audio_encoder.to_string(),
-            sample_rate: effective_sample_rate,
-            channel_layout: crate::types::ChannelLayout::stereo(),
-            sample_format,
-            bit_rate: Some(audio_bitrate),
-            time_base: crate::types::TimeBase::new(1, effective_sample_rate),
-            global_header: out_ctx.requires_global_header(),
-        })?;
-
-        audio_filter_str = Some(format!(
-            "aformat=sample_fmts={}:sample_rates={}:channel_layouts=stereo,asetnsamples=n={}:p=0",
-            sample_format.name(),
-            effective_sample_rate,
-            enc.frame_size().max(1024),
-        ));
-        audio_filter_tb = stream_tb;
-
-        out_ctx.add_stream_from_encoder(&enc)?;
-        audio_decoder = Some(dec);
-        audio_encoder_ctx = Some(enc);
-    }
-
-    out_ctx.write_header()?;
-
+    let mut out_ctx = create_output(output)?;
+    let mut tracks = Tracks::open(
+        &mut in_ctx,
+        &mut out_ctx,
+        video_encoder,
+        audio_encoder,
+        audio_bitrate,
+    )?;
     let mut packet = Packet::new()?;
-    let mut frame = Frame::new()?;
-    let mut filtered_frame = Frame::new()?;
-    let mut out_packet = Packet::new()?;
-
-    // Track first PTS per stream so we can rebase to zero.
-    let mut video_pts_offset: Option<i64> = None;
-    let mut audio_pts_offset: Option<i64> = None;
-
-    // Drain frames captured during sample-rate pre-roll into filter+encoder.
-    if let Some(enc) = audio_encoder_ctx.as_mut() {
-        let audio_out_idx = if video_idx.is_some() { 1 } else { 0 };
-        while let Some(mut buf_frame) = buffered_audio_frames.pop_front() {
-            let pts = buf_frame.pts();
-            let offset = *audio_pts_offset.get_or_insert(pts);
-            buf_frame.set_pts(pts - offset);
-            if let Some(ref fs) = audio_filter_str
-                && crate::audio::AudioGraphState::needs_rebuild(&audio_filter_state, &buf_frame)
-            {
-                if let Some(ref mut af) = audio_filter {
-                    af.push_eof()?;
-                    while af.pull_frame(&mut filtered_frame)? {
-                        enc.send_frame(&filtered_frame)?;
-                        while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                            unsafe {
-                                (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                            }
-                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                        }
-                        filtered_frame.unref();
-                    }
-                }
-                crate::audio::AudioGraphState::rebuild_filter_graph(
-                    &mut audio_filter,
-                    &mut audio_filter_state,
-                    &buf_frame,
-                    audio_filter_tb,
-                    fs,
-                )?;
-            }
-            if let Some(ref mut af) = audio_filter {
-                af.push_frame(&mut buf_frame)?;
-                while af.pull_frame(&mut filtered_frame)? {
-                    enc.send_frame(&filtered_frame)?;
-                    while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                        unsafe {
-                            (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                        }
-                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                    }
-                    filtered_frame.unref();
-                }
-            } else {
-                enc.send_frame(&buf_frame)?;
-                while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                    unsafe {
-                        (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                    }
-                    out_ctx.write_packet_interleaved(&mut out_packet)?;
-                }
-            }
-        }
-    }
-
-    loop {
-        let have_packet = if let Some(buffered) = buffered_packets.pop_front() {
-            packet = buffered;
-            true
-        } else {
-            in_ctx.read_packet(&mut packet)?
-        };
-        if !have_packet {
-            break;
-        }
+    while tracks.next_packet(&mut in_ctx, &mut packet)? {
         crate::progress::check_cancel(run)?;
-        let pkt_stream = packet.stream_index();
-
-        if let Some(v_idx) = video_idx {
-            if pkt_stream == v_idx as i32 {
-                if let (Some(dec), Some(enc)) = (&mut video_decoder, &mut video_encoder_ctx) {
-                    dec.send_packet(&packet)?;
-                    loop {
-                        match dec.receive_frame(&mut frame)? {
-                            DecodeResult::Frame => {
-                                let pts = frame.pts();
-                                let offset = *video_pts_offset.get_or_insert(pts);
-                                frame.set_pts(pts - offset);
-                                enc.send_frame(&frame)?;
-                                while let EncodeResult::Packet =
-                                    enc.receive_packet(&mut out_packet)?
-                                {
-                                    unsafe {
-                                        (*out_packet.as_mut_ptr()).stream_index = 0;
-                                    }
-                                    out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                }
-                            }
-                            DecodeResult::NeedsInput => break,
-                            DecodeResult::Eof => break,
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(a_idx) = audio_idx {
-            if pkt_stream == a_idx as i32 {
-                let audio_out_idx = if video_idx.is_some() { 1 } else { 0 };
-                if let (Some(dec), Some(enc)) = (&mut audio_decoder, &mut audio_encoder_ctx) {
-                    dec.send_packet(&packet)?;
-                    loop {
-                        match dec.receive_frame(&mut frame)? {
-                            DecodeResult::Frame => {
-                                let pts = frame.pts();
-                                let offset = *audio_pts_offset.get_or_insert(pts);
-                                frame.set_pts(pts - offset);
-                                // Rebuild audio filter if frame properties changed
-                                if let Some(ref fs) = audio_filter_str {
-                                    if crate::audio::AudioGraphState::needs_rebuild(
-                                        &audio_filter_state,
-                                        &frame,
-                                    ) {
-                                        if let Some(ref mut af) = audio_filter {
-                                            af.push_eof()?;
-                                            while af.pull_frame(&mut filtered_frame)? {
-                                                enc.send_frame(&filtered_frame)?;
-                                                while let EncodeResult::Packet =
-                                                    enc.receive_packet(&mut out_packet)?
-                                                {
-                                                    unsafe {
-                                                        (*out_packet.as_mut_ptr()).stream_index =
-                                                            audio_out_idx;
-                                                    }
-                                                    out_ctx.write_packet_interleaved(
-                                                        &mut out_packet,
-                                                    )?;
-                                                }
-                                                filtered_frame.unref();
-                                            }
-                                        }
-                                        crate::audio::AudioGraphState::rebuild_filter_graph(
-                                            &mut audio_filter,
-                                            &mut audio_filter_state,
-                                            &frame,
-                                            audio_filter_tb,
-                                            fs,
-                                        )?;
-                                    }
-                                }
-                                if let Some(ref mut af) = audio_filter {
-                                    af.push_frame(&mut frame)?;
-                                    while af.pull_frame(&mut filtered_frame)? {
-                                        enc.send_frame(&filtered_frame)?;
-                                        while let EncodeResult::Packet =
-                                            enc.receive_packet(&mut out_packet)?
-                                        {
-                                            unsafe {
-                                                (*out_packet.as_mut_ptr()).stream_index =
-                                                    audio_out_idx;
-                                            }
-                                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                        }
-                                        filtered_frame.unref();
-                                    }
-                                } else {
-                                    enc.send_frame(&frame)?;
-                                    while let EncodeResult::Packet =
-                                        enc.receive_packet(&mut out_packet)?
-                                    {
-                                        unsafe {
-                                            (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                                        }
-                                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                    }
-                                }
-                            }
-                            DecodeResult::NeedsInput => break,
-                            DecodeResult::Eof => break,
-                        }
-                    }
-                }
-            }
-        }
+        tracks.transcode(&packet, &mut out_ctx)?;
     }
-
-    // Flush
-    if let (Some(dec), Some(enc)) = (&mut video_decoder, &mut video_encoder_ctx) {
-        dec.send_eof()?;
-        loop {
-            match dec.receive_frame(&mut frame)? {
-                DecodeResult::Frame => {
-                    let pts = frame.pts();
-                    let offset = *video_pts_offset.get_or_insert(pts);
-                    frame.set_pts(pts - offset);
-                    enc.send_frame(&frame)?;
-                    while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                        unsafe {
-                            (*out_packet.as_mut_ptr()).stream_index = 0;
-                        }
-                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                    }
-                }
-                _ => break,
-            }
-        }
-        enc.send_eof()?;
-        while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-            unsafe {
-                (*out_packet.as_mut_ptr()).stream_index = 0;
-            }
-            out_ctx.write_packet_interleaved(&mut out_packet)?;
-        }
-    }
-
-    if let (Some(dec), Some(enc)) = (&mut audio_decoder, &mut audio_encoder_ctx) {
-        let audio_out_idx = if video_idx.is_some() { 1 } else { 0 };
-        dec.send_eof()?;
-        loop {
-            match dec.receive_frame(&mut frame)? {
-                DecodeResult::Frame => {
-                    let pts = frame.pts();
-                    let offset = *audio_pts_offset.get_or_insert(pts);
-                    frame.set_pts(pts - offset);
-                    if let Some(ref fs) = audio_filter_str {
-                        if crate::audio::AudioGraphState::needs_rebuild(&audio_filter_state, &frame)
-                        {
-                            if let Some(ref mut af) = audio_filter {
-                                af.push_eof()?;
-                                while af.pull_frame(&mut filtered_frame)? {
-                                    enc.send_frame(&filtered_frame)?;
-                                    while let EncodeResult::Packet =
-                                        enc.receive_packet(&mut out_packet)?
-                                    {
-                                        unsafe {
-                                            (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                                        }
-                                        out_ctx.write_packet_interleaved(&mut out_packet)?;
-                                    }
-                                    filtered_frame.unref();
-                                }
-                            }
-                            crate::audio::AudioGraphState::rebuild_filter_graph(
-                                &mut audio_filter,
-                                &mut audio_filter_state,
-                                &frame,
-                                audio_filter_tb,
-                                fs,
-                            )?;
-                        }
-                    }
-                    if let Some(ref mut af) = audio_filter {
-                        af.push_frame(&mut frame)?;
-                        while af.pull_frame(&mut filtered_frame)? {
-                            enc.send_frame(&filtered_frame)?;
-                            while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                                unsafe {
-                                    (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                                }
-                                out_ctx.write_packet_interleaved(&mut out_packet)?;
-                            }
-                            filtered_frame.unref();
-                        }
-                    } else {
-                        enc.send_frame(&frame)?;
-                        while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                            unsafe {
-                                (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                            }
-                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-        if let Some(ref mut af) = audio_filter {
-            af.push_eof()?;
-            while af.pull_frame(&mut filtered_frame)? {
-                enc.send_frame(&filtered_frame)?;
-                while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-                    unsafe {
-                        (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-                    }
-                    out_ctx.write_packet_interleaved(&mut out_packet)?;
-                }
-                filtered_frame.unref();
-            }
-        }
-        enc.send_eof()?;
-        while let EncodeResult::Packet = enc.receive_packet(&mut out_packet)? {
-            unsafe {
-                (*out_packet.as_mut_ptr()).stream_index = audio_out_idx;
-            }
-            out_ctx.write_packet_interleaved(&mut out_packet)?;
-        }
-    }
-
-    out_ctx.write_trailer()?;
-    Ok(())
+    tracks.finish(&mut out_ctx)?;
+    out_ctx.write_trailer()
 }
 
 #[cfg(test)]

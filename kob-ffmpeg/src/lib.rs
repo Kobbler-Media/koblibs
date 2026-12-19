@@ -40,9 +40,11 @@ pub mod scale;
 
 // Internal helpers shared across modules (capture scheduling, etc.)
 pub(crate) mod fps_grid;
+pub(crate) mod timeline;
 
 // High-level operations
 pub mod audio;
+pub(crate) mod audio_track;
 pub mod chromaprint;
 pub mod detect;
 pub mod dovi;

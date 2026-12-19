@@ -567,6 +567,8 @@ pub fn split_audio_segment(
     let mut out_ctx = OutputContext::create(output_str)?;
     out_ctx.add_stream_from_encoder(&encoder)?;
     out_ctx.write_header()?;
+    let out_tb = unsafe { ffi::kff_stream_time_base(*ffi::kff_fmt_streams(out_ctx.as_ptr())) };
+    let writer = EncodedAudioWriter::new(0, encoder.time_base(), out_tb);
 
     let mut packet = Packet::new()?;
     let mut frame = Frame::new()?;
@@ -591,13 +593,7 @@ pub fn split_audio_segment(
         if needs_rebuild {
             if let Some(f) = audio_filter {
                 f.push_eof()?;
-                while f.pull_frame(filtered_frame)? {
-                    encoder.send_frame(filtered_frame)?;
-                    while let EncodeResult::Packet = encoder.receive_packet(out_packet)? {
-                        out_ctx.write_packet_interleaved(out_packet)?;
-                    }
-                    filtered_frame.unref();
-                }
+                writer.encode_filtered(encoder, f, filtered_frame, out_ctx, out_packet)?;
             }
             let state = unsafe { AudioGraphState::from_frame(frame) };
             let params = crate::filter::graph::AudioFilterParams {
@@ -645,18 +641,15 @@ pub fn split_audio_segment(
                         &mut out_ctx,
                         &mut out_packet,
                     )?;
-                    audio_filter.as_mut().unwrap().push_frame(&mut frame)?;
-                    while audio_filter
-                        .as_mut()
-                        .unwrap()
-                        .pull_frame(&mut filtered_frame)?
-                    {
-                        encoder.send_frame(&filtered_frame)?;
-                        while let EncodeResult::Packet = encoder.receive_packet(&mut out_packet)? {
-                            out_ctx.write_packet_interleaved(&mut out_packet)?;
-                        }
-                        filtered_frame.unref();
-                    }
+                    let filter = audio_filter.as_mut().unwrap();
+                    filter.push_frame(&mut frame)?;
+                    writer.encode_filtered(
+                        &mut encoder,
+                        filter,
+                        &mut filtered_frame,
+                        &mut out_ctx,
+                        &mut out_packet,
+                    )?;
                 }
                 DecodeResult::NeedsInput => break,
                 DecodeResult::Eof => break,
@@ -667,18 +660,16 @@ pub fn split_audio_segment(
     // Flush filter + encoder
     if let Some(ref mut f) = audio_filter {
         f.push_eof()?;
-        while f.pull_frame(&mut filtered_frame)? {
-            encoder.send_frame(&filtered_frame)?;
-            while let EncodeResult::Packet = encoder.receive_packet(&mut out_packet)? {
-                out_ctx.write_packet_interleaved(&mut out_packet)?;
-            }
-            filtered_frame.unref();
-        }
+        writer.encode_filtered(
+            &mut encoder,
+            f,
+            &mut filtered_frame,
+            &mut out_ctx,
+            &mut out_packet,
+        )?;
     }
     encoder.send_eof()?;
-    while let EncodeResult::Packet = encoder.receive_packet(&mut out_packet)? {
-        out_ctx.write_packet_interleaved(&mut out_packet)?;
-    }
+    writer.drain(&mut encoder, &mut out_ctx, &mut out_packet)?;
 
     out_ctx.write_trailer()?;
     Ok(())
