@@ -84,7 +84,7 @@ async fn article(reply: &[u8], expected: BodyExpectation) {
         let mut connection = Connection::connect(&endpoint).await.ok()?;
         connection.send_body("a@fuzz").ok()?;
         connection.flush().await.ok()?;
-        let body = connection.read_body_with(None, expected, || {}).await;
+        let body = connection.read_body_with(None, None, expected, || {}).await;
         drop(connection);
         body.ok()
     };
