@@ -1,10 +1,12 @@
 //! Subtitle extraction from containers.
 //!
-//! Replaces: `ffmpeg -i file -map 0:<idx> -c:s copy output.srt`
+//! Copies compatible tracks and converts MP4 timed text when extracting SubRip.
 
 use std::path::Path;
 
-use crate::format::input::{InputContext, MediaType};
+use crate::bsf::BitstreamFilter;
+use crate::codec::params::CodecParameters;
+use crate::format::input::{InputContext, MediaType, Stream};
 use crate::format::output::OutputContext;
 use crate::packet::Packet;
 use crate::{Result, ff_check, ffi};
@@ -55,6 +57,70 @@ pub fn list_subtitle_tracks(path: &Path) -> Result<Vec<SubtitleTrack>> {
     Ok(tracks)
 }
 
+struct SubtitleOutput {
+    input_index: i32,
+    output_index: i32,
+    time_base: ffi::AVRational,
+    context: OutputContext,
+    filter: Option<BitstreamFilter>,
+}
+
+impl SubtitleOutput {
+    fn new(stream: &Stream<'_>, output: &Path) -> Result<Self> {
+        let output_str = output.to_str().ok_or_else(|| {
+            crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "output path not valid UTF-8")
+        })?;
+        let time_base = stream.time_base();
+        let params = stream.codec_parameters();
+        let mov_text_to_srt = unsafe { (*params).codec_id == ffi::AV_CODEC_ID_MOV_TEXT }
+            && output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"));
+        let mut context = OutputContext::create(output_str)?;
+        let (output_index, filter) = if mov_text_to_srt {
+            // mov2textsub removes the MP4 sample framing but leaves the codec ID as mov_text.
+            // The SRT muxer needs an explicit SubRip stream.
+            let filter = unsafe { BitstreamFilter::new("mov2textsub", params, time_base)? };
+            let mut subrip = CodecParameters::new()?;
+            let index = unsafe {
+                (*subrip.as_mut_ptr()).codec_type = ffi::AVMEDIA_TYPE_SUBTITLE;
+                (*subrip.as_mut_ptr()).codec_id = ffi::AV_CODEC_ID_SUBRIP;
+                context.add_stream_from_params(subrip.as_ptr())?
+            };
+            (index, Some(filter))
+        } else {
+            (context.add_stream_copy(stream)?, None)
+        };
+        context.write_header()?;
+
+        Ok(Self {
+            input_index: stream.index(),
+            output_index,
+            time_base,
+            context,
+            filter,
+        })
+    }
+
+    fn write(&mut self, input: &Packet) -> Result<()> {
+        let mut packet = Packet::new()?;
+        unsafe {
+            ff_check!(
+                ffi::av_packet_ref(packet.as_mut_ptr(), input.as_ptr()),
+                "referencing subtitle packet"
+            )?;
+        }
+        if let Some(filter) = &mut self.filter {
+            filter.filter_packet(&mut packet)?;
+            if packet.data().is_empty() {
+                return Ok(());
+            }
+        }
+        self.context
+            .write_packet_rescaled(&mut packet, self.output_index, self.time_base)
+    }
+}
+
 /// Extract a single subtitle stream to a file.
 pub fn extract_subtitle(
     input: &Path,
@@ -62,34 +128,7 @@ pub fn extract_subtitle(
     output: &Path,
     run: Option<&crate::progress::RunContext>,
 ) -> Result<()> {
-    let mut in_ctx = InputContext::open_path(input)?;
-    in_ctx.find_stream_info()?;
-
-    let stream = in_ctx.stream(stream_index as u32).ok_or_else(|| {
-        crate::error::FfmpegError::new(
-            ffi::AVERROR_STREAM_NOT_FOUND,
-            format!("stream {stream_index} not found"),
-        )
-    })?;
-
-    let output_str = output.to_str().ok_or_else(|| {
-        crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "output path not valid UTF-8")
-    })?;
-
-    let mut out_ctx = OutputContext::create(output_str)?;
-    let out_stream_idx = out_ctx.add_stream_copy(&stream)?;
-    out_ctx.write_header()?;
-
-    let mut packet = Packet::new()?;
-    while in_ctx.read_packet(&mut packet)? {
-        crate::progress::check_cancel(run)?;
-        if packet.stream_index() == stream_index {
-            let in_tb = in_ctx.stream(stream_index as u32).unwrap().time_base();
-            out_ctx.write_packet_rescaled(&mut packet, out_stream_idx, in_tb)?;
-        }
-    }
-
-    out_ctx.write_trailer()?;
+    extract_subtitles_batch(input, &[(stream_index, output)], run)?;
     Ok(())
 }
 
@@ -98,54 +137,35 @@ pub fn extract_subtitle(
 /// Returns the number of files written.
 pub fn extract_subtitles_batch(
     input: &Path,
-    extractions: &[(i32, &Path)], // (stream_index, output_path)
+    extractions: &[(i32, &Path)],
     run: Option<&crate::progress::RunContext>,
 ) -> Result<usize> {
     let mut in_ctx = InputContext::open_path(input)?;
     in_ctx.find_stream_info()?;
 
-    let mut outputs: Vec<(i32, i32, OutputContext)> = Vec::new(); // (in_idx, out_idx, ctx)
-
-    for (stream_idx, output_path) in extractions {
-        let stream = in_ctx.stream(*stream_idx as u32).ok_or_else(|| {
+    let mut outputs = Vec::with_capacity(extractions.len());
+    for &(stream_index, output) in extractions {
+        let stream = in_ctx.stream(stream_index as u32).ok_or_else(|| {
             crate::error::FfmpegError::new(
                 ffi::AVERROR_STREAM_NOT_FOUND,
-                format!("stream {} not found", stream_idx),
+                format!("stream {stream_index} not found"),
             )
         })?;
-
-        let output_str = output_path.to_str().ok_or_else(|| {
-            crate::error::FfmpegError::new(ffi::AVERROR_EINVAL, "output path not valid UTF-8")
-        })?;
-
-        let mut out_ctx = OutputContext::create(output_str)?;
-        let out_stream_idx = out_ctx.add_stream_copy(&stream)?;
-        out_ctx.write_header()?;
-        outputs.push((*stream_idx, out_stream_idx, out_ctx));
+        outputs.push(SubtitleOutput::new(&stream, output)?);
     }
 
     let mut packet = Packet::new()?;
     while in_ctx.read_packet(&mut packet)? {
         crate::progress::check_cancel(run)?;
-        let pkt_idx = packet.stream_index();
-        for (in_idx, out_idx, out_ctx) in &mut outputs {
-            if pkt_idx == *in_idx {
-                // Clone packet for each output (write_packet_interleaved may consume it)
-                let mut clone_pkt = Packet::new()?;
-                unsafe {
-                    ff_check!(
-                        ffi::av_packet_ref(clone_pkt.as_mut_ptr(), packet.as_ptr()),
-                        "referencing subtitle packet"
-                    )?;
-                }
-                let in_tb = in_ctx.stream(pkt_idx as u32).unwrap().time_base();
-                out_ctx.write_packet_rescaled(&mut clone_pkt, *out_idx, in_tb)?;
+        for output in &mut outputs {
+            if packet.stream_index() == output.input_index {
+                output.write(&packet)?;
             }
         }
     }
 
-    for (_, _, mut out_ctx) in outputs {
-        out_ctx.write_trailer()?;
+    for mut output in outputs {
+        output.context.write_trailer()?;
     }
 
     Ok(extractions.len())

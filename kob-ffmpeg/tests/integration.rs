@@ -409,6 +409,26 @@ fn test_extract_subtitle() {
     );
 }
 
+#[test]
+fn extract_mov_text_to_subrip_preserves_cue_timing() {
+    let input = fixtures::mov_text_mp4();
+    let tracks = kob_ffmpeg::subtitles::list_subtitle_tracks(&input).unwrap();
+    let track = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("eng"))
+        .unwrap();
+    assert_eq!(track.codec, "mov_text");
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("english.srt");
+    kob_ffmpeg::subtitles::extract_subtitle(&input, track.stream_index, &output, None).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(output).unwrap().trim_end(),
+        "1\n00:00:00,250 --> 00:00:01,000\nHello, world!\n\n2\n00:00:01,500 --> 00:00:02,250\nSecond line"
+    );
+}
+
 // --- Thumbnail tests ---
 
 #[test]
@@ -940,6 +960,45 @@ fn test_extract_subtitles_batch() {
     for (_, path) in &extractions {
         assert!(path.exists());
     }
+}
+
+#[test]
+fn extract_mov_text_batch_keeps_tracks_separate() {
+    let input = fixtures::mov_text_mp4();
+    let tracks = kob_ffmpeg::subtitles::list_subtitle_tracks(&input).unwrap();
+    let english = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("eng"))
+        .unwrap();
+    let french = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("fra"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("english.srt");
+    let second = dir.path().join("french.srt");
+
+    assert_eq!(
+        kob_ffmpeg::subtitles::extract_subtitles_batch(
+            &input,
+            &[
+                (english.stream_index, &first),
+                (french.stream_index, &second)
+            ],
+            None
+        )
+        .unwrap(),
+        2
+    );
+    assert!(
+        std::fs::read_to_string(first)
+            .unwrap()
+            .contains("Hello, world!")
+    );
+    assert_eq!(
+        std::fs::read_to_string(second).unwrap().trim_end(),
+        "1\n00:00:00,500 --> 00:00:01,750\nBonjour, café !"
+    );
 }
 
 #[test]

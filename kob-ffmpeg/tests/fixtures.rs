@@ -263,6 +263,40 @@ pub fn rich_mkv() -> PathBuf {
         .clone()
 }
 
+pub fn mov_text_mp4() -> PathBuf {
+    static MOV_TEXT_MP4: OnceLock<PathBuf> = OnceLock::new();
+    MOV_TEXT_MP4
+        .get_or_init(|| {
+            let dir = fixture_dir();
+            let path = dir.join("mov_text.mp4");
+            let first = dir.join("mov_text_eng.srt");
+            let second = dir.join("mov_text_fra.srt");
+            std::fs::write(
+                &first,
+                "1\n00:00:00,250 --> 00:00:01,000\nHello, world!\n\n2\n00:00:01,500 --> 00:00:02,250\nSecond line\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &second,
+                "1\n00:00:00,500 --> 00:00:01,750\nBonjour, café !\n",
+            )
+            .unwrap();
+
+            run_ffmpeg(
+                &[
+                    "-f", "lavfi", "-i", "color=size=32x32:rate=4:duration=3",
+                    "-i", first.to_str().unwrap(), "-i", second.to_str().unwrap(),
+                    "-map", "0:v", "-map", "1:s", "-map", "2:s",
+                    "-c:v", "libx264", "-c:s", "mov_text",
+                    "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=fra",
+                ],
+                &path,
+            );
+            path
+        })
+        .clone()
+}
+
 /// MP3 with ~1s silence gap: 0.5s tone + 1s silence + 0.5s tone.
 pub fn audio_with_silence() -> PathBuf {
     AUDIO_SILENCE
