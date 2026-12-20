@@ -9,27 +9,37 @@
 		error = '',
 		forId,
 		stack = false,
+		inline = false,
+		showKey = advanced.on,
+		badge,
 		children
 	}: {
 		label: string;
 		help?: string;
-		/** Config key: anchors ?find= and is shown in the Advanced view. */
+		/** Config key: anchors ?find= links. */
 		field?: string;
+		/** Print the config key under the help; by default only in the Advanced view. */
+		showKey?: boolean;
 		error?: string;
 		forId?: string;
 		/** Put the control under the text (wide inputs, lists). */
 		stack?: boolean;
+		/** Keep the control beside the label on phones too (short controls). */
+		inline?: boolean;
+		/** Small marker after the label, such as "Needs a restart". */
+		badge?: Snippet;
 		children?: Snippet;
 	} = $props();
 </script>
 
-<div class="row" class:stack data-field={field}>
+<div class="row" class:stack class:inline data-field={field}>
 	<div class="text">
 		{#if forId}<label class="label" for={forId}>{label}</label>{:else}<span class="label">
 				{label}
 			</span>{/if}
+		{@render badge?.()}
 		{#if help}<p class="help">{help}</p>{/if}
-		{#if field && advanced.on}<code class="key">{field}</code>{/if}
+		{#if field && showKey}<code class="key">{field}</code>{/if}
 		{#if error}<p class="error" role="alert">{error}</p>{/if}
 	</div>
 	{#if children}<div class="control">{@render children()}</div>{/if}
@@ -90,11 +100,11 @@
 		flex-wrap: wrap;
 	}
 	@media (max-width: 600px) {
-		.row:not(.stack):has(:global(.input, .select)) {
+		.row:not(.stack, .inline):has(:global(.input, .select)) {
 			flex-direction: column;
 			align-items: stretch;
 		}
-		.row:not(.stack):has(:global(.input, .select)) .control {
+		.row:not(.stack, .inline):has(:global(.input, .select)) .control {
 			max-width: none;
 		}
 		/* Two buttons beside the text would squeeze it to a word a line. */

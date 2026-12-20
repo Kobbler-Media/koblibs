@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import AlphaBar from './AlphaBar.svelte';
-import { ALPHABET, letterKeys } from '../utils/alphabet';
+import { ALPHABET, letterAt, letterKeys, letterMarks, letterOf } from '../utils/alphabet';
 
 const enabled = (have: string[]) =>
 	letterKeys(have)
@@ -22,21 +22,58 @@ describe('letterKeys', () => {
 	});
 });
 
+describe('letterOf', () => {
+	it.each<[string, string | null, string]>([
+		['Dune', null, 'D'],
+		['The Odyssey', null, 'O'],
+		['An Education', null, 'E'],
+		['A Quiet Place', null, 'Q'],
+		['Anna', null, 'A'],
+		['The', null, 'T'],
+		['12 Monkeys', null, '#'],
+		['Éclair', null, '#'],
+		['The Odyssey', 'odyssey', 'O'],
+		['', null, '#']
+	])('%s (%s)', (title, sort, want) => expect(letterOf(title, sort)).toBe(want));
+});
+
+describe('letterMarks', () => {
+	const draw = (h: number) =>
+		letterMarks(27, h)
+			.map((m) => ({ letter: 'x', dot: '.', none: ' ' })[m])
+			.join('');
+	it.each([
+		['tall enough for all', 600, 'x'.repeat(27)],
+		['every second letter', 300, 'x.'.repeat(13) + 'x'],
+		['every third', 130, 'x. '.repeat(9)]
+	])('%s', (_, h, want) => expect(draw(h)).toBe(want));
+});
+
+describe('letterAt', () => {
+	const all = letterKeys([]);
+	it.each([
+		['the top', 0, all, '#'],
+		['past the top', -40, all, '#'],
+		['the middle', 135, all, 'M'],
+		['past the end', 900, all, 'Z'],
+		['the nearest letter with titles', 135, letterKeys(['A', 'K', 'Z']), 'K']
+	] as const)('%s', (_, y, keys, want) => expect(letterAt(y, 270, keys)).toBe(want));
+});
+
 describe('AlphaBar', () => {
-	const html = (props: { letters: string[]; busy?: boolean }) =>
+	const html = (props: { letters: string[]; current?: string }) =>
 		render(AlphaBar, { props: { ...props, onjump: () => {} } }).body;
-	const disabled = (h: string) => (h.match(/<button[^>]*disabled/g) ?? []).length;
 
-	it('renders Top then # and A to Z', () => {
-		const labels = [...html({ letters: [] }).matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(
-			(m) => m[1]
-		);
-		expect(labels).toEqual(['Top', ...ALPHABET]);
-	});
-
-	it.each<[string, { letters: string[]; busy?: boolean }, number]>([
-		['nothing disabled when letters are unknown', { letters: [] }, 0],
-		['letters with no titles are disabled', { letters: ['A', 'B'] }, 25],
-		['every letter is disabled while a jump runs', { letters: [], busy: true }, 28]
-	])('%s', (_, props, n) => expect(disabled(html(props))).toBe(n));
+	it('has a key for # and A to Z', () =>
+		expect([...html({ letters: [] }).matchAll(/aria-label="([^"]*)"/g)].map((m) => m[1])).toEqual([
+			'Jump to letter',
+			'Numbers and symbols',
+			...ALPHABET.slice(1)
+		]));
+	it('turns off letters with no titles', () =>
+		expect((html({ letters: ['A', 'B'] }).match(/<button[^>]*disabled/g) ?? []).length).toBe(25));
+	it('marks the letter on screen', () =>
+		expect(html({ letters: [], current: 'K' })).toMatch(
+			/aria-current="true"[^>]*aria-label="K"|aria-label="K"[^>]*aria-current="true"/
+		));
 });

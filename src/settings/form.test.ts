@@ -40,6 +40,7 @@ describe('fromDraft', () => {
 			{ ok: false, error: 'Use a value from 10 to 20 seconds.' }
 		],
 		['above max', f({ max: 1 }), '2', 1, { ok: false, error: 'Use 1 or less.' }],
+		['a part of a whole', f({ step: 1 }), '2.5', 1, { ok: false, error: 'Use a whole number.' }],
 		['list', f({ kind: 'list' }), ' en, ,fr ', [], { ok: true, value: ['en', 'fr'] }],
 		['empty list', f({ kind: 'list' }), '', [], { ok: true, value: [] }],
 		['empty text clears', f({ kind: 'text' }), '  ', 'x', { ok: true, value: '' }],

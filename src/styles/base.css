@@ -9,6 +9,8 @@
 /* Canvas colour on html only: a body background would paint over the home spotlight (z-index -1). */
 html {
 	background: var(--bg);
+	/* A dialog locks scrolling; without the gutter the page would jump by a scrollbar's width. */
+	scrollbar-gutter: stable;
 }
 
 html,
@@ -251,7 +253,7 @@ textarea.input {
 /* Page scaffolding */
 .page {
 	padding: 24px clamp(16px, 3vw, 40px) 64px;
-	max-width: 1680px;
+	max-width: var(--page-max, 1680px);
 }
 .page-head {
 	display: flex;

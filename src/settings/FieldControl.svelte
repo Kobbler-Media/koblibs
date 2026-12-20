@@ -39,7 +39,9 @@
 			<option value={o.value}>{o.label}</option>
 		{/each}
 		{#if !(field.options ?? []).some((o) => o.value === String(value))}
-			<option value={String(value)}>{value === '' ? 'Not set' : String(value)}</option>
+			<option value={String(value)}>
+				{value === '' ? (field.placeholder ?? 'Not set') : String(value)}
+			</option>
 		{/if}
 	</select>
 {:else if field.kind === 'number'}

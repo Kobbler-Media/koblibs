@@ -5,6 +5,7 @@ export interface FieldDef<K extends string = string> {
 	label: string;
 	help: string;
 	kind: FieldKind;
+	/** Left out of the short view of its section. */
 	advanced?: boolean;
 	options?: { value: string; label: string }[];
 	min?: number;
@@ -13,9 +14,12 @@ export interface FieldDef<K extends string = string> {
 	/** Shown value is raw / scale (bytes as GB, seconds as days). */
 	scale?: number;
 	unit?: string;
+	/** Shown in an empty box; for a select, what having no value means. */
 	placeholder?: string;
 	/** Number sent when the box is left empty; without it an empty number is an error. */
 	clear_as?: number;
+	/** The server only reads it when it starts. */
+	restart?: boolean;
 	/** Hidden unless another field in the section holds this value. */
 	show_if?: { key: K; is: unknown };
 	aliases?: string[];

@@ -51,7 +51,7 @@ export { addTags, removeTag, toggleValue } from './utils/tags';
 export { moveIndex } from './utils/roving';
 export { pathCrumbs, folderName, type Crumb } from './utils/path';
 export { longpress } from './utils/longpress';
-export { ALPHABET, letterKeys, type LetterKey } from './utils/alphabet';
+export { ALPHABET, letterKeys, letterOf, type LetterKey } from './utils/alphabet';
 export { copyText } from './utils/clipboard';
 export { errorText, GENERIC_ERROR } from './utils/error-text';
 export { toasts, type ToastItem } from './stores/toasts.svelte';

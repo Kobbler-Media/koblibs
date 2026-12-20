@@ -35,7 +35,7 @@
 	   stacking context (the detail hero) otherwise paints, and takes clicks, under what follows it. */
 	$effect(() => {
 		if (!open) return;
-		registerOverlay(id, onClose);
+		registerOverlay(id, onClose, { lock: false });
 		let offset = { x: 0, y: 0 };
 		const place = () => {
 			const anchor = el?.parentElement?.getBoundingClientRect();

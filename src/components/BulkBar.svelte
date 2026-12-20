@@ -10,6 +10,8 @@
 		detail,
 		actions,
 		more,
+		onSelectAll,
+		selectAll = 'Select all',
 		onClear
 	}: {
 		/** What the bar acts on, for screen readers: "Selected episodes". */
@@ -20,6 +22,9 @@
 		actions: Snippet;
 		/** menuitem buttons: a menu above the bar on wide screens, a sheet from the bottom on phones. */
 		more?: Snippet;
+		/** Left out once everything is selected. */
+		onSelectAll?: () => void;
+		selectAll?: string;
 		onClear: () => void;
 	} = $props();
 
@@ -32,7 +37,12 @@
 
 <div class="bar" role="toolbar" aria-label={label}>
 	<div class="what">
-		<strong>{count}</strong>
+		<div class="count">
+			<strong>{count}</strong>
+			{#if onSelectAll}
+				<button type="button" class="all" onclick={onSelectAll}>{selectAll}</button>
+			{/if}
+		</div>
 		{#if detail}<span class="detail">{detail}</span>{/if}
 	</div>
 	<div class="acts">
@@ -93,6 +103,18 @@
 		gap: 2px;
 		flex: 1 1 220px;
 		min-width: 0;
+	}
+	.count {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0 14px;
+	}
+	.all {
+		padding: 4px 0;
+		color: var(--action);
+		font-size: var(--fs-sm);
+		font-weight: 600;
 	}
 	.detail {
 		font-size: var(--fs-sm);

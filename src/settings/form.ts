@@ -41,6 +41,7 @@ export function fromDraft(f: FieldDef, draft: Draft, raw: unknown): Parsed {
 		if (!Number.isFinite(n)) return { ok: false, error: 'Enter a number.' };
 		if (f.min !== undefined && n < f.min) return { ok: false, error: rangeMsg(f) };
 		if (f.max !== undefined && n > f.max) return { ok: false, error: rangeMsg(f) };
+		if (f.step === 1 && !Number.isInteger(n)) return { ok: false, error: 'Use a whole number.' };
 		const v = f.scale ? Math.round(n * f.scale) : n;
 		return { ok: true, value: v };
 	}
