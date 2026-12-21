@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.100"
 description = "Usenet engine: NNTP pool with priority lanes, streaming reader, archive mapping, par2"
 license = "AGPL-3.0-only"
-links = "rapidyenc"
 
 [features]
 testkit = ["dep:rcgen"]
@@ -32,6 +31,7 @@ rustls = "0.23.45"
 serde = { version = "1.0.229", features = ["derive"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
+simd-yenc = "0.2.0"
 socket2 = "0.6.5"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
@@ -41,9 +41,6 @@ tracing = "0.1"
 uuid = { version = "1.28.0", features = ["serde", "v4", "v7"] }
 webpki-roots = "1.0.9"
 zstd = "0.14.2"
-
-[build-dependencies]
-cmake = "0.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

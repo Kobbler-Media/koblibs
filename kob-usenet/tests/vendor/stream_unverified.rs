@@ -52,9 +52,11 @@ async fn a_streamed_article_keeps_its_last_byte_and_the_range_end_until_verified
     let corpus = Corpus::generate(1025, 3, SIZE);
     let target = &corpus.articles[1];
     let range_end = SIZE + SIZE / 2;
-    for (end, held) in [
-        (corpus.data.len(), 2 * SIZE - 1),
-        (range_end, range_end - 1),
+    for (end, held, chunked) in [
+        (corpus.data.len(), 2 * SIZE - 1, false),
+        (range_end, range_end - 1, false),
+        (corpus.data.len(), 2 * SIZE - 1, true),
+        (range_end, range_end - 1, true),
     ] {
         let server = LoopbackServer::start(corpus.articles.clone())
             .await
@@ -66,14 +68,16 @@ async fn a_streamed_article_keeps_its_last_byte_and_the_range_end_until_verified
         reader.set_end(end as u64);
         reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
 
-        let mut got = vec![0; held - SIZE];
-        reader.read_exact(&mut got).await.unwrap();
-        let last = tokio::time::timeout(Duration::from_millis(400), reader.read(&mut [0; 1])).await;
-        assert!(last.is_err(), "the byte before {end} waits for the CRC");
+        let got = take(&mut reader, held - SIZE, chunked).await;
+        assert_eq!(got, corpus.data[SIZE..held]);
+        let last =
+            tokio::time::timeout(Duration::from_millis(400), take(&mut reader, 1, chunked)).await;
+        assert!(
+            last.is_err(),
+            "the byte before {end} waits for the CRC, chunked={chunked}"
+        );
         release.send(()).unwrap();
-        let mut byte = [0; 1];
-        reader.read_exact(&mut byte).await.unwrap();
-        assert_eq!(byte[0], corpus.data[held]);
+        assert_eq!(take(&mut reader, 1, chunked).await, [corpus.data[held]]);
     }
 }
 
@@ -126,6 +130,24 @@ async fn a_copy_that_fails_after_streaming_stops_its_article_streaming() {
         let _ = reader.read_exact(&mut rest).await;
         assert_eq!(client.streams(&id), !strict, "strict={strict}");
     }
+}
+
+/// Reads `len` bytes through `poll_chunk` or `poll_read`.
+async fn take(reader: &mut SegmentReader, len: usize, chunked: bool) -> Vec<u8> {
+    let mut got = Vec::new();
+    if chunked {
+        while got.len() < len {
+            let chunk = std::future::poll_fn(|cx| reader.poll_chunk(cx, len - got.len()))
+                .await
+                .unwrap()
+                .unwrap();
+            got.extend_from_slice(&chunk);
+        }
+    } else {
+        got.resize(len, 0);
+        reader.read_exact(&mut got).await.unwrap();
+    }
+    got
 }
 
 fn client(server: &LoopbackServer) -> Arc<Client> {

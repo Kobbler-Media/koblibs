@@ -87,6 +87,8 @@ enum HoldAt {
     Midway,
     /// After this many body bytes.
     After(usize),
+    /// After the status line, before any of the body; the release closes the connection.
+    Status,
 }
 
 struct HeldBody {
@@ -407,6 +409,15 @@ impl LoopbackServer {
         self.hold(message_id, HoldAt::After(bytes))
     }
 
+    /// Sends the status line of the next BODY reply and nothing of its body, then holds
+    /// it. The release closes the connection, as [`drop_midway`](Self::drop_midway)'s does.
+    pub fn drop_after_status(
+        &self,
+        message_id: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, HoldAt::Status)
+    }
+
     fn hold(&self, message_id: &str, at: HoldAt) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, arrival) = oneshot::channel();
         let (release, released) = oneshot::channel();
@@ -652,8 +663,15 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                         delay(duration).await;
                         wire = tail;
                     }
-                    if let Some(hold) = later_hold.take_if(|hold| hold.at == HoldAt::Midway) {
-                        write.write_all(&wire[..wire.len() / 2]).await?;
+                    if let Some(hold) = later_hold
+                        .take_if(|hold| matches!(hold.at, HoldAt::Midway | HoldAt::Status))
+                    {
+                        let sent = if hold.at == HoldAt::Midway {
+                            wire.len() / 2
+                        } else {
+                            0
+                        };
+                        write.write_all(&wire[..sent]).await?;
                         write.flush().await?;
                         let _ = hold.arrived.send(());
                         let _ = hold.release.await;

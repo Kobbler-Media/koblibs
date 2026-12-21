@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use kob_usenet::vendor::testkit::Article;
-use kob_usenet::vendor::yenc::{crc32, encode};
+use simd_yenc::{crc32, encode};
 
 pub const ARTICLE: usize = 16 * 1024;
 const EBML: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];

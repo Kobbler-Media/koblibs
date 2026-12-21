@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 use crate::repair::spool::MAX_SLICE;
 use crate::vendor::core::Par2Proof;
 use crate::vendor::par2::{self, Id, Slice};
-use crate::vendor::yenc::crc32;
+use simd_yenc::crc32;
 
 const CHUNK: usize = 1 << 20;
 static ZEROS: [u8; 4096] = [0; 4096];

@@ -1,6 +1,6 @@
 use kob_usenet::vendor::archive::Error;
 use kob_usenet::vendor::archive::rar::{Entry, Scanner, Step, Volume};
-use kob_usenet::vendor::yenc::crc32;
+use simd_yenc::crc32;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(

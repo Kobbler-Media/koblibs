@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use kob_usenet::vendor::core::trace::{Outcome, Reason};
 use kob_usenet::vendor::testkit::Article;
-use kob_usenet::vendor::yenc::crc32;
 use kob_usenet::{Engine, OutputReader, Purpose, ReleaseKey};
+use simd_yenc::crc32;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::timeout;
 

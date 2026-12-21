@@ -280,7 +280,7 @@ fn raw_field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a str> {
 /// CRC-32 of the `name=` value that ends a `=ybegin` line, trailing whitespace excluded.
 pub fn name_crc(line: &[u8]) -> Option<u32> {
     let at = line.windows(6).position(|w| w == b" name=")? + 6;
-    Some(crate::vendor::yenc::crc32(0, line[at..].trim_ascii_end()))
+    Some(simd_yenc::crc32(0, line[at..].trim_ascii_end()))
 }
 
 pub fn field<T: FromStr>(line: &[u8], key: &[u8]) -> Option<T> {
@@ -339,10 +339,7 @@ mod tests {
             Some(0xabc)
         );
         assert_eq!(crc_field(b"end size=5 pcrc32=0aBc\r\n", b"crc32"), None);
-        assert_eq!(
-            name_crc(line),
-            Some(crate::vendor::yenc::crc32(0, b"a size=9 b.bin"))
-        );
+        assert_eq!(name_crc(line), Some(simd_yenc::crc32(0, b"a size=9 b.bin")));
         assert_eq!(name_crc(b"=ybegin line=128 size=15\r\n"), None);
     }
 }

@@ -4,7 +4,7 @@
 
 use kob_usenet::vendor::archive::Error;
 use kob_usenet::vendor::archive::sevenzip::{Entry, Reader, Step};
-use kob_usenet::vendor::yenc::crc32;
+use simd_yenc::crc32;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(

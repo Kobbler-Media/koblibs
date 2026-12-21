@@ -8,4 +8,3 @@ pub mod stubs;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod vfs;
-pub mod yenc;

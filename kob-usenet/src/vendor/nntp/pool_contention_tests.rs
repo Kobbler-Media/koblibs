@@ -106,9 +106,9 @@ async fn a_cancelled_cache_connect_gives_back_its_charge_and_wakes_the_next_requ
     let account = Arc::new(Semaphore::new(0));
     let pool = pool_on(&server, 4, Duration::from_secs(5)).with_account(account);
     let mut flight = Flight::of(&pool.pace, 21_000_000, Lane::reader(1).0);
-    let mut connecting = Box::pin(pool.worker(
+    let mut connecting = Box::pin(pool.select(
         Workload::Cache,
-        false,
+        None,
         None,
         Some(Lane::reader(1)),
         &mut flight,
@@ -138,7 +138,7 @@ async fn a_new_cache_reader_starts_while_another_holds_the_bound_and_they_share_
     let (one, two) = (Lane::reader(1), Lane::reader(2));
     let mut flight = Flight::of(&pool.pace, 21_000_000, one.0);
     let held = pool
-        .worker(Workload::Cache, false, None, Some(one), &mut flight)
+        .select(Workload::Cache, None, None, Some(one), &mut flight)
         .await
         .ok()
         .flatten()
@@ -146,7 +146,7 @@ async fn a_new_cache_reader_starts_while_another_holds_the_bound_and_they_share_
 
     let mut next_of_first = Flight::of(&pool.pace, 1_000_000, one.0);
     let mut parked =
-        Box::pin(pool.worker(Workload::Cache, false, None, Some(one), &mut next_of_first));
+        Box::pin(pool.select(Workload::Cache, None, None, Some(one), &mut next_of_first));
     assert!(
         still_waiting(&mut parked).await,
         "the bound holds the first reader"
@@ -155,13 +155,7 @@ async fn a_new_cache_reader_starts_while_another_holds_the_bound_and_they_share_
     let mut first_of_second = Flight::of(&pool.pace, 1_000_000, two.0);
     let started = timeout(
         Duration::from_millis(500),
-        pool.worker(
-            Workload::Cache,
-            false,
-            None,
-            Some(two),
-            &mut first_of_second,
-        ),
+        pool.select(Workload::Cache, None, None, Some(two), &mut first_of_second),
     )
     .await
     .expect("a new reader does not queue behind the first one's read-ahead");
@@ -173,12 +167,12 @@ async fn a_new_cache_reader_starts_while_another_holds_the_bound_and_they_share_
 
     let mut over_share = Flight::of(&pool.pace, 20_000_000, two.0);
     let second = pool
-        .worker(Workload::Cache, false, None, Some(two), &mut over_share)
+        .select(Workload::Cache, None, None, Some(two), &mut over_share)
         .await;
     assert!(matches!(second, Ok(Some(_))), "still under its share");
     let mut past_share = Flight::of(&pool.pace, 1_000_000, two.0);
     let mut stopped =
-        Box::pin(pool.worker(Workload::Cache, false, None, Some(two), &mut past_share));
+        Box::pin(pool.select(Workload::Cache, None, None, Some(two), &mut past_share));
     assert!(
         still_waiting(&mut stopped).await,
         "past its share the second reader waits too"
@@ -250,13 +244,21 @@ async fn a_kept_connection_leaving_the_set_wakes_waiters() {
         .expect("the slot's release is announced");
 }
 
+/// A request that waits for a connection of its own throughout the test.
+fn never_pipelining() -> Option<Fresh> {
+    Some(Fresh {
+        avoid: None,
+        fallback_at: tokio::time::Instant::now() + Duration::from_secs(60),
+    })
+}
+
 #[tokio::test]
 async fn a_waiter_wakes_when_a_throttled_pool_may_grow_again() {
     let (server, _) = served(1).await;
     let pool = pool_on(&server, 4, Duration::from_secs(5));
     let mut flight = Flight::default();
     let first = pool
-        .worker(Workload::Queue, true, None, None, &mut flight)
+        .select(Workload::Queue, never_pipelining(), None, None, &mut flight)
         .await
         .ok()
         .flatten()
@@ -268,7 +270,7 @@ async fn a_waiter_wakes_when_a_throttled_pool_may_grow_again() {
     let mut second = Flight::default();
     let grown = timeout(
         Duration::from_secs(2),
-        pool.worker(Workload::Queue, true, None, None, &mut second),
+        pool.select(Workload::Queue, never_pipelining(), None, None, &mut second),
     )
     .await;
     assert!(
@@ -339,4 +341,40 @@ async fn a_new_cache_reader_gets_bytes_promptly_beside_a_large_cache_ahead() {
     for request in backlog {
         request.abort();
     }
+}
+
+#[tokio::test]
+async fn a_hedge_never_waits_on_or_joins_a_connection_running_another_jobs_work() {
+    let (server, _) = served(1).await;
+    let pool = pool_on(&server, 1, Duration::from_secs(5));
+    let job = pool
+        .select(
+            Workload::Queue,
+            None,
+            None,
+            Some(Lane::default()),
+            &mut Flight::default(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .expect("the job's connection");
+    let fresh = Fresh {
+        avoid: Some(u32::MAX),
+        fallback_at: tokio::time::Instant::now(),
+    };
+    let hedge = timeout(
+        Duration::from_secs(1),
+        pool.select(
+            Workload::Stream,
+            Some(fresh),
+            None,
+            Some(Lane::STREAM),
+            &mut Flight::default(),
+        ),
+    )
+    .await
+    .expect("fails over at once");
+    assert!(matches!(hedge, Err(Failure::Request(Error::Unavailable))));
+    drop(job);
 }

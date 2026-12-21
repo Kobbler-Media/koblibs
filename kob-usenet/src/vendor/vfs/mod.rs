@@ -8,12 +8,21 @@ pub mod live {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    use bytes::Bytes;
     use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
     pub enum LiveReader {}
 
     impl LiveReader {
         pub fn set_end(&mut self, _: u64) {
+            match *self {}
+        }
+
+        pub fn poll_chunk(
+            &mut self,
+            _: &mut Context<'_>,
+            _: usize,
+        ) -> Poll<io::Result<Option<Bytes>>> {
             match *self {}
         }
     }

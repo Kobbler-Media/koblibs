@@ -9,7 +9,7 @@ use crate::jobs::run::Job;
 use crate::jobs::store::Plan;
 use crate::repair::{self, Budget, Control, OnDisk, RepairError, proof_damage};
 use crate::vendor::core::{FileMeta, NzbFile, Par2Proof};
-use crate::vendor::yenc::crc32;
+use simd_yenc::crc32;
 
 pub enum Settled {
     Clean,

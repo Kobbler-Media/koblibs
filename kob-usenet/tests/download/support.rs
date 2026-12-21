@@ -294,5 +294,5 @@ pub fn articles_without(posts: &[&Posted], gone: &[&str]) -> Vec<Article> {
 pub fn crc_of(dir: &Path, name: &str) -> (usize, u32) {
     let data =
         std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}: {:?}", listing(dir)));
-    (data.len(), kob_usenet::vendor::yenc::crc32(0, &data))
+    (data.len(), simd_yenc::crc32(0, &data))
 }

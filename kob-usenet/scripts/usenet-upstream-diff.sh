@@ -3,7 +3,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 pin=$(awk '/^Pin:/{print $2}' "$here/UPSTREAM.md")
 fork=$(awk '/^SuperFork audited:/{print $3}' "$here/UPSTREAM.md")
-paths=(crates/core crates/yenc crates/nntp crates/stream crates/archive crates/par2 crates/testkit crates/queue/src/import.rs crates/queue/src/import crates/queue/src/names.rs crates/queue/src/nzb.rs crates/vfs/src/reader.rs)
+paths=(crates/core crates/nntp crates/stream crates/archive crates/par2 crates/testkit crates/queue/src/import.rs crates/queue/src/import crates/queue/src/names.rs crates/queue/src/nzb.rs crates/vfs/src/reader.rs)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git clone -q https://github.com/infinidysk/infinidysk.git "$work/upstream"

@@ -146,7 +146,7 @@ struct Known {
 
 struct Entry {
     provider: Provider,
-    breaker: Breaker,
+    breaker: Arc<Breaker>,
     id: u16,
     stats: Arc<Stats>,
 }
@@ -236,7 +236,7 @@ impl Client {
                         stats: Arc::clone(&known[index].stats),
                         id: u16::try_from(index).unwrap_or(u16::MAX),
                         provider,
-                        breaker: Breaker::new(),
+                        breaker: Arc::new(Breaker::new()),
                     }
                 })
                 .collect::<Arc<[Entry]>>()
@@ -899,11 +899,29 @@ impl Client {
         expect: Option<Expect>,
         expected: BodyExpectation,
     ) -> Result<Body, Error> {
+        self.provider_hedge_with(message_id, probe, None, expect, None, expected)
+            .await
+    }
+
+    /// Like [`provider_hedge`](Self::provider_hedge), streaming decoded bytes to
+    /// `progress` when supplied and avoiding `avoid_connection` (the stalled socket being
+    /// raced).
+    pub async fn provider_hedge_with(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        avoid_connection: Option<u32>,
+        expected: BodyExpectation,
+    ) -> Result<Body, Error> {
         let tag = Tag {
             probe: probe.cloned(),
+            progress: progress.cloned(),
             expect,
             expected,
             fresh: true,
+            avoid_connection,
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1169,6 +1187,7 @@ impl Client {
                     let tag = Tag {
                         provider: entry.id,
                         stats: Some(Arc::clone(&entry.stats)),
+                        attempt: Some(attempt.clone()),
                         sink: Some(Arc::clone(&self.sink)),
                         unstreamable: Some(Arc::clone(&self.unstreamable)),
                         ..base.clone()
@@ -1289,7 +1308,9 @@ impl Client {
                     break;
                 }
             }
-            if unresolved {
+            // A hedge races a request that may already be on a lower level; following it
+            // there would buy the article from the backup account twice.
+            if unresolved || base.fresh {
                 break;
             }
         }
@@ -1942,6 +1963,48 @@ mod tests {
             "the probe recorded nothing and freed its slot"
         );
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn abandoned_silent_mid_body_probe_restarts_breaker_cooldown() {
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let id = corpus.articles[0].message_id.clone();
+        let (arrived, _release) = server.drop_midway(&id);
+        let downloads = Downloads::new(4);
+        let client = Arc::new(Client::new([provider(&server, &downloads)]));
+        let providers = client.snapshot();
+        let breaker = Arc::clone(&providers[0].breaker);
+        assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        breaker.lapse();
+        assert!(breaker.probe_due());
+
+        let probe = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), id.clone());
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        arrived.await.unwrap();
+        probe.abort();
+        // While the abandoned probe drains, it still owns the probe slot.
+        assert!(!breaker.probe_due());
+
+        let started = Instant::now();
+        while client.stats()[0].busy != 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "probe drain did not finish in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(breaker.is_open());
+        assert!(!breaker.probe_due());
+        assert!(
+            breaker.open_for().unwrap() > Duration::from_secs(60),
+            "abandoned mid-body probe timeout must restart and double cooldown: {:?}",
+            breaker.open_for()
+        );
     }
 
     #[tokio::test]

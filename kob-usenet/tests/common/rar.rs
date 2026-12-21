@@ -1,4 +1,4 @@
-use kob_usenet::vendor::yenc::crc32;
+use simd_yenc::crc32;
 
 const SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 const MAIN: u64 = 1;

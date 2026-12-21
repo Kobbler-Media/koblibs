@@ -1,0 +1,1526 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 09:20:44 +1100
+Subject: [PATCH 2/4] Imports measure and record what they saw: geometry, part
+ names, member CRCs, dropped files
+
+---
+ crates/bench/src/main.rs            |   1 +
+ crates/core/src/blob.rs             | 156 +++++++++++++++++++++++++++-
+ crates/core/src/meta.rs             |  13 +++
+ crates/core/src/trace.rs            |   4 +
+ crates/core/src/wait.rs             |  33 ++++++
+ crates/health/src/checks.rs         |   2 +
+ crates/health/src/structure.rs      |   1 +
+ crates/health/tests/verify.rs       |   3 +
+ crates/import/src/apply.rs          |   2 +
+ crates/import/src/legacy_repairs.rs |   1 +
+ crates/mount/tests/mount.rs         |   1 +
+ crates/queue/src/import.rs          | 147 +++++++++++++++++++++++---
+ crates/queue/src/import/archive.rs  |  15 ++-
+ crates/queue/src/import/articles.rs |  45 ++++++--
+ crates/queue/src/import/check.rs    |   4 +-
+ crates/queue/src/import/inspect.rs  |  62 ++++++++++-
+ crates/queue/src/import/layout.rs   |   8 +-
+ crates/queue/src/import/outputs.rs  |   2 +-
+ crates/queue/src/import/tests.rs    | 138 +++++++++++++++---------
+ crates/queue/src/import/volume.rs   |   2 +
+ crates/queue/src/repair/identity.rs |   1 +
+ crates/queue/src/repair/layout.rs   |   1 +
+ crates/queue/src/repair/metadata.rs |   2 +
+ crates/queue/src/repair/mod.rs      |   1 +
+ crates/queue/tests/nzb.rs           |  21 ++++
+ crates/queue/tests/repair.rs        |   1 +
+ 26 files changed, 580 insertions(+), 87 deletions(-)
+
+diff --git a/crates/bench/src/main.rs b/crates/bench/src/main.rs
+index 25094c27..1eb0b682 100644
+--- a/crates/bench/src/main.rs
++++ b/crates/bench/src/main.rs
+@@ -342,6 +342,7 @@ fn generate(scenario: &Scenario) -> (Corpus, Arc<Layout>) {
+                 size: scenario.article_size as u64,
+                 expect: None,
+                 trusted: false,
++                expected: infinidysk_nntp::BodyExpectation::NONE,
+             })
+             .collect(),
+     );
+diff --git a/crates/core/src/blob.rs b/crates/core/src/blob.rs
+index bdd0a282..8bac7a2a 100644
+--- a/crates/core/src/blob.rs
++++ b/crates/core/src/blob.rs
+@@ -21,9 +21,12 @@
+ //! whose segments may have an empty id (an article the NZB never listed), so older readers
+ //! refuse it instead of asking providers for ""; 4 = (v2 metadata, recovery-set IDs), with
+ //! one optional ID per source file/volume; 5 = (metadata with [`FileMeta::Sliced`],
+-//! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
+-//! newer variant never passes under an older version. Writers emit the lowest version
+-//! that holds the data, so files without newer features stay readable by older readers.
++//! recovery-set IDs); 6 = (v5, posted sizes), with one
++//! [`Segments::posted_size`](crate::Segments::posted_size) per run; 7 = (v6, name CRCs),
++//! with one [`Segments::name_crc`](crate::Segments::name_crc) per run. Versions 2 to 4 decode
++//! through a frozen copy of the enum, so a newer variant never passes under an older
++//! version. Writers emit the lowest version that holds the data, so files without newer
++//! features stay readable by older readers.
+ 
+ use serde::{Deserialize, Serialize};
+ use std::io::Read as _;
+@@ -34,7 +37,7 @@ use crate::{FileMeta, FilePart, MultipartFile, NzbFile, SlicedFile};
+ const MAGIC: &[u8; 3] = b"IDB";
+ const HEADER_LEN: usize = 6;
+ /// Current metadata layout.
+-pub const META_VERSION: u16 = 5;
++pub const META_VERSION: u16 = 7;
+ /// Current NZB layout.
+ pub const NZB_VERSION: u16 = 1;
+ const ZSTD_LEVEL: i32 = 3;
+@@ -64,6 +67,8 @@ pub enum Error {
+     RecoverySets,
+     #[error("sliced metadata is malformed: {0}")]
+     Slices(&'static str),
++    #[error("metadata posted sizes do not match its files")]
++    PostedSizes,
+     #[error("decompressed blob exceeds its {0}-byte allowance")]
+     Limit(usize),
+ }
+@@ -144,6 +149,24 @@ pub fn encode_meta(meta: &FileMeta) -> Result<Vec<u8>, Error> {
+         .iter()
+         .map(|r| r.proof.and_then(|p| p.set_id))
+         .collect();
++    let posted: Vec<_> = meta.runs().iter().map(|r| r.segments.posted_size).collect();
++    let names: Vec<_> = meta.runs().iter().map(|r| r.segments.name_crc).collect();
++    if names.iter().any(Option::is_some) {
++        if let FileMeta::Sliced(f) = meta {
++            check_slices(f)?;
++        }
++        return encode(
++            Kind::Meta,
++            7,
++            &postcard::to_stdvec(&(meta, sets, posted, names))?,
++        );
++    }
++    if posted.iter().any(Option::is_some) {
++        if let FileMeta::Sliced(f) = meta {
++            check_slices(f)?;
++        }
++        return encode(Kind::Meta, 6, &postcard::to_stdvec(&(meta, sets, posted))?);
++    }
+     let v2 = match meta {
+         FileMeta::Nzb(f) => MetaV2::Nzb(f),
+         FileMeta::Multipart(f) => MetaV2::Multipart(f),
+@@ -197,6 +220,24 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
+             }
+             with_sets(meta, sets)
+         }
++        6 => {
++            let (meta, sets, posted): (FileMeta, Vec<Option<[u8; 16]>>, Vec<Option<u64>>) =
++                postcard::from_bytes(&payload)?;
++            with_runs(meta, sets, posted, Vec::new())
++        }
++        7 => {
++            type V7 = (
++                FileMeta,
++                Vec<Option<[u8; 16]>>,
++                Vec<Option<u64>>,
++                Vec<Option<u32>>,
++            );
++            let (meta, sets, posted, names): V7 = postcard::from_bytes(&payload)?;
++            if names.len() != posted.len() {
++                return Err(Error::PostedSizes);
++            }
++            with_runs(meta, sets, posted, names)
++        }
+         version => Err(Error::UnsupportedVersion {
+             kind: Kind::Meta,
+             version,
+@@ -204,6 +245,30 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
+     }
+ }
+ 
++/// Puts each run's recovery-set ID, posted size and, when `names` is not empty, name CRC
++/// back on it.
++fn with_runs(
++    meta: FileMeta,
++    sets: Vec<Option<[u8; 16]>>,
++    posted: Vec<Option<u64>>,
++    names: Vec<Option<u32>>,
++) -> Result<FileMeta, Error> {
++    if let FileMeta::Sliced(f) = &meta {
++        check_slices(f)?;
++    }
++    let mut meta = with_sets(meta, sets)?;
++    let segments = meta.segment_lists_mut();
++    if segments.len() != posted.len() {
++        return Err(Error::PostedSizes);
++    }
++    let names = names.into_iter().chain(std::iter::repeat(None));
++    for ((segments, posted), name) in segments.into_iter().zip(posted).zip(names) {
++        segments.posted_size = posted;
++        segments.name_crc = name;
++    }
++    Ok(meta)
++}
++
+ /// Puts one recovery-set ID per run back on its proof.
+ fn with_sets(mut meta: FileMeta, sets: Vec<Option<[u8; 16]>>) -> Result<FileMeta, Error> {
+     let proofs = meta.proofs_mut();
+@@ -327,6 +392,8 @@ mod tests {
+             sizes_trusted: true,
+             missing: vec![2],
+             corrupt: vec![],
++            posted_size: None,
++            name_crc: None,
+         }
+     }
+ 
+@@ -590,6 +657,87 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_posted_size_survives_only_in_version_6() {
++        let plain = FileMeta::Nzb(NzbFile {
++            segments: segments(2),
++            proof: None,
++        });
++        assert_eq!(
++            Blob::parse(&encode_meta(&plain).unwrap()).unwrap().version,
++            1
++        );
++        let mut lying = segments(2);
++        lying.posted_size = Some(1_000_000);
++        let metas = [
++            FileMeta::Nzb(NzbFile {
++                segments: lying.clone(),
++                proof: None,
++            }),
++            FileMeta::Multipart(MultipartFile {
++                parts: vec![
++                    FilePart {
++                        segments: segments(1),
++                        offset: 0,
++                        data: ByteRange { start: 0, end: 10 },
++                        split_after: true,
++                        proof: None,
++                    },
++                    FilePart {
++                        segments: lying,
++                        offset: 0,
++                        data: ByteRange { start: 0, end: 10 },
++                        split_after: false,
++                        proof: None,
++                    },
++                ],
++                crypt: None,
++            }),
++        ];
++        for meta in metas {
++            let bytes = encode_meta(&meta).unwrap();
++            assert_eq!(Blob::parse(&bytes).unwrap().version, 6);
++            assert_eq!(decode_meta(&bytes).unwrap(), meta);
++        }
++    }
++
++    #[test]
++    fn a_name_crc_survives_only_in_version_7() {
++        let mut named = segments(2);
++        named.name_crc = Some(0xDEAD_BEEF);
++        named.posted_size = Some(1_000_000);
++        let metas = [
++            FileMeta::Nzb(NzbFile {
++                segments: named.clone(),
++                proof: None,
++            }),
++            FileMeta::Multipart(MultipartFile {
++                parts: vec![
++                    FilePart {
++                        segments: segments(1),
++                        offset: 0,
++                        data: ByteRange { start: 0, end: 10 },
++                        split_after: true,
++                        proof: None,
++                    },
++                    FilePart {
++                        segments: named,
++                        offset: 0,
++                        data: ByteRange { start: 0, end: 10 },
++                        split_after: false,
++                        proof: None,
++                    },
++                ],
++                crypt: None,
++            }),
++        ];
++        for meta in metas {
++            let bytes = encode_meta(&meta).unwrap();
++            assert_eq!(Blob::parse(&bytes).unwrap().version, 7);
++            assert_eq!(decode_meta(&bytes).unwrap(), meta);
++        }
++    }
++
+     #[test]
+     fn readers_reject_foreign_kinds_and_future_versions() {
+         let nzb = encode_nzb(b"<nzb/>").expect("encodes");
+diff --git a/crates/core/src/meta.rs b/crates/core/src/meta.rs
+index f0c4091e..c94977a9 100644
+--- a/crates/core/src/meta.rs
++++ b/crates/core/src/meta.rs
+@@ -220,6 +220,13 @@ pub struct Segments {
+     pub missing: Vec<u32>,
+     /// Ascending indices that decoded corrupt on every provider.
+     pub corrupt: Vec<u32>,
++    /// The `=ybegin size=` every article carries, when it is not the decoded size (a
++    /// poster that wrote a wrong size). Blob version 5 stores it.
++    #[serde(skip)]
++    pub posted_size: Option<u64>,
++    /// CRC-32 of the `=ybegin name=` every article carries. Blob version 6 stores it.
++    #[serde(skip)]
++    pub name_crc: Option<u32>,
+ }
+ 
+ impl Segments {
+@@ -242,6 +249,12 @@ impl Segments {
+             .chain(&self.corrupt)
+             .all(|&i| self.holds(i))
+     }
++
++    /// The `=ybegin size=` the articles carry.
++    #[must_use]
++    pub fn posted_size(&self) -> u64 {
++        self.posted_size.unwrap_or_else(|| self.size())
++    }
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/crates/core/src/trace.rs b/crates/core/src/trace.rs
+index 31a005e4..9b0ee36e 100644
+--- a/crates/core/src/trace.rs
++++ b/crates/core/src/trace.rs
+@@ -411,6 +411,9 @@ pub struct Probe {
+     /// its release, so the owner can tell its own hung requests from a wait for a slot.
+     /// `None` for playback, which has no use for it.
+     pub held: Option<Arc<AtomicUsize>>,
++    /// The reader fetching, `0` for none: waiting playback is admitted fairly across
++    /// readers.
++    pub reader: u64,
+ }
+ 
+ impl Probe {
+@@ -958,6 +961,7 @@ mod tests {
+             hedge: false,
+             size: 0,
+             held: None,
++            reader: 0,
+         };
+         let done = |provider, outcome| Step::Done {
+             provider,
+diff --git a/crates/core/src/wait.rs b/crates/core/src/wait.rs
+index c4e34110..51744df7 100644
+--- a/crates/core/src/wait.rs
++++ b/crates/core/src/wait.rs
+@@ -116,8 +116,14 @@ pub struct Wait {
+     flight: AtomicU64,
+     /// The fetch this one joined, whose stage is the real one.
+     follow: OnceLock<Arc<Self>>,
++    /// [`PENDING`], [`SENT`] or [`WITHDRAWN`]: whether its request reached a provider.
++    sending: AtomicU8,
+ }
+ 
++const PENDING: u8 = 0;
++const SENT: u8 = 1;
++const WITHDRAWN: u8 = 2;
++
+ impl Default for Wait {
+     fn default() -> Self {
+         Self {
+@@ -128,6 +134,7 @@ impl Default for Wait {
+             connection: AtomicU32::new(NONE32),
+             flight: AtomicU64::new(0),
+             follow: OnceLock::new(),
++            sending: AtomicU8::new(PENDING),
+         }
+     }
+ }
+@@ -160,6 +167,32 @@ impl Wait {
+             .store(Stage::after(step) as u8, Ordering::Relaxed);
+     }
+ 
++    /// Called just before the request is written to a provider: `false` when it was
++    /// withdrawn, and must not be sent.
++    pub fn send(&self) -> bool {
++        match self
++            .sending
++            .compare_exchange(PENDING, SENT, Ordering::AcqRel, Ordering::Acquire)
++        {
++            Ok(_) | Err(SENT) => true,
++            Err(_) => false,
++        }
++    }
++
++    /// Withdraws a request no provider has been sent yet; `false` once one has.
++    pub fn withdraw(&self) -> bool {
++        matches!(
++            self.sending
++                .compare_exchange(PENDING, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire),
++            Ok(_) | Err(WITHDRAWN)
++        )
++    }
++
++    #[must_use]
++    pub fn withdrawn(&self) -> bool {
++        self.sending.load(Ordering::Acquire) == WITHDRAWN
++    }
++
+     /// Its connection received bytes, or the download limit let it go on, at `now`, a
+     /// [`now_ns`] stamp.
+     pub fn progressed(&self, now: u64) {
+diff --git a/crates/health/src/checks.rs b/crates/health/src/checks.rs
+index 5233fd9e..0c1e501b 100644
+--- a/crates/health/src/checks.rs
++++ b/crates/health/src/checks.rs
+@@ -632,6 +632,8 @@ mod tests {
+                 sizes_trusted: true,
+                 missing: Vec::new(),
+                 corrupt: Vec::new(),
++                posted_size: None,
++                name_crc: None,
+             },
+             proof: None,
+         });
+diff --git a/crates/health/src/structure.rs b/crates/health/src/structure.rs
+index 2df1bec2..6adf08df 100644
+--- a/crates/health/src/structure.rs
++++ b/crates/health/src/structure.rs
+@@ -417,6 +417,7 @@ mod tests {
+             Some(Box::pin(async move {
+                 Ok(Some(Body {
+                     announced: data.len() as u64,
++                    name_crc: None,
+                     data: data.into(),
+                     offset: 100,
+                     file_size: 200,
+diff --git a/crates/health/tests/verify.rs b/crates/health/tests/verify.rs
+index 1cc9e6f9..9824da9a 100644
+--- a/crates/health/tests/verify.rs
++++ b/crates/health/tests/verify.rs
+@@ -379,6 +379,8 @@ async fn stored_with_repairs(
+             sizes_trusted: true,
+             missing: Vec::new(),
+             corrupt: Vec::new(),
++            posted_size: None,
++            name_crc: None,
+         },
+         proof,
+     });
+@@ -460,6 +462,7 @@ async fn verifies_existing_content_with_a_scoped_omitted_article() {
+     };
+     let body = Body {
+         announced: ARTICLE as u64,
++        name_crc: None,
+         data: bytes::Bytes::copy_from_slice(&data[ARTICLE..2 * ARTICLE]),
+         offset: key.range.start,
+         file_size: key.file_length,
+diff --git a/crates/import/src/apply.rs b/crates/import/src/apply.rs
+index ddc36733..2f78e364 100644
+--- a/crates/import/src/apply.rs
++++ b/crates/import/src/apply.rs
+@@ -1651,6 +1651,8 @@ fn segments(
+         sizes_trusted: sized.trusted,
+         missing,
+         corrupt,
++        posted_size: None,
++        name_crc: None,
+     }
+ }
+ 
+diff --git a/crates/import/src/legacy_repairs.rs b/crates/import/src/legacy_repairs.rs
+index 8c42cdac..cbe582b3 100644
+--- a/crates/import/src/legacy_repairs.rs
++++ b/crates/import/src/legacy_repairs.rs
+@@ -54,6 +54,7 @@ fn body(header: &[u8], bytes: Vec<u8>) -> io::Result<Body> {
+     let header = parse_header(header, bytes.len())?;
+     Ok(Body {
+         announced: bytes.len() as u64,
++        name_crc: None,
+         data: bytes.into(),
+         offset: header.part_offset,
+         file_size: header.file_size,
+diff --git a/crates/mount/tests/mount.rs b/crates/mount/tests/mount.rs
+index 618dccec..0bf3e57c 100644
+--- a/crates/mount/tests/mount.rs
++++ b/crates/mount/tests/mount.rs
+@@ -73,6 +73,7 @@ async fn reads_the_tree_through_the_kernel() {
+                     article.message_id.clone(),
+                     infinidysk_nntp::Body {
+                         announced: data.len() as u64,
++                        name_crc: None,
+                         data: data.into(),
+                         offset: start as u64,
+                         file_size,
+diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
+index 994536d6..3c416acb 100644
+--- a/crates/queue/src/import.rs
++++ b/crates/queue/src/import.rs
+@@ -19,7 +19,9 @@ use infinidysk_core::{
+     BlobId, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, media, repair::Omitted,
+ };
+ use infinidysk_db::FirstCheck;
+-use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
++use infinidysk_nntp::{
++    ArticleFuture, Articles, Body, BodyExpectation, Client, Expect, Lane, Workload,
++};
+ use tokio::sync::Semaphore;
+ 
+ use crate::names::{self, Kind};
+@@ -36,20 +38,20 @@ mod progress;
+ mod volume;
+ 
+ use archive::{expand, rar_set, sevenzip_set};
+-use articles::{fetch, join_all};
++use articles::{Fetched, fetch, fetch_expecting, join_all};
+ use check::{check_articles, media_outputs, ready, verify};
+ use layout::layout;
+ use outputs::{filter, name, require};
+ use par2::{proof, read_par2};
+ 
+ pub use inspect::{
+-    Access, ArchiveSet, ArchiveType, Encrypted, Failure, FailureKind, Inspected, Inspection,
+-    Inspector, Level, Timings,
++    Access, ArchiveSet, ArchiveType, BlockedFile, Encrypted, Failure, FailureKind, Inspected,
++    Inspection, Inspector, Level, Timings,
+ };
+ pub use progress::{Progress, Snapshot, Step};
+ 
+-/// Requests in flight per import, across all its steps.
+-const CONCURRENCY: usize = 16;
++/// Requests in flight per import, across all its steps, unless [`Rules`] say otherwise.
++pub const CONCURRENCY: usize = 16;
+ /// Futures one [`join_all`] runs at once: enough to keep every request slot busy.
+ const WINDOW: usize = 4 * CONCURRENCY;
+ const PAR2_MAGIC: &[u8] = b"PAR2\0PKT";
+@@ -96,6 +98,10 @@ pub struct Rules {
+     pub blocklist: Vec<String>,
+     /// Media kinds the Arrs owning each lowercased category import.
+     pub owners: HashMap<String, Vec<media::Kind>>,
++    /// Requests in flight per import, across all its steps.
++    pub concurrency: usize,
++    /// Whom the import's requests are for: a stream waiting on it ranks above downloads.
++    pub workload: Workload,
+ }
+ 
+ impl Default for Rules {
+@@ -104,6 +110,8 @@ impl Default for Rules {
+             check_percent: media::SAMPLE_PERCENT,
+             blocklist: Vec::new(),
+             owners: HashMap::new(),
++            concurrency: CONCURRENCY,
++            workload: Workload::Queue,
+         }
+     }
+ }
+@@ -115,6 +123,8 @@ pub struct Output {
+     pub path: Vec<String>,
+     pub meta: FileMeta,
+     pub origin: Origin,
++    /// CRC32 of the whole plaintext file from its archive header, when recorded there.
++    pub crc32: Option<u32>,
+ }
+ 
+ /// What gave an output its name.
+@@ -208,6 +218,7 @@ pub trait Verifier: Send + Sync {
+ 
+ /// One NZB file entry.
+ struct Input {
++    size: u64,
+     name: String,
+     source: NameSource,
+     kind: Kind,
+@@ -304,6 +315,7 @@ struct First {
+     /// For a RAR volume, where its scan reads next past this article; `None` keeps the
+     /// file's last article whole.
+     resume: Option<u64>,
++    name_crc: Option<u32>,
+ }
+ 
+ impl First {
+@@ -327,6 +339,7 @@ impl First {
+             total: body.total,
+             len: len as u64,
+             resume: scan.map(|s| s.resume),
++            name_crc: body.name_crc,
+         }
+     }
+ }
+@@ -467,7 +480,15 @@ struct Job {
+     source: Option<(BlobId, i64)>,
+     /// A PAR2 repair may follow; an inner NZB has one but no `source`.
+     repair: bool,
++    /// Its requests pipeline only behind each other, never behind another job's.
++    lane: Lane,
++    workload: Workload,
+     requests: Semaphore,
++    /// The permits of `requests`.
++    concurrency: usize,
++    /// When the newest file was posted, in Unix seconds: providers whose retention
++    /// even that is past are not asked.
++    posted: Option<i64>,
+     progress: Arc<Progress>,
+     /// Extra filename globs to drop.
+     blocklist: Vec<String>,
+@@ -478,15 +499,19 @@ struct Job {
+     password: Option<String>,
+     /// Keys derived from `password`, once per KDF: volumes of a set share one salt.
+     keys: Mutex<HashMap<Kdf, Arc<tokio::sync::OnceCell<Derived>>>>,
+-    /// Request time by what it waited on; `budget` is a slot of [`CONCURRENCY`].
++    /// Request time by what it waited on; `budget` is a slot of `requests`.
+     waits: Mutex<Causes>,
+     /// Set for a dry run: the inspection's budget and what the planner saw.
+     inspection: Option<Arc<inspect::Run>>,
+ }
+ 
+ impl Job {
+-    fn blocks(&self, name: &str) -> bool {
+-        names::is_blocked(name, &self.blocklist)
++    fn blocks(&self, name: &str, size: Option<u64>) -> bool {
++        let blocked = names::is_blocked(name, &self.blocklist);
++        if blocked {
++            self.note_blocked(name, size);
++        }
++        blocked
+     }
+ 
+     /// The bodies. One the segment cache has let go of is cut when it is read
+@@ -558,6 +583,7 @@ impl Job {
+             hedge: false,
+             size: 0,
+             held: Some(Arc::clone(&self.progress.held)),
++            reader: 0,
+         };
+         probe.step(trace::Step::Queued);
+         let slot = self.requests.acquire().await.ok();
+@@ -583,7 +609,10 @@ impl Articles for Job {
+         Box::pin(async move {
+             let (_slot, probe) = self.slot().await;
+             self.progress.request();
+-            let found = self.client.stat(id, Workload::Queue, Some(&probe)).await;
++            let found = self
++                .client
++                .stat_in_lane(id, self.lane, self.workload, Some(&probe), self.posted)
++                .await;
+             self.progress.answer();
+             self.done(&probe);
+             found
+@@ -608,6 +637,10 @@ impl Articles for Job {
+             }
+             let (_slot, probe) = self.slot().await;
+             self.progress.request();
++            let dated = BodyExpectation {
++                posted: self.posted,
++                ..BodyExpectation::NONE
++            };
+             let body = async {
+                 if let Some(body) = self.client.repaired(id, expect).await? {
+                     return Ok(body.data);
+@@ -617,11 +650,25 @@ impl Articles for Job {
+                 }
+                 let body = if self.inspected() {
+                     self.client
+-                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
++                        .body_unremembered(
++                            id,
++                            self.lane,
++                            self.workload,
++                            Some(&probe),
++                            expect,
++                            dated,
++                        )
+                         .await?
+                 } else {
+                     self.client
+-                        .provider_body_with(id, Workload::Queue, Some(&probe), None, expect)
++                        .provider_body_in_lane(
++                            id,
++                            self.lane,
++                            self.workload,
++                            Some(&probe),
++                            expect,
++                            dated,
++                        )
+                         .await?
+                 };
+                 Ok(body.data)
+@@ -654,6 +701,11 @@ impl Articles for Job {
+     }
+ }
+ 
++/// When the newest file of `nzb` was posted, by the NZB's dates.
++fn posted(nzb: &Nzb) -> Option<i64> {
++    nzb.files.iter().filter_map(|f| f.date).max()
++}
++
+ /// One attempt's access to the providers; with `inspection` it is a dry run.
+ fn job(
+     client: &Arc<Client>,
+@@ -663,12 +715,18 @@ fn job(
+     inspection: Option<Arc<inspect::Run>>,
+     source: Option<(BlobId, i64)>,
+     repair: bool,
++    posted: Option<i64>,
+ ) -> Arc<Job> {
++    let concurrency = rules.concurrency.max(1);
+     Arc::new(Job {
+         client: Arc::clone(client),
+         source,
+         repair,
+-        requests: Semaphore::new(CONCURRENCY),
++        lane: Lane::default(),
++        workload: rules.workload,
++        requests: Semaphore::new(concurrency),
++        concurrency,
++        posted,
+         progress,
+         blocklist: rules.blocklist.clone(),
+         bodies: Mutex::default(),
+@@ -706,8 +764,51 @@ async fn plan(
+     job.step(Step::Headers, nzb.files.len() + rest);
+     let firsts = join_all(nzb.files.iter().map(|f| {
+         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
++        // An article listed twice is one part of the post (#2093).
++        let parts = f
++            .segments
++            .iter()
++            .map(|s| s.id.as_str())
++            .collect::<HashSet<_>>()
++            .len();
++        let first = BodyExpectation {
++            part: Some(1),
++            total: u32::try_from(parts).ok(),
++            ..BodyExpectation::at(Some(0))
++        };
+         async move {
+-            let body = fetch(&job, &id, Some(0)).await?;
++            // Another file's first part (#1915) fails over to a provider holding this
++            // one. An NZB listing more or fewer segments than the post's `total` has no
++            // copy that matches; it takes any first part, as before.
++            let body = match fetch_expecting(&job, &id, Some(Expect::at(0)), first).await? {
++                Fetched::Body(body) => Some(body),
++                Fetched::Missing => None,
++                Fetched::Corrupt => {
++                    let any = fetch(&job, &id, Some(0)).await?;
++                    match &any {
++                        // The NZB lacks segments of this post; the layout check reports it.
++                        Some(body)
++                            if body.part == Some(1)
++                                && body.total.is_some_and(|t| t as usize > parts) =>
++                        {
++                            tracing::debug!(
++                                message_id = %id,
++                                total = ?body.total,
++                                listed = parts,
++                                "the NZB lists fewer parts than the post; using its part 1"
++                            );
++                        }
++                        Some(body) => tracing::warn!(
++                            message_id = %id,
++                            part = ?body.part,
++                            total = ?body.total,
++                            "no provider serves this file's part 1 as listed; using the copy found"
++                        ),
++                        None => {}
++                    }
++                    any
++                }
++            };
+             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
+         }
+     }))
+@@ -766,6 +867,7 @@ async fn plan(
+                 },
+             };
+             Input {
++                size: file.bytes(),
+                 name,
+                 source: if matched.is_some() {
+                     NameSource::Par2
+@@ -787,7 +889,7 @@ async fn plan(
+             let input = &inputs[i];
+             match input.kind {
+                 Kind::Par2 => false,
+-                Kind::Plain => !job.blocks(&input.name),
++                Kind::Plain => !job.blocks(&input.name, Some(input.size)),
+                 _ => true,
+             }
+         })
+@@ -948,7 +1050,16 @@ pub async fn import(
+     repair: bool,
+ ) -> Result<Imported, Error> {
+     let started = Instant::now();
+-    let job = &job(client, rules, password, progress, None, source, repair);
++    let job = &job(
++        client,
++        rules,
++        password,
++        progress,
++        None,
++        source,
++        repair,
++        posted(nzb),
++    );
+     let mut at = Timings::default();
+     let (outputs, dropped_missing) = plan(job, nzb, rules.check_percent, started, &mut at).await?;
+     let [firsts_at, par2_at, layouts_at, sets_at] =
+@@ -1034,7 +1145,7 @@ async fn inner_nzb(job: &Job, outputs: &[Output]) -> Result<Option<Vec<u8>>, Err
+         let Some(name) = output.path.last() else {
+             continue;
+         };
+-        if job.blocks(name) {
++        if job.blocks(name, Some(output.meta.size())) {
+             continue;
+         }
+         if !is_nzb(name) {
+@@ -1080,6 +1191,7 @@ fn plain(v: Volume, origin: Origin) -> Option<Output> {
+             proof: part.proof,
+         }),
+         origin,
++        crc32: None,
+     })
+ }
+ 
+@@ -1097,6 +1209,7 @@ fn split_set(vols: Vec<Volume>, origin: Origin) -> Option<Output> {
+         path,
+         meta: FileMeta::Multipart(MultipartFile { parts, crypt: None }),
+         origin,
++        crc32: None,
+     })
+ }
+ 
+diff --git a/crates/queue/src/import/archive.rs b/crates/queue/src/import/archive.rs
+index 5118bf5b..28a69bc0 100644
+--- a/crates/queue/src/import/archive.rs
++++ b/crates/queue/src/import/archive.rs
+@@ -117,6 +117,8 @@ struct Member {
+     /// plaintext range there. They become slices only once the member is imported, so
+     /// a member left out never reads the ciphertext that seeds a slice.
+     chunks: Vec<(usize, Range<u64>)>,
++    /// From the last volume's header: the CRC of the whole file.
++    crc32: Option<u32>,
+ }
+ 
+ /// Reads `vols` as one group of RAR volumes. `named` says their file names put them in
+@@ -180,6 +182,7 @@ pub(super) async fn rar_set(
+                     open: false,
+                     parts: Vec::new(),
+                     chunks: Vec::new(),
++                    crc32: None,
+                 });
+                 members.last_mut().expect("pushed above")
+             };
+@@ -188,6 +191,9 @@ pub(super) async fn rar_set(
+             member.stored &= e.stored;
+             member.encrypted |= e.encrypted;
+             member.open = e.split_after;
++            if !e.split_after {
++                member.crc32 = e.crc32;
++            }
+             member.sized &= sizes_agree(member.size, e.size);
+             member.renamed |= member.name != e.name;
+             member.size = e.size.or(member.size);
+@@ -197,7 +203,7 @@ pub(super) async fn rar_set(
+     let mut out = Vec::new();
+     for (i, m) in members.into_iter().enumerate() {
+         // A member never imported needs no streamable flags.
+-        if job.blocks(&m.name) {
++        if job.blocks(&m.name, m.size) {
+             continue;
+         }
+         if m.open || headless.contains(&i) {
+@@ -244,6 +250,8 @@ pub(super) async fn rar_set(
+                                 source: NameSource::ArchiveHeader,
+                                 set,
+                             },
++                            // RAR5 stores an encrypted file's CRC keyed by the password.
++                            crc32: m.crc32.filter(|_| !m.encrypted),
+                         });
+                     }
+                 }
+@@ -294,6 +302,8 @@ pub(super) async fn rar_set(
+                     source: NameSource::ArchiveHeader,
+                     set,
+                 },
++                // RAR5 stores an encrypted file's CRC keyed by the password.
++                crc32: m.crc32.filter(|_| !m.encrypted),
+             });
+         }
+     }
+@@ -475,7 +485,7 @@ pub(super) async fn sevenzip_set(
+         // Mapping an entry rescans every volume's segments and may not await, so a large
+         // archive would otherwise run past the inspection deadline without a cancel point.
+         tokio::task::consume_budget().await;
+-        if job.blocks(&e.name) {
++        if job.blocks(&e.name, Some(e.size)) {
+             continue;
+         }
+         if e.encrypted {
+@@ -521,6 +531,7 @@ pub(super) async fn sevenzip_set(
+                     source: NameSource::ArchiveHeader,
+                     set,
+                 },
++                crc32: e.crc32,
+             });
+         }
+     }
+diff --git a/crates/queue/src/import/articles.rs b/crates/queue/src/import/articles.rs
+index d91437fd..e69acb0b 100644
+--- a/crates/queue/src/import/articles.rs
++++ b/crates/queue/src/import/articles.rs
+@@ -4,7 +4,7 @@
+ 
+ use std::future::Future;
+ 
+-use infinidysk_nntp::{Body, Expect, Workload};
++use infinidysk_nntp::{Body, BodyExpectation, Expect};
+ use tokio::task::JoinSet;
+ 
+ use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+@@ -52,19 +52,45 @@ where
+ /// A body, or `None` when every provider lacks it or holds it corrupt. With `begin`, an
+ /// article for another part of the posted file counts as corrupt.
+ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
++    Ok(
++        match fetch_expecting(job, id, begin.map(Expect::at), BodyExpectation::NONE).await? {
++            Fetched::Body(body) => Some(body),
++            Fetched::Missing | Fetched::Corrupt => None,
++        },
++    )
++}
++
++pub(super) enum Fetched {
++    Body(Body),
++    /// Every provider lacks it.
++    Missing,
++    /// No provider holds a copy that decodes and matches what was expected.
++    Corrupt,
++}
++
++/// [`fetch`] of a body that must also match `expected`; one that does not counts as corrupt.
++pub(super) async fn fetch_expecting(
++    job: &Job,
++    id: &str,
++    expect: Option<Expect>,
++    expected: BodyExpectation,
++) -> Result<Fetched, Error> {
+     use infinidysk_nntp::Error as E;
+-    let expect = begin.map(Expect::at);
++    let expected = BodyExpectation {
++        posted: job.posted,
++        ..expected
++    };
+     let (_slot, probe) = job.slot().await;
+     // After the slot: only the requests in flight can pass the budget.
+     job.charge()?;
+     job.progress.request();
+     let body = if job.inspected() {
+         job.client
+-            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
++            .body_unremembered(id, job.lane, job.workload, Some(&probe), expect, expected)
+             .await
+     } else {
+         job.client
+-            .body_with(id, Workload::Queue, Some(&probe), None, expect)
++            .body_in_lane(id, job.lane, job.workload, Some(&probe), expect, expected)
+             .await
+     };
+     job.progress.answer();
+@@ -72,11 +98,11 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
+     match body {
+         Ok(body) => {
+             job.received(body.data.len())?;
+-            Ok(Some(body))
++            Ok(Fetched::Body(body))
+         }
+         Err(E::NotFound) => {
+             job.missed(id);
+-            Ok(None)
++            Ok(Fetched::Missing)
+         }
+         Err(
+             E::CrcMismatch { .. }
+@@ -84,7 +110,7 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
+             | E::TooLarge
+             | E::InvalidArgument(_)
+             | E::Placement(_),
+-        ) => Ok(None),
++        ) => Ok(Fetched::Corrupt),
+         Err(error) => Err(Error::Retry(error)),
+     }
+ }
+@@ -96,7 +122,10 @@ pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
+     let mut attempt = 0;
+     let found = loop {
+         job.progress.request();
+-        let found = job.client.stat(id, Workload::Queue, Some(&probe)).await;
++        let found = job
++            .client
++            .stat_in_lane(id, job.lane, job.workload, Some(&probe), job.posted)
++            .await;
+         job.progress.answer();
+         match found {
+             Ok(()) => break Ok(true),
+diff --git a/crates/queue/src/import/check.rs b/crates/queue/src/import/check.rs
+index f3f75c8b..4ec43f40 100644
+--- a/crates/queue/src/import/check.rs
++++ b/crates/queue/src/import/check.rs
+@@ -11,7 +11,7 @@ use infinidysk_nntp::Articles;
+ 
+ use super::articles::{join_all, stat};
+ use super::progress::Step;
+-use super::{CONCURRENCY, Error, Job, Output, Verifier, Volume, failed, missing};
++use super::{Error, Job, Output, Verifier, Volume, failed, missing};
+ 
+ /// STATs a sample of the outputs' segments; after a confirmed miss outside media, samples
+ /// every output as well. An output with a miss is dropped, or fails the import when it is
+@@ -164,7 +164,7 @@ async fn stat_all(
+             (position, index, found)
+         },
+     ))
+-    .buffer_unordered(CONCURRENCY);
++    .buffer_unordered(job.concurrency);
+     let mut missed = HashSet::new();
+     let mut inconclusive: Option<(usize, Error)> = None;
+     while let Some((position, index, found)) = pending.next().await {
+diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
+index 21a8a6ca..8b874b64 100644
+--- a/crates/queue/src/import/inspect.rs
++++ b/crates/queue/src/import/inspect.rs
+@@ -1,7 +1,7 @@
+ //! Inspection: the planner run on an NZB that is never imported, and the report of what
+ //! it saw.
+ 
+-use std::collections::HashSet;
++use std::collections::{BTreeMap, HashSet};
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+@@ -81,6 +81,10 @@ struct Notes {
+     opaque: bool,
+     /// A limit was reached; stays set whatever became of the error.
+     exceeded: bool,
++    /// Files and members the block list dropped, with the largest size seen for the name.
++    blocked: BTreeMap<String, Option<u64>>,
++    /// Filtering left nothing to import.
++    emptied: bool,
+ }
+ 
+ struct Unread {
+@@ -272,6 +276,14 @@ pub struct Inspected {
+     pub set: Option<usize>,
+ }
+ 
++/// A file or member the block list dropped.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct BlockedFile {
++    pub name: String,
++    /// `None` when its archive does not record a size.
++    pub size: Option<u64>,
++}
++
+ /// What an inspection established about an NZB.
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ #[allow(
+@@ -293,6 +305,11 @@ pub struct Inspection {
+     pub limit_exceeded: bool,
+     /// An archive inside an archive stayed a file, so its members are not listed.
+     pub nested_archive_opaque: bool,
++    /// Files and members the block list dropped, which [`Self::files`] leaves out.
++    pub blocked: Vec<BlockedFile>,
++    /// Every name was read and the block list dropped all of them, so an import finds
++    /// nothing; [`Self::manifest_complete`] is false for that failure.
++    pub only_blocked: bool,
+     pub failure: Option<Failure>,
+     pub timings: Timings,
+     /// Article requests the planner issued for every NZB read; failover inside the client
+@@ -324,6 +341,20 @@ impl Job {
+             .is_some_and(|run| run.notes().failure.is_some())
+     }
+ 
++    pub(super) fn note_blocked(&self, name: &str, size: Option<u64>) {
++        let Some(run) = &self.inspection else {
++            return;
++        };
++        let mut notes = run.notes();
++        if let Some(known) = notes.blocked.get_mut(name) {
++            *known = (*known).max(size);
++        } else if notes.blocked.len() < run.limits.reported {
++            notes.blocked.insert(name.to_owned(), size);
++        } else {
++            notes.exceeded = true;
++        }
++    }
++
+     fn over(&self, why: &'static str) -> Error {
+         if let Some(run) = &self.inspection {
+             run.notes().exceeded = true;
+@@ -533,7 +564,16 @@ impl Inspector {
+         let started = Instant::now();
+         let limits = self.run.limits;
+         let (progress, run) = (Arc::clone(&self.progress), Arc::clone(&self.run));
+-        let job = &super::job(client, rules, password, progress, Some(run), None, false);
++        let job = &super::job(
++            client,
++            rules,
++            password,
++            progress,
++            Some(run),
++            None,
++            false,
++            super::posted(nzb),
++        );
+         let mut timings = Timings::default();
+         self.files_read = self.files_read.saturating_add(nzb.files.len());
+         let (planned, step) = if self.files_read > limits.files {
+@@ -597,6 +637,14 @@ impl Inspector {
+             .collect();
+         Level::Report(Inspection {
+             manifest_complete: listed && !notes.opaque && !notes.exceeded,
++            only_blocked: notes.emptied
++                && !notes.opaque
++                && !notes.exceeded
++                && !notes.blocked.is_empty(),
++            blocked: std::mem::take(&mut notes.blocked)
++                .into_iter()
++                .map(|(name, size)| BlockedFile { name, size })
++                .collect(),
+             files,
+             password_not_validated: notes
+                 .sets
+@@ -623,6 +671,7 @@ impl Inspector {
+         let listing = async {
+             let outputs = filter(outputs, job);
+             if outputs.is_empty() && self.run.notes().unread.is_empty() {
++                self.run.notes().emptied = true;
+                 return Err(failed("No importable files found."));
+             }
+             let limit = self.run.limits.reported;
+@@ -902,6 +951,7 @@ mod tests {
+             Some(Arc::clone(&inspector.run)),
+             None,
+             false,
++            None,
+         );
+         let output = Output {
+             path: vec!["Readable Name.txt".to_owned()],
+@@ -913,7 +963,10 @@ mod tests {
+                 source: NameSource::Subject,
+                 set: None,
+             },
++            crc32: None,
+         };
++        // Timers advance by the millisecond, and naming can finish within the first one.
++        tokio::time::sleep(Duration::from_millis(5)).await;
+         let result = inspector.files(&job, vec![output; 512], "job").await;
+         assert!(matches!(result, Err(Error::Limit(TIMED_OUT))));
+         assert!(inspector.run.notes().exceeded);
+@@ -982,6 +1035,7 @@ mod tests {
+             Some(Box::pin(async move {
+                 Ok(Some(Body {
+                     announced: data.len() as u64,
++                    name_crc: None,
+                     file_size: data.len() as u64,
+                     data,
+                     offset: 0,
+@@ -996,6 +1050,10 @@ mod tests {
+             repair: false,
+             inspection: Some(Arc::clone(&Inspector::default().run)),
+             requests: tokio::sync::Semaphore::new(CONCURRENCY),
++            lane: infinidysk_nntp::Lane::default(),
++            workload: infinidysk_nntp::Workload::Queue,
++            concurrency: CONCURRENCY,
++            posted: None,
+             progress: Arc::new(Progress::default()),
+             blocklist: vec![],
+             bodies: Mutex::default(),
+diff --git a/crates/queue/src/import/layout.rs b/crates/queue/src/import/layout.rs
+index 6897cd5e..b89d6106 100644
+--- a/crates/queue/src/import/layout.rs
++++ b/crates/queue/src/import/layout.rs
+@@ -112,11 +112,15 @@ pub(super) async fn layout(
+                     {
+                         short = gap;
+                     }
++                    trusted = true;
+                     measure(job, &name, &ids, complete, short).await?
+                 }
+             }
+         }
+-        _ => measure(job, &name, &ids, complete, short).await?,
++        _ => {
++            trusted = true;
++            measure(job, &name, &ids, complete, short).await?
++        }
+     };
+     for (id, held) in cached {
+         job.hold(id, held);
+@@ -141,6 +145,8 @@ pub(super) async fn layout(
+                 sizes_trusted: trusted,
+                 missing: Vec::new(),
+                 corrupt: Vec::new(),
++                posted_size: (trusted && end != total).then_some(total),
++                name_crc: first.name_crc,
+             },
+             offset: 0,
+             data: ByteRange { start: 0, end },
+diff --git a/crates/queue/src/import/outputs.rs b/crates/queue/src/import/outputs.rs
+index 6eca3f56..6fbdda61 100644
+--- a/crates/queue/src/import/outputs.rs
++++ b/crates/queue/src/import/outputs.rs
+@@ -21,7 +21,7 @@ pub(super) fn filter(outputs: Vec<Output>, job: &Job) -> Vec<Output> {
+         .into_iter()
+         .filter(|output| {
+             let (file, dirs) = output.path.split_last().expect("paths are never empty");
+-            if job.blocks(file) {
++            if job.blocks(file, Some(output.meta.size())) {
+                 return false;
+             }
+             let Some(size) = video_size(output) else {
+diff --git a/crates/queue/src/import/tests.rs b/crates/queue/src/import/tests.rs
+index 58ff8871..7ea097db 100644
+--- a/crates/queue/src/import/tests.rs
++++ b/crates/queue/src/import/tests.rs
+@@ -260,6 +260,7 @@ async fn plan_cached(
+         None,
+         None,
+         false,
++        None,
+     );
+     let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+         .await
+@@ -433,6 +434,7 @@ async fn bodies_the_cache_lets_go_of_are_cut_as_the_job_grows() {
+         None,
+         None,
+         false,
++        None,
+     );
+     let body = || Bytes::from(vec![7; 100_000]);
+     let cut = |data: Bytes| Held::cut(0, data, HEAD, 100_000 - TAIL);
+@@ -464,6 +466,7 @@ async fn growth_sweeps_visit_a_linear_number_of_entries() {
+         None,
+         None,
+         false,
++        None,
+     );
+     let mut next = SWEEP_EVERY;
+     let mut visits = 0;
+@@ -562,6 +565,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+             }
+             Ok(Some(Body {
+                 announced: data.len() as u64,
++                name_crc: None,
+                 data: Bytes::from_static(data),
+                 offset,
+                 file_size,
+@@ -576,6 +580,10 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+         repair: true,
+         inspection: None,
+         requests: Semaphore::new(CONCURRENCY),
++        lane: infinidysk_nntp::Lane::default(),
++        workload: Workload::Queue,
++        concurrency: CONCURRENCY,
++        posted: None,
+         progress: Arc::new(Progress::default()),
+         blocklist: vec![],
+         bodies: Mutex::default(),
+@@ -593,6 +601,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+     let output = |file: u8| Output {
+         path: vec![format!("source-{file}.bin")],
+         origin: POSTED,
++        crc32: None,
+         meta: FileMeta::Multipart(MultipartFile {
+             parts: vec![FilePart {
+                 segments: Segments {
+@@ -695,9 +704,18 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+ #[tokio::test]
+ async fn a_full_check_fails_at_the_first_missing_video_segment() {
+     use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+-    use infinidysk_testkit::LoopbackServer;
++    use infinidysk_testkit::{Impairment, LoopbackServer};
+ 
+-    let server = LoopbackServer::start(Vec::new()).await.unwrap();
++    // Replies come late, so every request slot the rules allow is taken first.
++    let server = LoopbackServer::start_impaired(
++        Vec::new(),
++        Impairment {
++            response_delay: Duration::from_millis(300),
++            ..Impairment::default()
++        },
++    )
++    .await
++    .unwrap();
+     let endpoint = Endpoint::new(
+         "127.0.0.1",
+         server.addr().port(),
+@@ -706,56 +724,65 @@ async fn a_full_check_fails_at_the_first_missing_video_segment() {
+         Duration::from_secs(5),
+     )
+     .unwrap();
+-    let config = PoolConfig {
+-        max_connections: 4,
+-        pipeline_depth: 4,
+-        idle_timeout: Duration::from_secs(5),
+-        min_connections: 0,
+-    };
+-    let client = Client::new([Provider {
+-        pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+-        key: "test".to_owned(),
+-        name: String::new(),
+-        priority: 0,
+-        backbone: None,
+-    }]);
+-    let job = Arc::new(Job {
+-        client: Arc::new(client),
+-        source: None,
+-        repair: false,
+-        requests: Semaphore::new(CONCURRENCY),
+-        progress: Arc::new(Progress::default()),
+-        blocklist: Vec::new(),
+-        bodies: Mutex::default(),
+-        password: None,
+-        keys: Mutex::default(),
+-        waits: Mutex::default(),
+-        inspection: None,
+-    });
+-    let output = Output {
+-        path: vec!["media.mkv".to_owned()],
+-        meta: FileMeta::Nzb(NzbFile {
+-            segments: Segments {
+-                items: (0..200)
+-                    .map(|index| Segment {
+-                        id: format!("missing-{index}@loopback"),
+-                        size: 1000,
+-                        ..Segment::default()
+-                    })
+-                    .collect(),
+-                sizes_trusted: true,
+-                ..Segments::default()
++    for (rules, concurrency) in [
++        (Rules::default(), CONCURRENCY),
++        (
++            Rules {
++                concurrency: 48,
++                ..Rules::default()
+             },
+-            proof: None,
+-        }),
+-        origin: POSTED,
+-    };
++            48,
++        ),
++    ] {
++        let config = PoolConfig {
++            max_connections: 4,
++            pipeline_depth: 4,
++            idle_timeout: Duration::from_secs(5),
++            min_connections: 0,
++        };
++        let client = Arc::new(Client::new([Provider {
++            pool: Pool::new(endpoint.clone(), config, Downloads::new(32)).unwrap(),
++            key: "test".to_owned(),
++            name: String::new(),
++            priority: 0,
++            backbone: None,
++        }]));
++        let job = job(
++            &client,
++            &rules,
++            None,
++            Arc::new(Progress::default()),
++            None,
++            None,
++            false,
++            None,
++        );
++        let output = Output {
++            path: vec!["media.mkv".to_owned()],
++            meta: FileMeta::Nzb(NzbFile {
++                segments: Segments {
++                    items: (0..200)
++                        .map(|index| Segment {
++                            id: format!("missing-{index}@loopback"),
++                            size: 1000,
++                            ..Segment::default()
++                        })
++                        .collect(),
++                    sizes_trusted: true,
++                    ..Segments::default()
++                },
++                proof: None,
++            }),
++            origin: POSTED,
++            crc32: None,
++        };
+ 
+-    let error = check_articles(&job, vec![output], 100).await.unwrap_err();
+-    assert!(matches!(&error, Error::Missing(_)), "{error}");
+-    assert_eq!(error.to_string(), missing("media.mkv").to_string());
+-    let issued = job.progress.issued.load(Ordering::Relaxed);
+-    assert!(issued > 0 && issued <= CONCURRENCY as u64, "{issued}");
++        let error = check_articles(&job, vec![output], 100).await.unwrap_err();
++        assert!(matches!(&error, Error::Missing(_)), "{error}");
++        assert_eq!(error.to_string(), missing("media.mkv").to_string());
++        let issued = job.progress.issued.load(Ordering::Relaxed);
++        assert_eq!(issued, concurrency as u64);
++    }
+ }
+ 
+ #[tokio::test]
+@@ -765,6 +792,10 @@ async fn key_derivations_wait_for_a_free_slot() {
+         source: None,
+         repair: false,
+         requests: Semaphore::new(CONCURRENCY),
++        lane: infinidysk_nntp::Lane::default(),
++        workload: Workload::Queue,
++        concurrency: CONCURRENCY,
++        posted: None,
+         progress: Arc::new(Progress::default()),
+         blocklist: Vec::new(),
+         bodies: Mutex::default(),
+@@ -809,6 +840,10 @@ async fn a_dropped_key_derivation_frees_its_slot() {
+         source: None,
+         repair: false,
+         requests: Semaphore::new(CONCURRENCY),
++        lane: infinidysk_nntp::Lane::default(),
++        workload: Workload::Queue,
++        concurrency: CONCURRENCY,
++        posted: None,
+         progress: Arc::new(Progress::default()),
+         blocklist: Vec::new(),
+         bodies: Mutex::default(),
+@@ -862,6 +897,7 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
+             crypt: None,
+         }),
+         origin: POSTED,
++        crc32: None,
+     };
+     let mut outputs = vec![
+         out("a1b2c3d4e5f6.mkv"),
+@@ -903,6 +939,7 @@ fn fails_full_discs_only_for_video_arrs() {
+             crypt: None,
+         }),
+         origin: POSTED,
++        crc32: None,
+     }];
+     assert!(require(&disc, &[media::Kind::Video], None).is_err());
+     assert!(
+@@ -928,6 +965,7 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
+             crypt: None,
+         }),
+         origin: POSTED,
++        crc32: None,
+     }];
+     assert!(matches!(
+         require(&disc, &[media::Kind::Video], dropped()),
+diff --git a/crates/queue/src/import/volume.rs b/crates/queue/src/import/volume.rs
+index e584c93d..ae55be31 100644
+--- a/crates/queue/src/import/volume.rs
++++ b/crates/queue/src/import/volume.rs
+@@ -366,6 +366,8 @@ impl Volume {
+                         sizes_trusted: part.segments.sizes_trusted,
+                         missing: Vec::new(),
+                         corrupt: Vec::new(),
++                        posted_size: part.segments.posted_size,
++                        name_crc: part.segments.name_crc,
+                     },
+                     offset,
+                     data: ByteRange {
+diff --git a/crates/queue/src/repair/identity.rs b/crates/queue/src/repair/identity.rs
+index 65e139c3..37e5d4ae 100644
+--- a/crates/queue/src/repair/identity.rs
++++ b/crates/queue/src/repair/identity.rs
+@@ -245,6 +245,7 @@ mod tests {
+     fn body(data: &'static [u8]) -> Body {
+         Body {
+             announced: data.len() as u64,
++            name_crc: None,
+             data: data.into(),
+             offset: 0,
+             file_size: data.len() as u64,
+diff --git a/crates/queue/src/repair/layout.rs b/crates/queue/src/repair/layout.rs
+index 2a282e06..2beb654f 100644
+--- a/crates/queue/src/repair/layout.rs
++++ b/crates/queue/src/repair/layout.rs
+@@ -247,6 +247,7 @@ mod tests {
+     fn body(part: u32, total: Option<u32>, file_size: u64) -> Body {
+         Body {
+             announced: 10,
++            name_crc: None,
+             data: vec![0; 10].into(),
+             offset: u64::from(part - 1) * 10,
+             file_size,
+diff --git a/crates/queue/src/repair/metadata.rs b/crates/queue/src/repair/metadata.rs
+index 056adcb8..b74b37bc 100644
+--- a/crates/queue/src/repair/metadata.rs
++++ b/crates/queue/src/repair/metadata.rs
+@@ -164,6 +164,8 @@ impl VerifiedSource {
+                 sizes_trusted: true,
+                 missing: Vec::new(),
+                 corrupt: Vec::new(),
++                posted_size: None,
++                name_crc: None,
+             },
+         })
+     }
+diff --git a/crates/queue/src/repair/mod.rs b/crates/queue/src/repair/mod.rs
+index e27ae97a..94c37143 100644
+--- a/crates/queue/src/repair/mod.rs
++++ b/crates/queue/src/repair/mod.rs
+@@ -974,6 +974,7 @@ mod tests {
+                 Box::pin(async {
+                     Ok(Some(Body {
+                         announced: 1,
++                        name_crc: None,
+                         data: bytes::Bytes::from_static(b"x"),
+                         offset: 0,
+                         file_size: 1,
+diff --git a/crates/queue/tests/nzb.rs b/crates/queue/tests/nzb.rs
+index a426e6fb..e66e13a0 100644
+--- a/crates/queue/tests/nzb.rs
++++ b/crates/queue/tests/nzb.rs
+@@ -357,3 +357,24 @@ fn only_the_declaration_that_opens_the_document_counts() {
+     let xml = one_file(&format!("{plain}{gap}{later}"), b"\xf4");
+     assert_eq!(subject(&xml), "\u{f4}");
+ }
++
++#[test]
++fn extreme_segment_numbers_count_as_a_gap_without_overflowing() {
++    for (low, high, gap) in [
++        (i64::MIN, i64::MAX, true),
++        (-1, i64::MAX, true),
++        (i64::MIN, 1, true),
++        (i64::MAX - 1, i64::MAX, true),
++        (-1, 0, false),
++    ] {
++        let xml = format!(
++            r#"<nzb><file subject="s"><segments>
++            <segment bytes="1" number="{low}">a@x</segment>
++            <segment bytes="1" number="{high}">b@x</segment>
++            </segments></file></nzb>"#
++        );
++        let nzb = parse(xml.as_bytes()).unwrap();
++        assert_eq!(nzb.files[0].gap, gap, "{low}..{high}");
++        assert_eq!(nzb.files[0].segments.len(), 2);
++    }
++}
+diff --git a/crates/queue/tests/repair.rs b/crates/queue/tests/repair.rs
+index a09e3232..f9707e05 100644
+--- a/crates/queue/tests/repair.rs
++++ b/crates/queue/tests/repair.rs
+@@ -943,6 +943,7 @@ async fn legacy_candidates_become_patches_only_after_complete_par2_verification(
+         Some(Box::pin(async {
+             Ok(Some(infinidysk_nntp::Body {
+                 announced: 7_000,
++                name_crc: None,
+                 data: data(100_000)[21_000..28_000].to_vec().into(),
+                 offset: 21_000,
+                 file_size: 100_000,
+-- 
+2.56.1
+

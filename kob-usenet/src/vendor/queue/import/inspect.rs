@@ -967,6 +967,8 @@ mod tests {
             },
             crc32: None,
         };
+        // Timers advance by the millisecond, and naming can finish within the first one.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let result = inspector.files(&job, vec![output; 512], "job").await;
         assert!(matches!(result, Err(Error::Limit(TIMED_OUT))));
         assert!(inspector.run.notes().exceeded);

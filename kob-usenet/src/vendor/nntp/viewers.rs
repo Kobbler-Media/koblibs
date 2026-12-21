@@ -166,6 +166,8 @@ mod tests {
         let viewers = Arc::new(Viewers::default());
         let request = viewers.enter();
         assert!(viewers.demanded());
+        // The hold lasts as long as the burst did, so give it one the check cannot outlast.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         drop(request);
         assert!(!viewers.demanded() && viewers.holding());
         tokio::time::timeout(Duration::from_millis(50), viewers.clear())

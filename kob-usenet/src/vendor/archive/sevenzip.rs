@@ -7,8 +7,8 @@
 use std::io::Read;
 use std::ops::Range;
 
-use crate::vendor::yenc::crc32;
 use lzma_rs::decompress::{Options, UnpackedSize};
+use simd_yenc::crc32;
 
 use crate::vendor::archive::Error;
 use crate::vendor::archive::crypt::{BLOCK, Cipher, Derived, Encryption, Kdf, MAX_LG2};

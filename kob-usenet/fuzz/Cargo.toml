@@ -13,6 +13,7 @@ members = ["."]
 [dependencies]
 kob-usenet = { path = ".." }
 libfuzzer-sys = "0.4.13"
+simd-yenc = "0.2.0"
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
 
 [[bin]]

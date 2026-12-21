@@ -7,7 +7,6 @@ src_root = UP / "crates"
 
 MODS = {
     "core": ("core", None),
-    "yenc": ("yenc", None),
     "nntp": ("nntp", None),
     "stream": ("stream", None),
     "archive": ("archive", None),
@@ -16,7 +15,6 @@ MODS = {
 }
 CRATE_MAP = {
     "infinidysk_core": "crate::vendor::core",
-    "infinidysk_yenc": "crate::vendor::yenc",
     "infinidysk_nntp": "crate::vendor::nntp",
     "infinidysk_stream": "crate::vendor::stream",
     "infinidysk_archive": "crate::vendor::archive",
@@ -83,6 +81,7 @@ for f in ["nzb.rs", "names.rs", "import.rs", *sorted(f"import/{p.name}" for p in
 v = vendor / "vfs"
 v.mkdir()
 v_reader = (src_root / "vfs/src/reader.rs").read_text()
+v_reader = replaced(v_reader, '"reader::tests::win_floor', '"vendor::vfs::reader::tests::win_floor')
 (v / "reader.rs").write_text(replaced(rewrite(v_reader, "vfs", CRATE_MAP), "    pub(crate) fn new(", "    pub fn new(", 1))
 (v / "mod.rs").write_text("""pub mod reader;
 
@@ -94,12 +93,17 @@ pub mod live {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    use bytes::Bytes;
     use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
     pub enum LiveReader {}
 
     impl LiveReader {
         pub fn set_end(&mut self, _: u64) {
+            match *self {}
+        }
+
+        pub fn poll_chunk(&mut self, _: &mut Context<'_>, _: usize) -> Poll<io::Result<Option<Bytes>>> {
             match *self {}
         }
     }
@@ -151,10 +155,6 @@ for m in ["nntp", "stream", "archive", "par2", "queue"]:
     if fx.exists():
         shutil.copytree(fx, tests / "fixtures" / m)
 
-yd = DST / "rapidyenc"
-if yd.exists():
-    shutil.rmtree(yd)
-shutil.copytree(src_root / "yenc/rapidyenc", yd, ignore=shutil.ignore_patterns(".git", "tool"))
 shutil.copy(UP / "LICENSE", DST / "src/vendor/LICENSE-infinidysk")
 (vendor / "mod.rs").write_text("""pub mod archive;
 pub mod core;
@@ -166,7 +166,6 @@ pub mod stubs;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod vfs;
-pub mod yenc;
 """)
 print("ok")
 mods = sorted(p.stem for p in tests.glob("*.rs"))

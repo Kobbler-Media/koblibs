@@ -1,6 +1,6 @@
 use kob_usenet::Purpose;
 use kob_usenet::vendor::testkit::Article;
-use kob_usenet::vendor::yenc::crc32;
+use simd_yenc::crc32;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::harness::{Rig, imported, output, read_whole, refused_or_absent, served};

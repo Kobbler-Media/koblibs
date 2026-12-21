@@ -100,7 +100,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vendor::yenc::encode;
+    use simd_yenc::encode;
 
     fn stuffed(data: &[u8], line: u16) -> Vec<u8> {
         let mut out = Vec::new();

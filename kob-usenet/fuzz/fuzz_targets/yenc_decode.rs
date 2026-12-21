@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use kob_usenet::vendor::nntp::{BodyExpectation, Connection, Endpoint, TlsMode};
-use kob_usenet::vendor::yenc::{DecodeEnd, DecoderState, decode, decode_incremental};
 use libfuzzer_sys::fuzz_target;
+use simd_yenc::{DecodeEnd, DecoderState, decode, decode_incremental};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
