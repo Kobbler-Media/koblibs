@@ -61,6 +61,8 @@ pub struct Demand(Arc<DemandInner>);
 
 #[derive(Debug)]
 struct DemandInner {
+    /// Leaves the connections kept warm to playback; see [`Demand::copy_ahead`].
+    copy: bool,
     blockers: AtomicUsize,
     unramped: AtomicBool,
     promoted: Notify,
@@ -148,7 +150,19 @@ impl Demand {
     /// A speculative stream read-ahead fetch; promotes while any [`Blocker`] is held.
     #[must_use]
     pub fn read_ahead() -> Self {
+        Self::ahead(false)
+    }
+
+    /// Read-ahead that copies a file rather than playing it: until something blocks on it,
+    /// it leaves the connections kept warm for the viewer's next seek.
+    #[must_use]
+    pub fn copy_ahead() -> Self {
+        Self::ahead(true)
+    }
+
+    fn ahead(copy: bool) -> Self {
         Self(Arc::new(DemandInner {
+            copy,
             blockers: AtomicUsize::new(0),
             unramped: AtomicBool::new(false),
             promoted: Notify::new(),
@@ -163,6 +177,7 @@ impl Demand {
     #[must_use]
     pub fn blocking() -> Self {
         Self(Arc::new(DemandInner {
+            copy: false,
             blockers: AtomicUsize::new(1),
             unramped: AtomicBool::new(true),
             promoted: Notify::new(),
@@ -243,6 +258,10 @@ impl Demand {
     #[must_use]
     pub fn is_blocking(&self) -> bool {
         self.0.blockers.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn leaves_warm(&self) -> bool {
+        self.0.copy && !self.is_blocking()
     }
 
     /// The current blocking interval's identity if blocking, or `None` if read-ahead.

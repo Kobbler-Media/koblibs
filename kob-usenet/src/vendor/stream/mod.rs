@@ -707,6 +707,14 @@ impl SegmentReader {
         !matches!(self.rank, Some(Rank::Ahead))
     }
 
+    fn demand(&self) -> Demand {
+        if self.blocks() {
+            Demand::read_ahead()
+        } else {
+            Demand::copy_ahead()
+        }
+    }
+
     /// Waits for each article to finish decoding and validate any posted CRC before
     /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
     /// gap handling. Stops any in-flight partial streams while keeping served ranges for
@@ -1088,7 +1096,7 @@ impl SegmentReader {
                     Some(blocker),
                 )
             } else {
-                let demand = Demand::read_ahead();
+                let demand = self.demand();
                 (
                     Mode::Stream {
                         demand: demand.clone(),
@@ -1369,7 +1377,7 @@ impl SegmentReader {
             expect: ExpectPolicy::Head(Arc::clone(&expect)),
             ..hole
         };
-        let demand = Demand::read_ahead();
+        let demand = self.demand();
         let blocker = self.blocks().then(|| demand.block());
         let task = crate::vendor::nntp::spawn_named("playback-fetch", {
             let demand = demand.clone();

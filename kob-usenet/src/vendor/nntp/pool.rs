@@ -2818,8 +2818,7 @@ impl Pool {
             let fallback_armed = fresh.is_some_and(|f| now >= f.fallback_at);
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            // Read-ahead leaves what downloads leave: the reader's next seek needs it.
-            let waited = stream && budget.demand.is_none_or(Demand::is_blocking);
+            let viewing = stream && !budget.demand.is_some_and(Demand::leaves_warm);
             let (reserved, live, usable_live, rerun, defer_bg, held, peer_wake) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
@@ -2877,9 +2876,9 @@ impl Pool {
                 }
                 // Downloads add nothing to a few sockets, which drain and stand idle for the
                 // next seek. A cold idle one is no use to it: they take that instead.
-                let kept = match (stream, waited) {
-                    (_, true) => 0,
-                    (true, false) => self.warm.wanted_by_read_ahead(limit),
+                let kept = match (viewing, stream) {
+                    (true, _) => 0,
+                    (false, true) => self.warm.wanted_by_copy(limit),
                     (false, false) => self.warm.wanted(),
                 };
                 let left_alone: Vec<u32> = if kept == 0 {
@@ -2917,7 +2916,7 @@ impl Pool {
                         let effective_load = load.saturating_add(usize::from(indebted));
                         let yield_idle = reserve_for_fresh && load == 0;
                         // Playback takes a warm idle socket first, downloads a cold one.
-                        let other_warmth = playing && load == 0 && is_warm(&w.link) != waited;
+                        let other_warmth = playing && load == 0 && is_warm(&w.link) != viewing;
                         // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
                         // low-concurrency bursts reuse warm TCP congestion windows under
                         // Linux tcp_slow_start_after_idle without favoring slow finishers;

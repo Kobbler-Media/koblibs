@@ -2,6 +2,7 @@
 
 //! Exact reads fail on a damaged file like analysis reads, but are fetched like playback.
 
+use std::io::SeekFrom;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,8 @@ use kob_usenet::vendor::nntp::{
     Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode, Workload,
 };
 use kob_usenet::vendor::stream::{Layout, Rank, Segment, SegmentReader};
-use kob_usenet::vendor::testkit::{Corpus, LoopbackServer};
-use tokio::io::AsyncReadExt;
+use kob_usenet::vendor::testkit::{Corpus, Impairment, LoopbackServer};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const SIZE: usize = 64 * 1024;
 /// Far above every limit under test, so waiting it out shows as a failure.
@@ -168,4 +169,48 @@ async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
     let mut rest = Vec::new();
     assert!(reader.read_to_end(&mut rest).await.is_err());
     assert!(rest.len() < SIZE);
+}
+
+/// A provider sends slowly on a connection that has stood idle, so the articles right after
+/// a seek need the warm ones as much as the first does.
+#[tokio::test]
+async fn playback_reads_on_with_the_warm_connections_and_a_copy_ahead_leaves_some() {
+    const KEPT: usize = 4;
+    let corpus = Corpus::generate(1025, 8 + KEPT, SIZE);
+    for (rank, on_warm_only) in [(Rank::Playback, true), (Rank::Ahead, false)] {
+        let server = LoopbackServer::start_impaired(
+            corpus.articles.clone(),
+            Impairment {
+                response_delay: Duration::from_millis(50),
+                ..Impairment::default()
+            },
+        )
+        .await
+        .unwrap();
+        let client = client(&server, 16);
+        let opening = corpus.articles[..8].iter().map(|article| {
+            let (client, id) = (Arc::clone(&client), article.message_id.clone());
+            tokio::spawn(async move { client.body(&id, Workload::Stream, None).await.map(drop) })
+        });
+        for opened in opening.collect::<Vec<_>>() {
+            opened.await.unwrap().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let cold = || {
+            let stats = client.stats().remove(0);
+            let ages = stats.connections.iter().filter_map(|c| c.since_byte);
+            ages.filter(|age| *age > Duration::from_secs(1)).count()
+        };
+        let before = cold();
+        assert_eq!(before, 8 - KEPT);
+        let mut reader = streaming(&client, &corpus, rank);
+        reader
+            .seek(SeekFrom::Start((8 * SIZE) as u64))
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, corpus.data[8 * SIZE..], "{rank:?}");
+        assert_eq!(cold() == before, on_warm_only, "{rank:?}");
+    }
 }

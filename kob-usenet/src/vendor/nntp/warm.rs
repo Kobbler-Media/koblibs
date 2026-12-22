@@ -83,8 +83,8 @@ impl Warm {
         }
     }
 
-    /// Read-ahead is what the viewer sees next, so on a small pool it gives up less.
-    pub(crate) fn wanted_by_read_ahead(&self, connections: usize) -> usize {
+    /// What a copy made ahead of a viewer leaves. They watch it next, so it gives up less.
+    pub(crate) fn wanted_by_copy(&self, connections: usize) -> usize {
         self.wanted().min(connections / 8)
     }
 
