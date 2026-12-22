@@ -165,13 +165,14 @@ pub enum ServiceKind {
     /// `HeavyKind::Ltx` would overwrite ltx-video's own drain/unload URL and the
     /// gate would evict the wrong container.
     MinimaxH3,
-    /// SPAR3D + RigAnything image-to-rig worker. Separate budget line: it
-    /// peaks on demand and must not be accounted as a vision/matting request.
-    Spar3d,
+    /// flito — photo → textured, rigged GLB in one small process. Separate
+    /// budget line: it peaks on demand and must not be accounted as a
+    /// vision/matting request.
+    Flito,
     /// longcat-rig `avatar_server` — photo → rigged LOD ladder → prompted
-    /// animation. Its OWN budget line rather than a second `Spar3d` slot: the
+    /// animation. Its OWN budget line rather than a second `Flito` slot: the
     /// two solve the same problem and share nothing, and this one peaks around
-    /// 8.7 GiB against spar3d's 2.6 — accounting a rig against spar3d's
+    /// 8.7 GiB against flito's 0.7 — accounting a rig against flito's
     /// reservation would let the scheduler admit a co-tenant onto a 12 GB card
     /// that has no room for one. Its deployment usually pins it to one card by UUID.
     Pixal3d,
@@ -196,7 +197,7 @@ impl ServiceKind {
         ServiceKind::Sa3,
         ServiceKind::Krea2,
         ServiceKind::MinimaxH3,
-        ServiceKind::Spar3d,
+        ServiceKind::Flito,
         ServiceKind::Pixal3d,
         ServiceKind::TextEmbed,
     ];
@@ -215,7 +216,7 @@ impl ServiceKind {
             ServiceKind::Sa3 => "sa3",
             ServiceKind::Krea2 => "krea2",
             ServiceKind::MinimaxH3 => "minimax_h3",
-            ServiceKind::Spar3d => "spar3d",
+            ServiceKind::Flito => "flito",
             ServiceKind::Pixal3d => "pixal3d",
             ServiceKind::TextEmbed => "text_embed",
         }
@@ -237,7 +238,7 @@ impl ServiceKind {
             "sa3" => Some(ServiceKind::Sa3),
             "krea2" => Some(ServiceKind::Krea2),
             "minimax_h3" => Some(ServiceKind::MinimaxH3),
-            "spar3d" => Some(ServiceKind::Spar3d),
+            "flito" => Some(ServiceKind::Flito),
             "pixal3d" => Some(ServiceKind::Pixal3d),
             "text_embed" => Some(ServiceKind::TextEmbed),
             _ => None,
@@ -563,7 +564,7 @@ impl GpuLock {
                 AtomicBool::new(true), // Sa3
                 AtomicBool::new(true), // Krea2
                 AtomicBool::new(true), // MinimaxH3
-                AtomicBool::new(true), // Spar3d
+                AtomicBool::new(true), // Flito
                 AtomicBool::new(true), // Pixal3d
                 AtomicBool::new(true), // TextEmbed
             ]),
@@ -1469,7 +1470,7 @@ impl GpuLock {
                 // Drain/unload services go via `evict_for_placement` → `post`.
                 false
             }
-            ServiceKind::Spar3d | ServiceKind::Pixal3d => {
+            ServiceKind::Flito | ServiceKind::Pixal3d => {
                 // Acquire-only budget lines: nothing registers a URL for either with
                 // the gate, so there is no worker endpoint to SIGKILL.
                 //

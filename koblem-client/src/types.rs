@@ -8,28 +8,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
-// ── Image → rig (SPAR3D + RigAnything) ────────────────────────────────
+// ── Image → rig (flito) ───────────────────────────────────────────────
 
 /// Texture policy for a generated game-ready GLB. `ProjectFront` preserves
-/// source-detail on the visible side; `TwoSidedMirror` is ONLY for explicitly
-/// symmetric side-on props (text and characters must not use it).
+/// source-detail on the visible side.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RigTextureMode {
     Generated,
     #[default]
     ProjectFront,
-    TwoSidedMirror,
-}
-
-/// Semantic intent emitted by the character-writing model.  The image-to-rig
-/// worker asks SAM3 for each named part and only labels a RigAnything joint
-/// when its visible skin weights overlap that mask confidently.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RigSemanticPart {
-    pub name: String,
-    pub motion: String,
-    pub count: u32,
 }
 
 /// JSON request accepted by Koblem's image-to-rig endpoint. The image itself
@@ -41,17 +29,13 @@ pub struct ImageToRigRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub texture_mode: RigTextureMode,
-    /// Native source texture resolution for projective baking. The service
-    /// currently supports 512 and 1024; absent means its production default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_texture_resolution: Option<u32>,
     /// Request ordinary glTF skin data. It stays opt-in for generic API users;
     /// Paperworld turns it on for a character and still treats an unmapped rig
     /// as static/root-bob rather than a generic humanoid animation target.
     #[serde(default)]
     pub rig: bool,
-    /// Run RMBG-2.0 first. This is default-on for UI/API consumers because
-    /// SPAR3D conditions best on a transparent cutout.
+    /// Cut the subject out even if the image already has transparency. An
+    /// opaque image is always cut out.
     #[serde(default = "default_remove_background")]
     pub remove_background: bool,
     /// Emit plain, independently loadable LOD1 and LOD2 GLBs alongside the
@@ -59,10 +43,6 @@ pub struct ImageToRigRequest {
     /// selecting whole GLBs by distance works in ordinary glTF runtimes.
     #[serde(default = "default_generate_lods")]
     pub generate_lods: bool,
-    /// Optional character intent, for example arm/swing ×2 and head/bob ×1.
-    /// Absent preserves the generic RigAnything naming contract.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_parts: Option<Vec<RigSemanticPart>>,
 }
 
 fn default_remove_background() -> bool {
@@ -78,11 +58,9 @@ impl Default for ImageToRigRequest {
         Self {
             seed: None,
             texture_mode: RigTextureMode::ProjectFront,
-            source_texture_resolution: Some(1024),
             rig: false,
             remove_background: true,
             generate_lods: true,
-            semantic_parts: None,
         }
     }
 }
@@ -103,9 +81,6 @@ pub struct ImageToRigResponse {
     #[serde(default)]
     pub generate_lods: bool,
     pub texture_mode: RigTextureMode,
-    pub source_texture_resolution: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matting_elapsed_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_wall_seconds: Option<f64>,
     #[serde(default)]
@@ -119,12 +94,6 @@ pub struct ImageToRigProps {
     pub configured: bool,
     #[serde(default)]
     pub healthy: bool,
-    #[serde(default)]
-    pub supports_project_front: bool,
-    #[serde(default)]
-    pub supports_two_sided_mirror: bool,
-    #[serde(default)]
-    pub source_texture_resolutions: Vec<u32>,
 }
 
 // ── Grammar mode (GBNF selection at the sampling level) ─────────────
