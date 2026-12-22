@@ -68,3 +68,14 @@ fn the_default_memory_budget_covers_readers_flights_and_repair_under_a_gibibyte(
     assert!(config.memory_budget_bytes() < 1 << 30);
     assert!(config.cache_read_ahead_bytes <= config.read_budget_bytes as u64);
 }
+
+/// Downloads take every request slot a stream leaves, so caching ahead has to be able to
+/// ask for more than the pool can hold.
+#[test]
+fn caching_ahead_can_fill_a_large_account_by_itself() {
+    const ARTICLE: u64 = 700 << 10;
+    const CONNECTIONS: u64 = 100;
+    let config = EngineConfig::new("/data".into(), Vec::new());
+    let requests = config.cache_read_ahead_bytes / ARTICLE;
+    assert!(requests > CONNECTIONS * config.pipeline_depth as u64);
+}

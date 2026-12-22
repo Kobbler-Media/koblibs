@@ -174,10 +174,14 @@ async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
 /// A provider sends slowly on a connection that has stood idle, so the articles right after
 /// a seek need the warm ones as much as the first does.
 #[tokio::test]
-async fn playback_reads_on_with_the_warm_connections_and_a_copy_ahead_leaves_some() {
+async fn playback_opens_on_the_warm_connections_and_what_is_far_ahead_leaves_some() {
     const KEPT: usize = 4;
-    let corpus = Corpus::generate(1025, 8 + KEPT, SIZE);
-    for (rank, on_warm_only) in [(Rank::Playback, true), (Rank::Ahead, false)] {
+    for (rank, articles, on_warm_only) in [
+        (Rank::Playback, KEPT, true),
+        (Rank::Playback, KEPT + 2, false),
+        (Rank::Ahead, KEPT, false),
+    ] {
+        let corpus = Corpus::generate(1025, 8 + articles, SIZE);
         let server = LoopbackServer::start_impaired(
             corpus.articles.clone(),
             Impairment {
@@ -211,6 +215,6 @@ async fn playback_reads_on_with_the_warm_connections_and_a_copy_ahead_leaves_som
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, corpus.data[8 * SIZE..], "{rank:?}");
-        assert_eq!(cold() == before, on_warm_only, "{rank:?}");
+        assert_eq!(cold() == before, on_warm_only, "{rank:?} {articles}");
     }
 }

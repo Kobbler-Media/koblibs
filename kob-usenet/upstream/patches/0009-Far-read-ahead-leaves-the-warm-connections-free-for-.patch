@@ -1,27 +1,27 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 49420c67821a814dd00b9b9bc55c85b328abcf26 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 13:27:35 +1100
-Subject: [PATCH 9/9] A copy made ahead of a viewer leaves the warm connections
- free for their next seek
+Subject: [PATCH] Far read-ahead leaves the warm connections free for the next
+ seek
 
 ---
- crates/nntp/src/downloads.rs | 19 ++++++++++++++
- crates/nntp/src/pool.rs      |  9 +++++--
+ crates/nntp/src/downloads.rs | 19 +++++++++++++
+ crates/nntp/src/pool.rs      |  9 ++++--
  crates/nntp/src/warm.rs      |  5 ++++
- crates/stream/src/lib.rs     | 12 +++++++--
- crates/stream/tests/exact.rs | 49 ++++++++++++++++++++++++++++++++++--
- 5 files changed, 88 insertions(+), 6 deletions(-)
+ crates/stream/src/lib.rs     | 11 ++++++--
+ crates/stream/tests/exact.rs | 53 ++++++++++++++++++++++++++++++++++--
+ 5 files changed, 91 insertions(+), 6 deletions(-)
 
 diff --git a/crates/nntp/src/downloads.rs b/crates/nntp/src/downloads.rs
-index f22dc475..68d72ac0 100644
+index f22dc475..ae4e8491 100644
 --- a/crates/nntp/src/downloads.rs
 +++ b/crates/nntp/src/downloads.rs
 @@ -61,6 +61,8 @@ pub struct Demand(Arc<DemandInner>);
  
  #[derive(Debug)]
  struct DemandInner {
-+    /// Leaves the connections kept warm to playback; see [`Demand::copy_ahead`].
-+    copy: bool,
++    /// Leaves the connections kept warm to playback; see [`Demand::far_ahead`].
++    far: bool,
      blockers: AtomicUsize,
      unramped: AtomicBool,
      promoted: Notify,
@@ -29,19 +29,19 @@ index f22dc475..68d72ac0 100644
      /// A speculative stream read-ahead fetch; promotes while any [`Blocker`] is held.
      #[must_use]
      pub fn read_ahead() -> Self {
-+        Self::ahead(false)
++        Self::speculative(false)
 +    }
 +
-+    /// Read-ahead that copies a file rather than playing it: until something blocks on it,
-+    /// it leaves the connections kept warm for the viewer's next seek.
++    /// Read-ahead nobody needs soon: until something blocks on it, it leaves the
++    /// connections kept warm for the viewer's next seek.
 +    #[must_use]
-+    pub fn copy_ahead() -> Self {
-+        Self::ahead(true)
++    pub fn far_ahead() -> Self {
++        Self::speculative(true)
 +    }
 +
-+    fn ahead(copy: bool) -> Self {
++    fn speculative(far: bool) -> Self {
          Self(Arc::new(DemandInner {
-+            copy,
++            far,
              blockers: AtomicUsize::new(0),
              unramped: AtomicBool::new(false),
              promoted: Notify::new(),
@@ -49,7 +49,7 @@ index f22dc475..68d72ac0 100644
      #[must_use]
      pub fn blocking() -> Self {
          Self(Arc::new(DemandInner {
-+            copy: false,
++            far: false,
              blockers: AtomicUsize::new(1),
              unramped: AtomicBool::new(true),
              promoted: Notify::new(),
@@ -58,14 +58,14 @@ index f22dc475..68d72ac0 100644
      }
  
 +    pub(crate) fn leaves_warm(&self) -> bool {
-+        self.0.copy && !self.is_blocking()
++        self.0.far && !self.is_blocking()
 +    }
 +
      /// The current blocking interval's identity if blocking, or `None` if read-ahead.
      /// Changes only when a new blocking interval starts after a demotion (`0 -> 1`).
      #[cfg(test)]
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 91f66705..01dd787e 100644
+index 91f66705..7f703f9f 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
 @@ -2816,6 +2816,7 @@ impl Pool {
@@ -83,7 +83,7 @@ index 91f66705..01dd787e 100644
 -                let kept = if stream { 0 } else { self.warm.wanted() };
 +                let kept = match (viewing, stream) {
 +                    (true, _) => 0,
-+                    (false, true) => self.warm.wanted_by_copy(limit),
++                    (false, true) => self.warm.wanted_by_far_ahead(limit),
 +                    (false, false) => self.warm.wanted(),
 +                };
                  let left_alone: Vec<u32> = if kept == 0 {
@@ -99,15 +99,15 @@ index 91f66705..01dd787e 100644
                          // low-concurrency bursts reuse warm TCP congestion windows under
                          // Linux tcp_slow_start_after_idle without favoring slow finishers;
 diff --git a/crates/nntp/src/warm.rs b/crates/nntp/src/warm.rs
-index 52f306d2..fcf1ff14 100644
+index 52f306d2..766dd939 100644
 --- a/crates/nntp/src/warm.rs
 +++ b/crates/nntp/src/warm.rs
 @@ -83,6 +83,11 @@ impl Warm {
          }
      }
  
-+    /// What a copy made ahead of a viewer leaves. They watch it next, so it gives up less.
-+    pub(crate) fn wanted_by_copy(&self, connections: usize) -> usize {
++    /// What far read-ahead leaves. The viewer watches it next, so it gives up less.
++    pub(crate) fn wanted_by_far_ahead(&self, connections: usize) -> usize {
 +        self.wanted().min(connections / 8)
 +    }
 +
@@ -115,44 +115,43 @@ index 52f306d2..fcf1ff14 100644
          self.kept.load(Ordering::Relaxed) > self.wanted()
      }
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 8d082ab7..686d79fd 100644
+index 8d082ab7..7f37a9ea 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -707,6 +707,14 @@ impl SegmentReader {
-         !matches!(self.rank, Some(Rank::Ahead))
-     }
- 
-+    fn demand(&self) -> Demand {
-+        if self.blocks() {
-+            Demand::read_ahead()
-+        } else {
-+            Demand::copy_ahead()
-+        }
-+    }
-+
-     /// Waits for each article to finish decoding and validate any posted CRC before
-     /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
-     /// gap handling. Stops any in-flight partial streams while keeping served ranges for
-@@ -1088,7 +1096,7 @@ impl SegmentReader {
+@@ -59,6 +59,9 @@ const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
+ /// Segments at least this large open with [`INITIAL_AHEAD_BYTES`] instead of
+ /// [`SMALL_INITIAL_AHEAD_BYTES`].
+ const RAMP_SEGMENT_BYTES: u64 = 1024 * 1024;
++/// Articles from a seek that may take the connections kept warm. Later ones have time to
++/// spare, and leave them for the next seek.
++const OPENING: usize = 4;
+ /// Reads shorter than this (to end of file) do not prewarm connections.
+ const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
+ /// A head fetch slower than this multiple of the reader's median fetch time, and at
+@@ -1088,7 +1091,11 @@ impl SegmentReader {
                      Some(blocker),
                  )
              } else {
 -                let demand = Demand::read_ahead();
-+                let demand = self.demand();
++                let demand = if self.blocks() && index.saturating_sub(read_index) < OPENING {
++                    Demand::read_ahead()
++                } else {
++                    Demand::far_ahead()
++                };
                  (
                      Mode::Stream {
                          demand: demand.clone(),
-@@ -1369,7 +1377,7 @@ impl SegmentReader {
+@@ -1369,7 +1376,7 @@ impl SegmentReader {
              expect: ExpectPolicy::Head(Arc::clone(&expect)),
              ..hole
          };
 -        let demand = Demand::read_ahead();
-+        let demand = self.demand();
++        let demand = Demand::far_ahead();
          let blocker = self.blocks().then(|| demand.block());
          let task = infinidysk_nntp::spawn_named("playback-fetch", {
              let demand = demand.clone();
 diff --git a/crates/stream/tests/exact.rs b/crates/stream/tests/exact.rs
-index 22f114d2..a5b220da 100644
+index 22f114d2..d286f376 100644
 --- a/crates/stream/tests/exact.rs
 +++ b/crates/stream/tests/exact.rs
 @@ -2,6 +2,7 @@
@@ -174,7 +173,7 @@ index 22f114d2..a5b220da 100644
  
  const SIZE: usize = 64 * 1024;
  /// Far above every limit under test, so waiting it out shows as a failure.
-@@ -169,3 +170,47 @@ async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
+@@ -169,3 +170,51 @@ async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
      assert!(reader.read_to_end(&mut rest).await.is_err());
      assert!(rest.len() < SIZE);
  }
@@ -182,10 +181,14 @@ index 22f114d2..a5b220da 100644
 +/// A provider sends slowly on a connection that has stood idle, so the articles right after
 +/// a seek need the warm ones as much as the first does.
 +#[tokio::test]
-+async fn playback_reads_on_with_the_warm_connections_and_a_copy_ahead_leaves_some() {
++async fn playback_opens_on_the_warm_connections_and_what_is_far_ahead_leaves_some() {
 +    const KEPT: usize = 4;
-+    let corpus = Corpus::generate(1025, 8 + KEPT, SIZE);
-+    for (rank, on_warm_only) in [(Rank::Playback, true), (Rank::Ahead, false)] {
++    for (rank, articles, on_warm_only) in [
++        (Rank::Playback, KEPT, true),
++        (Rank::Playback, KEPT + 2, false),
++        (Rank::Ahead, KEPT, false),
++    ] {
++        let corpus = Corpus::generate(1025, 8 + articles, SIZE);
 +        let server = LoopbackServer::start_impaired(
 +            corpus.articles.clone(),
 +            Impairment {
@@ -219,6 +222,9 @@ index 22f114d2..a5b220da 100644
 +        let mut rest = Vec::new();
 +        reader.read_to_end(&mut rest).await.unwrap();
 +        assert_eq!(rest, corpus.data[8 * SIZE..], "{rank:?}");
-+        assert_eq!(cold() == before, on_warm_only, "{rank:?}");
++        assert_eq!(cold() == before, on_warm_only, "{rank:?} {articles}");
 +    }
 +}
+-- 
+2.56.1
+

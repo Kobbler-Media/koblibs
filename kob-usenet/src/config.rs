@@ -100,10 +100,10 @@ impl EngineConfig {
             nzb_cache_bytes: 256 << 20,
             release_cache_bytes: 1 << 30,
             maintenance_interval: Duration::from_secs(30),
-            read_ahead_bytes: 32 << 20,
-            cache_read_ahead_bytes: 64 << 20,
+            read_ahead_bytes: 96 << 20,
+            cache_read_ahead_bytes: 192 << 20,
             flight_cache_bytes: 96 << 20,
-            read_budget_bytes: 384 << 20,
+            read_budget_bytes: 512 << 20,
             download: DownloadConfig::default(),
         }
     }

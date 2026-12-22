@@ -61,8 +61,8 @@ pub struct Demand(Arc<DemandInner>);
 
 #[derive(Debug)]
 struct DemandInner {
-    /// Leaves the connections kept warm to playback; see [`Demand::copy_ahead`].
-    copy: bool,
+    /// Leaves the connections kept warm to playback; see [`Demand::far_ahead`].
+    far: bool,
     blockers: AtomicUsize,
     unramped: AtomicBool,
     promoted: Notify,
@@ -150,19 +150,19 @@ impl Demand {
     /// A speculative stream read-ahead fetch; promotes while any [`Blocker`] is held.
     #[must_use]
     pub fn read_ahead() -> Self {
-        Self::ahead(false)
+        Self::speculative(false)
     }
 
-    /// Read-ahead that copies a file rather than playing it: until something blocks on it,
-    /// it leaves the connections kept warm for the viewer's next seek.
+    /// Read-ahead nobody needs soon: until something blocks on it, it leaves the
+    /// connections kept warm for the viewer's next seek.
     #[must_use]
-    pub fn copy_ahead() -> Self {
-        Self::ahead(true)
+    pub fn far_ahead() -> Self {
+        Self::speculative(true)
     }
 
-    fn ahead(copy: bool) -> Self {
+    fn speculative(far: bool) -> Self {
         Self(Arc::new(DemandInner {
-            copy,
+            far,
             blockers: AtomicUsize::new(0),
             unramped: AtomicBool::new(false),
             promoted: Notify::new(),
@@ -177,7 +177,7 @@ impl Demand {
     #[must_use]
     pub fn blocking() -> Self {
         Self(Arc::new(DemandInner {
-            copy: false,
+            far: false,
             blockers: AtomicUsize::new(1),
             unramped: AtomicBool::new(true),
             promoted: Notify::new(),
@@ -261,7 +261,7 @@ impl Demand {
     }
 
     pub(crate) fn leaves_warm(&self) -> bool {
-        self.0.copy && !self.is_blocking()
+        self.0.far && !self.is_blocking()
     }
 
     /// The current blocking interval's identity if blocking, or `None` if read-ahead.

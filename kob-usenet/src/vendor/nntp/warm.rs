@@ -83,8 +83,8 @@ impl Warm {
         }
     }
 
-    /// What a copy made ahead of a viewer leaves. They watch it next, so it gives up less.
-    pub(crate) fn wanted_by_copy(&self, connections: usize) -> usize {
+    /// What far read-ahead leaves. The viewer watches it next, so it gives up less.
+    pub(crate) fn wanted_by_far_ahead(&self, connections: usize) -> usize {
         self.wanted().min(connections / 8)
     }
 

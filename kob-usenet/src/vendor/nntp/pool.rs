@@ -2878,7 +2878,7 @@ impl Pool {
                 // next seek. A cold idle one is no use to it: they take that instead.
                 let kept = match (viewing, stream) {
                     (true, _) => 0,
-                    (false, true) => self.warm.wanted_by_copy(limit),
+                    (false, true) => self.warm.wanted_by_far_ahead(limit),
                     (false, false) => self.warm.wanted(),
                 };
                 let left_alone: Vec<u32> = if kept == 0 {

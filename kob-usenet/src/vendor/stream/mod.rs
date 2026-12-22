@@ -59,6 +59,9 @@ const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
 /// Segments at least this large open with [`INITIAL_AHEAD_BYTES`] instead of
 /// [`SMALL_INITIAL_AHEAD_BYTES`].
 const RAMP_SEGMENT_BYTES: u64 = 1024 * 1024;
+/// Articles from a seek that may take the connections kept warm. Later ones have time to
+/// spare, and leave them for the next seek.
+const OPENING: usize = 4;
 /// Reads shorter than this (to end of file) do not prewarm connections.
 const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
 /// A head fetch slower than this multiple of the reader's median fetch time, and at
@@ -707,14 +710,6 @@ impl SegmentReader {
         !matches!(self.rank, Some(Rank::Ahead))
     }
 
-    fn demand(&self) -> Demand {
-        if self.blocks() {
-            Demand::read_ahead()
-        } else {
-            Demand::copy_ahead()
-        }
-    }
-
     /// Waits for each article to finish decoding and validate any posted CRC before
     /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
     /// gap handling. Stops any in-flight partial streams while keeping served ranges for
@@ -1096,7 +1091,11 @@ impl SegmentReader {
                     Some(blocker),
                 )
             } else {
-                let demand = self.demand();
+                let demand = if self.blocks() && index.saturating_sub(read_index) < OPENING {
+                    Demand::read_ahead()
+                } else {
+                    Demand::far_ahead()
+                };
                 (
                     Mode::Stream {
                         demand: demand.clone(),
@@ -1377,7 +1376,7 @@ impl SegmentReader {
             expect: ExpectPolicy::Head(Arc::clone(&expect)),
             ..hole
         };
-        let demand = self.demand();
+        let demand = Demand::far_ahead();
         let blocker = self.blocks().then(|| demand.block());
         let task = crate::vendor::nntp::spawn_named("playback-fetch", {
             let demand = demand.clone();
