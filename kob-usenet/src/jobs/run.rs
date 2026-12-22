@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -21,6 +22,11 @@ const NESTED: u32 = 3;
 pub enum Ended {
     Finished,
     Retry,
+}
+
+enum Planned {
+    Before(Plan),
+    Now(Next),
 }
 
 pub struct Job<'a> {
@@ -87,14 +93,30 @@ async fn execute(
     let (nzb, mut plan, par2) = loop {
         let nzb = stored_nzb(shared, spec)?;
         let fetcher = Fetcher::new(&shared.client);
-        let par2 = if phase == Phase::Downloading {
+        let known = stored(shared.store.plan(&spec.id))?;
+        let passwords = passwords(spec, &nzb);
+        let started = Instant::now();
+        let discover = async {
+            if phase != Phase::Downloading {
+                return Ok(Par2s::default());
+            }
             shared.set_state(&spec.id, |s| s.state = JobState::Downloading);
-            Par2s::discover(&fetcher, &nzb)
+            let client = Arc::clone(&shared.client);
+            tokio::spawn(async move { client.prewarm(client.max_connections()).await });
+            let par2 = Par2s::discover(&fetcher, &nzb)
                 .await
-                .map_err(|e| Failure::providers(&e))?
-        } else {
-            Par2s::default()
+                .map_err(|e| Failure::providers(&e))?;
+            tracing::debug!(job = %spec.id, took = ?started.elapsed(), "found the PAR2 files");
+            Ok(par2)
         };
+        let planning = async {
+            match known {
+                Some(plan) => Planned::Before(plan),
+                None => Planned::Now(plan::direct(&fetcher, &nzb, &spec.name, &passwords).await),
+            }
+        };
+        let (par2, planned) = tokio::try_join!(discover, async { Ok(planning.await) })?;
+        tracing::debug!(job = %spec.id, took = ?started.elapsed(), "planned the download");
         let job = Job {
             shared,
             spec,
@@ -104,13 +126,18 @@ async fn execute(
             staging: &staging,
             slot,
         };
-        let plan = match stored(shared.store.plan(&spec.id))? {
-            Some(plan) => plan,
-            None => match plan::direct(&fetcher, &nzb, &par2, &spec.name, &passwords(spec, &nzb))
-                .await
-            {
+        let plan = match planned {
+            Planned::Before(plan) => plan,
+            Planned::Now(next) => match next {
                 Next::Plan(plan) => save(shared, spec, plan)?,
                 Next::Raw => go_raw(&job).await?,
+                Next::Incomplete(reason) if par2.is_empty() => {
+                    return Err(Failure::Content(reason));
+                }
+                Next::Incomplete(reason) => {
+                    tracing::info!(%reason, "downloading whole volumes to repair them");
+                    go_raw(&job).await?
+                }
                 Next::Nested(_) if nested >= NESTED => {
                     return Err(Failure::Content(
                         "The download holds NZBs nested too deep.".to_owned(),
@@ -174,7 +201,9 @@ async fn download(job: &Job<'_>, plan: &mut Plan) -> Result<(), Failure> {
     let (shared, spec) = (job.shared, job.spec);
     loop {
         if !plan.probed {
+            let started = Instant::now();
             let missed = probe::hopeless(job.fetcher, job.nzb, job.par2, plan).await?;
+            tracing::debug!(job = %spec.id, took = ?started.elapsed(), "sampled the articles");
             plan.probed = true;
             if missed.members && !job.par2.is_empty() {
                 tracing::info!(job = %spec.id, "archive members miss articles; downloading whole volumes to repair");

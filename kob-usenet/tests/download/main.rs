@@ -38,5 +38,6 @@ mod restart;
 mod resume;
 mod space;
 mod staging;
+mod startup;
 mod support;
 mod unpack;

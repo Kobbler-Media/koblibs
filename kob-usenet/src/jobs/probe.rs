@@ -12,6 +12,8 @@ use crate::vendor::queue::nzb::Nzb;
 const ALL_BELOW: usize = 200;
 const SAMPLE_PERCENT: usize = 2;
 const SAMPLE_MAX: usize = 1000;
+/// Checks are a line each, so several share a connection's round trip.
+const BURST: usize = 4;
 
 pub struct Missed {
     pub members: bool,
@@ -53,7 +55,7 @@ pub async fn hopeless(
         })
         .collect();
     let answers: Vec<_> = stream::iter(stats)
-        .buffered(fetcher.planning_breadth())
+        .buffered(BURST * fetcher.planning_breadth())
         .collect()
         .await;
     if let Some(Err(error)) = answers.iter().find(|a| a.is_err()) {

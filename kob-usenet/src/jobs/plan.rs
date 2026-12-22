@@ -4,7 +4,6 @@ use crate::jobs::failure::Failure;
 use crate::jobs::fetch::Fetcher;
 use crate::jobs::payload;
 use crate::jobs::store::{Plan, Planned};
-use crate::repair::recovery::Par2s;
 use crate::vendor::queue::import::{
     self, Error as ImportError, Imported, NameSource, Progress, Rules,
 };
@@ -14,17 +13,13 @@ use crate::vendor::queue::nzb::Nzb;
 pub enum Next {
     Plan(Plan),
     Raw,
+    /// Articles the layout needs are missing: whole volumes, if PAR2 can repair them.
+    Incomplete(String),
     Nested(Vec<u8>),
     Fail(Failure),
 }
 
-pub async fn direct(
-    fetcher: &Fetcher,
-    nzb: &Nzb,
-    par2: &Par2s,
-    name: &str,
-    passwords: &[String],
-) -> Next {
+pub async fn direct(fetcher: &Fetcher, nzb: &Nzb, name: &str, passwords: &[String]) -> Next {
     let rules = Rules {
         check_percent: 0,
         concurrency: fetcher.planning_breadth(),
@@ -102,10 +97,7 @@ pub async fn direct(
             tracing::info!(%reason, "downloading whole volumes to unpack them");
             Next::Raw
         }
-        Err(ImportError::Missing(reason)) if !par2.is_empty() => {
-            tracing::info!(%reason, "downloading whole volumes to repair them");
-            Next::Raw
-        }
+        Err(error @ ImportError::Missing(_)) => Next::Incomplete(error.to_string()),
         Err(ImportError::Retry(error)) => Next::Fail(Failure::providers(&error)),
         Err(error) => Next::Fail(Failure::Content(error.to_string())),
     }
