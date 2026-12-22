@@ -86,6 +86,11 @@ pub struct WantRequest {
     /// Schedulers, RSS and backlog runs leave this false.
     #[serde(default)]
     pub manual: bool,
+    /// Which episodes of a `TvSeason` want `manual` is about, as `EpisodeRef.episode`
+    /// identifiers. The rest keep the normal gates. Absent means every episode
+    /// not `in_library`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_episodes: Option<Vec<String>>,
     /// Releases to exclude from matching (previously rejected/replaced).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_releases: Option<Vec<ExcludedRelease>>,

@@ -87,6 +87,7 @@ pub fn sample_want_request() -> WantRequest {
         }),
         upgrade_allowed: None,
         manual: false,
+        manual_episodes: None,
         excluded_releases: None,
         search_not_before: None,
     }
