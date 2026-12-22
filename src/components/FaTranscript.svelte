@@ -31,8 +31,7 @@
 	{#each tokens as t (t.pos)}
 		{#if t.kind === 'space'}<span class="ws">{t.raw}</span>{:else}<button
 				type="button"
-				class="word"
-				class:active={t.index === activeWordIndex}
+				class={['word', { active: t.index === activeWordIndex }]}
 				onclick={() => onWordClick?.(t.index)}
 				disabled={!onWordClick}
 				tabindex={onWordClick ? 0 : -1}

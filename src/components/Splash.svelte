@@ -9,7 +9,7 @@
 </script>
 
 <div class="splash" role={unreachable ? 'alert' : 'status'}>
-	<img src={logo} alt="" width="72" height="72" class:pulse={!unreachable} />
+	<img src={logo} alt="" width="72" height="72" class={{ pulse: !unreachable }} />
 	{#if unreachable}
 		<h1>Can't reach the {name} server</h1>
 		<p>It may be restarting or offline. This page will reconnect by itself as soon as it's back.</p>

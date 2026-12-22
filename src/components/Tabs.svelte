@@ -29,7 +29,7 @@
 			aria-selected={value === t.id}
 			aria-controls="panel-{t.id}"
 			tabindex={value === t.id ? 0 : -1}
-			class:on={value === t.id}
+			class={{ on: value === t.id }}
 			onclick={() => (value = t.id)}
 		>
 			{t.label}{#if t.count}<span class="count">{t.count.toLocaleString()}</span>{/if}

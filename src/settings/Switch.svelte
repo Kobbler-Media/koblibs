@@ -20,8 +20,7 @@
 	role="switch"
 	aria-checked={checked}
 	aria-label={label}
-	class="switch"
-	class:on={checked}
+	class={['switch', { on: checked }]}
 	{disabled}
 	onclick={() => onchange(!checked)}
 >

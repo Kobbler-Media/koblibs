@@ -74,7 +74,7 @@
 	);
 </script>
 
-<div class="find" class:compact role="search">
+<div class={['find', { compact }]} role="search">
 	<label class="box">
 		<Icon name="search" size={compact ? 16 : 20} />
 		<input
@@ -99,7 +99,7 @@
 				<li role="option" id="{id}-{i}" aria-selected={i === active}>
 					<a
 						href={href(h)}
-						class:active={i === active}
+						class={{ active: i === active }}
 						onmousedown={(e) => e.preventDefault()}
 						onclick={(e) => {
 							e.preventDefault();

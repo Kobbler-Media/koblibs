@@ -32,7 +32,7 @@
 	} = $props();
 </script>
 
-<div class="row" class:stack class:inline data-field={field}>
+<div class={['row', { stack, inline }]} data-field={field}>
 	<div class="text">
 		{#if forId}<label class="label" for={forId}>{label}</label>{:else}<span class="label">
 				{label}

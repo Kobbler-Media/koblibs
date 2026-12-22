@@ -65,7 +65,7 @@
 	sheet
 	{bottomSheet}
 >
-	<form id="sheet-{id}" class="sheet" class:with-art={!!art} onsubmit={submit}>
+	<form id="sheet-{id}" class={['sheet', { 'with-art': !!art }]} onsubmit={submit}>
 		{#if art}<div class="art">{@render art()}</div>{/if}
 		<div class="fields">
 			{@render children()}

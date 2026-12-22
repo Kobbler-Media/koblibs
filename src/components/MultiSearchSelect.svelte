@@ -198,11 +198,7 @@
 
 	const portal = (node: HTMLElement) => {
 		document.body.appendChild(node);
-		return {
-			destroy() {
-				node.remove();
-			}
-		};
+		return () => node.remove();
 	};
 
 	onDestroy(() => {
@@ -212,7 +208,7 @@
 </script>
 
 <div class="multi-search-select" bind:this={wrapperEl}>
-	<div class="multi-search-select-input-container" class:open>
+	<div class={['multi-search-select-input-container', { open }]}>
 		{#each normalizedValues as item (item.value)}
 			<button
 				type="button"
@@ -243,13 +239,12 @@
 
 {#if open}
 	<div
-		class="multi-search-select-list"
-		class:drop-up={dropUp}
+		class={['multi-search-select-list', { 'drop-up': dropUp }]}
 		style="top: {dropUp ? 'auto' : dropdownPos.top + 'px'}; bottom: {dropUp
 			? (typeof window !== 'undefined' ? window.innerHeight - dropdownPos.top : 0) + 'px'
 			: 'auto'}; left: {dropdownPos.left}px; width: {dropdownPos.width}px;"
 		bind:this={dropdownEl}
-		use:portal
+		{@attach portal}
 	>
 		{#if isSearching}
 			<div class="multi-search-select-empty">Searching...</div>

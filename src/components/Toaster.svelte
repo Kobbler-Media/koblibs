@@ -6,8 +6,7 @@
 <div class="toaster" aria-live="polite">
 	{#each toasts.items as t (t.id)}
 		<div
-			class="toast"
-			class:error={t.kind === 'error'}
+			class={['toast', { error: t.kind === 'error' }]}
 			role={t.kind === 'error' ? 'alert' : 'status'}
 		>
 			<span>{t.message}</span>

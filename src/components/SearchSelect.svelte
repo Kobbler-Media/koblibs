@@ -183,11 +183,7 @@
 
 	const portal = (node: HTMLElement) => {
 		document.body.appendChild(node);
-		return {
-			destroy() {
-				node.remove();
-			}
-		};
+		return () => node.remove();
 	};
 </script>
 
@@ -210,7 +206,7 @@
 		class="search-select-dropdown"
 		style="top: {dropdownPos.top}px; left: {dropdownPos.left}px; width: {dropdownPos.width}px;"
 		bind:this={dropdownEl}
-		use:portal
+		{@attach portal}
 	>
 		{#if isSearching}
 			<div class="search-select-loading">Searching...</div>

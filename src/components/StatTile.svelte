@@ -15,7 +15,7 @@
 	} = $props();
 </script>
 
-<div class="stat" class:card={!plain}>
+<div class={['stat', { card: !plain }]}>
 	<p class="value">
 		{value}{#if unit}<span class="unit">{` ${unit}`}</span>{/if}
 	</p>

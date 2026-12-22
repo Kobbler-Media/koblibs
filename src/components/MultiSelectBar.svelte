@@ -29,7 +29,7 @@
 	}: Props = $props();
 </script>
 
-<div class="bottom-bar" class:visible>
+<div class={['bottom-bar', { visible }]}>
 	<span class="count">{count} Selected</span>
 
 	{#if onSync}

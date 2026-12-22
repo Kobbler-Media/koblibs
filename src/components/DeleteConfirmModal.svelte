@@ -40,7 +40,12 @@
 		<button type="button" class="btn-cancel" onclick={onCancel} disabled={loading}>
 			{cancelLabel}
 		</button>
-		<button type="button" class="btn-confirm" class:danger onclick={onConfirm} disabled={loading}>
+		<button
+			type="button"
+			class={['btn-confirm', { danger }]}
+			onclick={onConfirm}
+			disabled={loading}
+		>
 			{#if loading}
 				<span class="spinner"></span>
 			{/if}

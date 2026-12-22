@@ -45,8 +45,7 @@
 
 <SettingRow {label} {help} {error}>
 	<button
-		class="btn btn-quiet btn-sm"
-		class:danger-text={danger}
+		class={['btn btn-quiet btn-sm', { 'danger-text': danger }]}
 		disabled={busy || disabled}
 		onclick={() => (confirm ? (asking = true) : go())}
 	>

@@ -14,8 +14,7 @@
 	role="radio"
 	aria-checked={checked}
 	tabindex={focusable ? 0 : -1}
-	class="tile"
-	class:on={checked}
+	class={['tile', { on: checked }]}
 	onclick={onselect}
 >
 	<span class="name">{name}</span>

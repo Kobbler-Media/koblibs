@@ -71,7 +71,7 @@
 	}
 </script>
 
-<nav class="alpha" class:dragging={!!dragging} aria-label="Jump to letter">
+<nav class={['alpha', { dragging: !!dragging }]} aria-label="Jump to letter">
 	<!-- The keys inside work the same from a keyboard. -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div

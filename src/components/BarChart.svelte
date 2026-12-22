@@ -51,8 +51,7 @@
 {#snippet column(b: Bar, i: number)}
 	<span class="plot">
 		<span
-			class="bar"
-			class:empty={fractions[i] === 0}
+			class={['bar', { empty: fractions[i] === 0 }]}
 			style:height="max(3px, {fractions[i] * 100}%)"
 		>
 			{#if b.stack && total(b) > 0}<span class="stack" style:height="{(b.stack / total(b)) * 100}%"
@@ -75,8 +74,7 @@
 		{#if onselect}
 			<button
 				type="button"
-				class="col"
-				class:on={selected === i}
+				class={['col', { on: selected === i }]}
 				title={title(b)}
 				aria-label={title(b)}
 				aria-pressed={selected === i}
@@ -85,7 +83,7 @@
 				{@render column(b, i)}
 			</button>
 		{:else}
-			<span class="col" class:on={selected === i} title={title(b)}>{@render column(b, i)}</span>
+			<span class={['col', { on: selected === i }]} title={title(b)}>{@render column(b, i)}</span>
 		{/if}
 	{/each}
 </div>

@@ -20,7 +20,7 @@ describe('longpress', () => {
 		node = new EventTarget();
 		pressed = 0;
 		vi.stubGlobal('window', win);
-		longpress(node as HTMLElement, () => pressed++);
+		longpress(() => pressed++)(node as HTMLElement);
 	});
 	afterEach(() => {
 		vi.useRealTimers();

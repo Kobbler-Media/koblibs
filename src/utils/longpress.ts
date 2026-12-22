@@ -1,6 +1,6 @@
-/** Long-press on touch: calls `onPress` after a held, still finger and swallows the click
+/** Attachment for long-press on touch: calls `onPress` after a held, still finger and swallows the click
  *  that follows, wherever it lands: the row's own link, or a bar that opened under the finger. */
-export function longpress(node: HTMLElement, onPress: () => void) {
+export const longpress = (onPress: () => void) => (node: HTMLElement) => {
 	const HOLD_MS = 450;
 	const SLOP_PX = 10;
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -45,17 +45,12 @@ export function longpress(node: HTMLElement, onPress: () => void) {
 	node.addEventListener('pointerup', cancel);
 	node.addEventListener('pointercancel', cancel);
 	node.addEventListener('contextmenu', menu);
-	return {
-		update(next: () => void) {
-			onPress = next;
-		},
-		destroy() {
-			cancel();
-			node.removeEventListener('pointerdown', down);
-			node.removeEventListener('pointermove', move);
-			node.removeEventListener('pointerup', cancel);
-			node.removeEventListener('pointercancel', cancel);
-			node.removeEventListener('contextmenu', menu);
-		}
+	return () => {
+		cancel();
+		node.removeEventListener('pointerdown', down);
+		node.removeEventListener('pointermove', move);
+		node.removeEventListener('pointerup', cancel);
+		node.removeEventListener('pointercancel', cancel);
+		node.removeEventListener('contextmenu', menu);
 	};
-}
+};

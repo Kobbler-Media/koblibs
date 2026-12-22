@@ -108,10 +108,7 @@
 <button class="modal-backdrop" type="button" aria-label="Close" onclick={requestClose}></button>
 <div
 	bind:this={modalEl}
-	class="modal"
-	class:overflow-visible={overflowVisible}
-	class:sheet
-	class:bottom={bottomSheet}
+	class={['modal', { 'overflow-visible': overflowVisible, sheet, bottom: bottomSheet }]}
 	style={styleAttr}
 	role="dialog"
 	aria-modal="true"

@@ -98,8 +98,7 @@
 
 <!-- Backdrop -->
 <div
-	class="inspector-backdrop"
-	class:open
+	class={['inspector-backdrop', { open }]}
 	role="presentation"
 	onclick={handleBackdropClick}
 	onkeydown={(e) => e.key === 'Escape' && onClose()}
@@ -107,11 +106,10 @@
 
 <!-- Inspector Panel -->
 <aside
-	class="inspector"
-	class:open
-	class:expanded
-	class:no-animate={wasOpen && open}
-	class:animate-width={animateWidth}
+	class={[
+		'inspector',
+		{ open, expanded, 'no-animate': wasOpen && open, 'animate-width': animateWidth }
+	]}
 >
 	<header class="inspector-header">
 		<div class="inspector-header-left">
@@ -136,8 +134,7 @@
 				{/if}
 				{#if (showEdit || editMode) && onToggleEdit}
 					<button
-						class="icon-btn small"
-						class:active={editMode}
+						class={['icon-btn small', { active: editMode }]}
 						type="button"
 						title={editMode ? 'Cancel edit' : 'Edit'}
 						onclick={onToggleEdit}
