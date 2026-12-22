@@ -9,5 +9,5 @@ links = "ffmpeg"
 
 [build-dependencies]
 bindgen = "0.73.2"
-cc = "1.11.0"
+cc = "1.15.0"
 pkg-config = "0.3.34"

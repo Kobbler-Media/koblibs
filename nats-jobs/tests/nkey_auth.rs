@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-const NATS_IMAGE: &str = "nats:2.15.2-alpine";
+const NATS_IMAGE: &str = "nats:2.15.4-alpine";
 
 struct NkeyServer {
     container: String,
