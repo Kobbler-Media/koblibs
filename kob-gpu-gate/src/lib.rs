@@ -150,7 +150,6 @@ pub enum ServiceKind {
     Flux,
     Songgen,
     Ltx,
-    Matting,
     // `Sa3` is the split-out peer of `Music` (acestep): its own budget line,
     // not a shared Music slot.
     Sa3,
@@ -165,9 +164,9 @@ pub enum ServiceKind {
     /// `HeavyKind::Ltx` would overwrite ltx-video's own drain/unload URL and the
     /// gate would evict the wrong container.
     MinimaxH3,
-    /// flito — photo → textured, rigged GLB in one small process. Separate
-    /// budget line: it peaks on demand and must not be accounted as a
-    /// vision/matting request.
+    /// flito — background removal, and photo → textured, rigged GLB, in one
+    /// small process. Every step runs under the same peak, so one budget line
+    /// covers them all.
     Flito,
     /// longcat-rig `avatar_server` — photo → rigged LOD ladder → prompted
     /// animation. Its OWN budget line rather than a second `Flito` slot: the
@@ -184,7 +183,7 @@ pub enum ServiceKind {
 }
 
 impl ServiceKind {
-    pub const ALL: [ServiceKind; 15] = [
+    pub const ALL: [ServiceKind; 14] = [
         ServiceKind::Llm,
         ServiceKind::Tts,
         ServiceKind::Music,
@@ -193,7 +192,6 @@ impl ServiceKind {
         ServiceKind::Flux,
         ServiceKind::Songgen,
         ServiceKind::Ltx,
-        ServiceKind::Matting,
         ServiceKind::Sa3,
         ServiceKind::Krea2,
         ServiceKind::MinimaxH3,
@@ -212,7 +210,6 @@ impl ServiceKind {
             ServiceKind::Flux => "flux",
             ServiceKind::Songgen => "songgen",
             ServiceKind::Ltx => "ltx",
-            ServiceKind::Matting => "matting",
             ServiceKind::Sa3 => "sa3",
             ServiceKind::Krea2 => "krea2",
             ServiceKind::MinimaxH3 => "minimax_h3",
@@ -234,7 +231,6 @@ impl ServiceKind {
             "flux" => Some(ServiceKind::Flux),
             "songgen" => Some(ServiceKind::Songgen),
             "ltx" => Some(ServiceKind::Ltx),
-            "matting" => Some(ServiceKind::Matting),
             "sa3" => Some(ServiceKind::Sa3),
             "krea2" => Some(ServiceKind::Krea2),
             "minimax_h3" => Some(ServiceKind::MinimaxH3),
@@ -294,7 +290,7 @@ struct ServiceUrls {
     tts: Vec<TtsService>,
     vision: Option<String>,
     text_embed: Option<String>,
-    matting: Option<String>,
+    flito: Option<String>,
     music: Vec<MusicService>,
     /// Drain/unload registry for the LLM + the former heavies.
     heavy: Vec<HeavyService>,
@@ -303,7 +299,7 @@ struct ServiceUrls {
 /// Length of the per-service `service_enabled` array. Kept in lockstep with the
 /// `ServiceKind` enum + `ServiceKind::ALL` by the const assert below, so adding a
 /// variant without extending both fails to compile instead of panicking at runtime.
-const SERVICE_COUNT: usize = 15;
+const SERVICE_COUNT: usize = 14;
 const _: () = assert!(
     ServiceKind::ALL.len() == SERVICE_COUNT,
     "ServiceKind::ALL and the service_enabled array must stay in lockstep"
@@ -560,7 +556,6 @@ impl GpuLock {
                 AtomicBool::new(true), // Flux
                 AtomicBool::new(true), // Songgen
                 AtomicBool::new(true), // Ltx
-                AtomicBool::new(true), // Matting
                 AtomicBool::new(true), // Sa3
                 AtomicBool::new(true), // Krea2
                 AtomicBool::new(true), // MinimaxH3
@@ -620,10 +615,10 @@ impl GpuLock {
         self.service_urls.lock().unwrap().text_embed = url.filter(|u| !u.is_empty());
     }
 
-    /// Register the matting service URL so the gate can SIGKILL its worker when it
-    /// is evicted/relocated/disabled.
-    pub fn set_matting_url(&self, url: Option<String>) {
-        self.service_urls.lock().unwrap().matting = url.filter(|u| !u.is_empty());
+    /// Register flito so the reconcile loop sees it idling on a card with its
+    /// weights loaded, and the gate can take that card back.
+    pub fn set_flito_url(&self, url: Option<String>) {
+        self.service_urls.lock().unwrap().flito = url.filter(|u| !u.is_empty());
     }
 
     /// Upsert a music engine (`tag`: "acestep" / "sa3"). `unload_path` is the
@@ -703,7 +698,7 @@ impl GpuLock {
             add(ServiceKind::Stt, urls.stt.as_deref());
             add(ServiceKind::Vision, urls.vision.as_deref());
             add(ServiceKind::TextEmbed, urls.text_embed.as_deref());
-            add(ServiceKind::Matting, urls.matting.as_deref());
+            add(ServiceKind::Flito, urls.flito.as_deref());
             // Music keeps one shared URL Vec across two budget lines: resolve
             // each kind's own worker URL by its registry tag.
             add(
@@ -1404,14 +1399,14 @@ impl GpuLock {
         match kind {
             ServiceKind::Stt
             | ServiceKind::Vision
-            | ServiceKind::Matting
+            | ServiceKind::Flito
             | ServiceKind::TextEmbed => {
                 let url = {
                     let urls = self.service_urls.lock().unwrap();
                     match kind {
                         ServiceKind::Stt => urls.stt.clone(),
                         ServiceKind::Vision => urls.vision.clone(),
-                        ServiceKind::Matting => urls.matting.clone(),
+                        ServiceKind::Flito => urls.flito.clone(),
                         ServiceKind::TextEmbed => urls.text_embed.clone(),
                         _ => unreachable!(),
                     }
@@ -1470,11 +1465,11 @@ impl GpuLock {
                 // Drain/unload services go via `evict_for_placement` → `post`.
                 false
             }
-            ServiceKind::Flito | ServiceKind::Pixal3d => {
-                // Acquire-only budget lines: nothing registers a URL for either with
+            ServiceKind::Pixal3d => {
+                // An acquire-only budget line: nothing registers a URL for it with
                 // the gate, so there is no worker endpoint to SIGKILL.
                 //
-                // 🔴 pixal3d could in principle expose one — its `/v1/admin/unload`
+                // 🔴 It could in principle expose one — its `/v1/admin/unload`
                 // SIGKILLs the CUDA child and really does return the card. It is left
                 // out deliberately: the parent idle-unloads on its own after 300 s,
                 // and a gate-driven unload racing a queued job it cannot see would
@@ -1761,9 +1756,6 @@ impl GpuLock {
     pub async fn acquire_for_music(&self) -> Option<GpuMusicGuard> {
         self.acquire(ServiceKind::Music).await
     }
-    pub async fn acquire_for_matting(&self) -> Option<Acquisition> {
-        self.acquire(ServiceKind::Matting).await
-    }
     pub async fn acquire_for_flux(&self) -> Option<GpuFluxGuard> {
         self.acquire(ServiceKind::Flux).await
     }
@@ -1989,6 +1981,32 @@ mod tests {
         let residents = &occ[0].residents;
         assert!(residents.iter().any(|(k, _)| *k == ServiceKind::Flux));
         assert!(!residents.iter().any(|(k, _)| *k == ServiceKind::Vision));
+    }
+
+    /// flito idles for minutes with its weights on the card. The reconcile loop has to
+    /// know where to look for it, and whoever needs the room has to get it back.
+    #[tokio::test]
+    async fn an_idle_flito_is_polled_and_gives_way() {
+        let g = GpuLock::new();
+        g.set_cards(vec![Card {
+            uuid: A.into(),
+            total_mb: 12000,
+            fast: false,
+            enabled: true,
+        }]);
+        g.set_engine_config(
+            ServiceKind::Flito,
+            desc(717, A, &[A], &[ServiceKind::Flux], false),
+        );
+        g.set_engine_config(ServiceKind::Flux, desc(11500, A, &[A], &[], false));
+        let url = stub_unload_endpoint().await;
+        g.set_flito_url(Some(url.clone()));
+        assert_eq!(g.reconcile_targets(), vec![(ServiceKind::Flito, url)]);
+
+        g.observe(ServiceKind::Flito, A);
+        let fx = g.acquire(ServiceKind::Flux).await.unwrap();
+        assert_eq!(fx.chosen_gpu(), Some(A));
+        assert!(!g.active_services().contains(&ServiceKind::Flito));
     }
 
     /// Disabled service → acquire returns None (caller 503s).

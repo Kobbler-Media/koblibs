@@ -5978,15 +5978,15 @@ impl Default for ImageGenerateRequest {
 }
 
 /// Background-removal step chained after the flux render. `enabled` is the
-/// toggle; the rest mirror the matting `/remove` knobs 1:1.
+/// toggle; the rest mirror the `/api/v1/matting/remove` knobs 1:1.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BackgroundRemoval {
     #[serde(default)]
     pub enabled: bool,
+    /// The network: "ben3" (crisp edges, sees through glass) or "rmbg" (keeps
+    /// loose hairs). Unset is the server's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process_res: Option<u32>,
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitivity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6263,6 +6263,7 @@ pub struct MattingResultImage {
 pub struct MattingRemoveResponse {
     pub count: u32,
     pub results: Vec<MattingResultImage>,
+    /// Which network made the cutouts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
