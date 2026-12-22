@@ -21,12 +21,9 @@
 //! whose segments may have an empty id (an article the NZB never listed), so older readers
 //! refuse it instead of asking providers for ""; 4 = (v2 metadata, recovery-set IDs), with
 //! one optional ID per source file/volume; 5 = (metadata with [`FileMeta::Sliced`],
-//! recovery-set IDs); 6 = (v5, posted sizes), with one
-//! [`Segments::posted_size`](crate::vendor::core::Segments::posted_size) per run; 7 = (v6, name CRCs),
-//! with one [`Segments::name_crc`](crate::vendor::core::Segments::name_crc) per run. Versions 2 to 4 decode
-//! through a frozen copy of the enum, so a newer variant never passes under an older
-//! version. Writers emit the lowest version that holds the data, so files without newer
-//! features stay readable by older readers.
+//! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
+//! newer variant never passes under an older version. Writers emit the lowest version
+//! that holds the data, so files without newer features stay readable by older readers.
 
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
@@ -37,7 +34,7 @@ use crate::vendor::core::{FileMeta, FilePart, MultipartFile, NzbFile, SlicedFile
 const MAGIC: &[u8; 3] = b"IDB";
 const HEADER_LEN: usize = 6;
 /// Current metadata layout.
-pub const META_VERSION: u16 = 7;
+pub const META_VERSION: u16 = 5;
 /// Current NZB layout.
 pub const NZB_VERSION: u16 = 1;
 const ZSTD_LEVEL: i32 = 3;
@@ -67,8 +64,6 @@ pub enum Error {
     RecoverySets,
     #[error("sliced metadata is malformed: {0}")]
     Slices(&'static str),
-    #[error("metadata posted sizes do not match its files")]
-    PostedSizes,
     #[error("decompressed blob exceeds its {0}-byte allowance")]
     Limit(usize),
 }
@@ -149,24 +144,6 @@ pub fn encode_meta(meta: &FileMeta) -> Result<Vec<u8>, Error> {
         .iter()
         .map(|r| r.proof.and_then(|p| p.set_id))
         .collect();
-    let posted: Vec<_> = meta.runs().iter().map(|r| r.segments.posted_size).collect();
-    let names: Vec<_> = meta.runs().iter().map(|r| r.segments.name_crc).collect();
-    if names.iter().any(Option::is_some) {
-        if let FileMeta::Sliced(f) = meta {
-            check_slices(f)?;
-        }
-        return encode(
-            Kind::Meta,
-            7,
-            &postcard::to_stdvec(&(meta, sets, posted, names))?,
-        );
-    }
-    if posted.iter().any(Option::is_some) {
-        if let FileMeta::Sliced(f) = meta {
-            check_slices(f)?;
-        }
-        return encode(Kind::Meta, 6, &postcard::to_stdvec(&(meta, sets, posted))?);
-    }
     let v2 = match meta {
         FileMeta::Nzb(f) => MetaV2::Nzb(f),
         FileMeta::Multipart(f) => MetaV2::Multipart(f),
@@ -220,53 +197,11 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
             }
             with_sets(meta, sets)
         }
-        6 => {
-            let (meta, sets, posted): (FileMeta, Vec<Option<[u8; 16]>>, Vec<Option<u64>>) =
-                postcard::from_bytes(&payload)?;
-            with_runs(meta, sets, posted, Vec::new())
-        }
-        7 => {
-            type V7 = (
-                FileMeta,
-                Vec<Option<[u8; 16]>>,
-                Vec<Option<u64>>,
-                Vec<Option<u32>>,
-            );
-            let (meta, sets, posted, names): V7 = postcard::from_bytes(&payload)?;
-            if names.len() != posted.len() {
-                return Err(Error::PostedSizes);
-            }
-            with_runs(meta, sets, posted, names)
-        }
         version => Err(Error::UnsupportedVersion {
             kind: Kind::Meta,
             version,
         }),
     }
-}
-
-/// Puts each run's recovery-set ID, posted size and, when `names` is not empty, name CRC
-/// back on it.
-fn with_runs(
-    meta: FileMeta,
-    sets: Vec<Option<[u8; 16]>>,
-    posted: Vec<Option<u64>>,
-    names: Vec<Option<u32>>,
-) -> Result<FileMeta, Error> {
-    if let FileMeta::Sliced(f) = &meta {
-        check_slices(f)?;
-    }
-    let mut meta = with_sets(meta, sets)?;
-    let segments = meta.segment_lists_mut();
-    if segments.len() != posted.len() {
-        return Err(Error::PostedSizes);
-    }
-    let names = names.into_iter().chain(std::iter::repeat(None));
-    for ((segments, posted), name) in segments.into_iter().zip(posted).zip(names) {
-        segments.posted_size = posted;
-        segments.name_crc = name;
-    }
-    Ok(meta)
 }
 
 /// Puts one recovery-set ID per run back on its proof.
@@ -378,6 +313,7 @@ mod tests {
 
     fn segments(n: u32) -> Segments {
         Segments {
+            total: None,
             items: (0..n)
                 .map(|i| Segment {
                     id: format!("part{i}of{n}.abc@example"),
@@ -392,8 +328,6 @@ mod tests {
             sizes_trusted: true,
             missing: vec![2],
             corrupt: vec![],
-            posted_size: None,
-            name_crc: None,
         }
     }
 
@@ -654,87 +588,6 @@ mod tests {
                 matches!(decode_meta(&bytes), Err(Error::Slices(_))),
                 "case {i}"
             );
-        }
-    }
-
-    #[test]
-    fn a_posted_size_survives_only_in_version_6() {
-        let plain = FileMeta::Nzb(NzbFile {
-            segments: segments(2),
-            proof: None,
-        });
-        assert_eq!(
-            Blob::parse(&encode_meta(&plain).unwrap()).unwrap().version,
-            1
-        );
-        let mut lying = segments(2);
-        lying.posted_size = Some(1_000_000);
-        let metas = [
-            FileMeta::Nzb(NzbFile {
-                segments: lying.clone(),
-                proof: None,
-            }),
-            FileMeta::Multipart(MultipartFile {
-                parts: vec![
-                    FilePart {
-                        segments: segments(1),
-                        offset: 0,
-                        data: ByteRange { start: 0, end: 10 },
-                        split_after: true,
-                        proof: None,
-                    },
-                    FilePart {
-                        segments: lying,
-                        offset: 0,
-                        data: ByteRange { start: 0, end: 10 },
-                        split_after: false,
-                        proof: None,
-                    },
-                ],
-                crypt: None,
-            }),
-        ];
-        for meta in metas {
-            let bytes = encode_meta(&meta).unwrap();
-            assert_eq!(Blob::parse(&bytes).unwrap().version, 6);
-            assert_eq!(decode_meta(&bytes).unwrap(), meta);
-        }
-    }
-
-    #[test]
-    fn a_name_crc_survives_only_in_version_7() {
-        let mut named = segments(2);
-        named.name_crc = Some(0xDEAD_BEEF);
-        named.posted_size = Some(1_000_000);
-        let metas = [
-            FileMeta::Nzb(NzbFile {
-                segments: named.clone(),
-                proof: None,
-            }),
-            FileMeta::Multipart(MultipartFile {
-                parts: vec![
-                    FilePart {
-                        segments: segments(1),
-                        offset: 0,
-                        data: ByteRange { start: 0, end: 10 },
-                        split_after: true,
-                        proof: None,
-                    },
-                    FilePart {
-                        segments: named,
-                        offset: 0,
-                        data: ByteRange { start: 0, end: 10 },
-                        split_after: false,
-                        proof: None,
-                    },
-                ],
-                crypt: None,
-            }),
-        ];
-        for meta in metas {
-            let bytes = encode_meta(&meta).unwrap();
-            assert_eq!(Blob::parse(&bytes).unwrap().version, 7);
-            assert_eq!(decode_meta(&bytes).unwrap(), meta);
         }
     }
 

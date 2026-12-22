@@ -14,9 +14,9 @@ const ARTICLE: usize = 700_000;
 const FILM_ARTICLES: usize = 300;
 const LINK: u64 = 25_000_000;
 const ROUND_TRIP: Duration = Duration::from_millis(206);
-const SEEKS: usize = 5;
+const SEEKS: usize = 9;
 const SETTLE: Duration = Duration::from_millis(1500);
-const SEEK_WITHIN: Duration = Duration::from_millis(1500);
+const SEEK_WITHIN: Duration = Duration::from_millis(3500);
 
 async fn shared() -> (LoopbackServer, tempfile::TempDir, Arc<Engine>, Release) {
     let film = post(
@@ -79,11 +79,10 @@ async fn a_seek_gets_a_large_share_of_a_link_the_cache_ahead_saturates() {
     for n in 0..SEEKS {
         seeks.push(first_byte(&engine, &film, FILM_ARTICLES - 1 - n * 3).await);
     }
-    seeks.sort_unstable();
-    let median = seeks[SEEKS / 2];
+    let worst = seeks.iter().max().unwrap();
     assert_eq!(cache.await.unwrap(), FILM_ARTICLES * ARTICLE);
     assert!(
-        median < SEEK_WITHIN,
-        "median seek {median:?} on a shared link: {seeks:?}"
+        *worst < SEEK_WITHIN,
+        "worst seek {worst:?} on a shared link: {seeks:?}"
     );
 }

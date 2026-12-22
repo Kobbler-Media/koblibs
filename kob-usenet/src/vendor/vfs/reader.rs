@@ -6,13 +6,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use crate::vendor::core::crypt::{BLOCK, Cipher};
+use crate::vendor::core::crypt::{BLOCK, Chain, Chains};
 use crate::vendor::core::trace::Trace;
 use crate::vendor::core::wait::Watch;
 use crate::vendor::core::{BlobId, FileMeta, Par2Proof, Segments, repair::Omitted};
-use crate::vendor::nntp::{BodyExpectation, Client, Expect, Workload};
+use crate::vendor::nntp::{Client, Expect};
 use crate::vendor::stream::{
-    Access, Budget, Cache, Filler, Gaps, Layout, Report, Segment, SegmentReader,
+    Access, Budget, Cache, Filler, Gaps, Layout, Rank, Report, Segment, SegmentReader,
 };
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
@@ -69,7 +69,6 @@ impl Reader {
                     &file.segments,
                     0,
                     0..file.segments.size(),
-                    true,
                     file.proof.as_ref(),
                     source,
                 )?;
@@ -81,25 +80,9 @@ impl Reader {
                 match &file.crypt {
                     None => Self::Parts(parts),
                     Some(crypt) => {
-                        let chain = Chain {
-                            at: 0,
-                            start: 0,
-                            skip: 0,
-                            size: crypt.size,
-                            iv: crypt.iv,
-                            cipher: 0,
-                        };
-                        // An empty file has no chain; its reads end at once.
-                        let chains = if crypt.size == 0 {
-                            Vec::new()
-                        } else {
-                            vec![chain]
-                        };
-                        Self::Crypt(Box::new(CryptReader::new(
-                            parts,
-                            vec![Cipher::new(&crypt.key)],
-                            chains,
-                        )?))
+                        let chains = Chains::single(crypt, parts.len)
+                            .map_err(|e| Error::Corrupt(e.reason()))?;
+                        Self::Crypt(Box::new(CryptReader::new(parts, chains)?))
                     }
                 }
             }
@@ -111,36 +94,9 @@ impl Reader {
                     source,
                 )?;
                 let parts = parts.over(reader(segments, omitted)?);
-                let (mut keys, mut ciphers) = (Vec::new(), Vec::new());
-                let (mut chains, mut at, mut start) = (Vec::new(), 0u64, 0u64);
-                for slice in &file.slices {
-                    let cipher = if let Some(i) = keys.iter().position(|k| *k == &slice.crypt.key) {
-                        i
-                    } else {
-                        keys.push(&slice.crypt.key);
-                        ciphers.push(Cipher::new(&slice.crypt.key));
-                        ciphers.len() - 1
-                    };
-                    let skip = u64::from(slice.skip);
-                    if skip >= BLOCK as u64 || slice.crypt.size <= skip {
-                        return Err(Error::Corrupt("slice holds no plaintext"));
-                    }
-                    let posted = slice.posted();
-                    if posted < slice.crypt.size.next_multiple_of(BLOCK as u64) {
-                        return Err(Error::Corrupt("ciphertext is shorter than the file"));
-                    }
-                    chains.push(Chain {
-                        at,
-                        start,
-                        skip,
-                        size: slice.crypt.size,
-                        iv: slice.crypt.iv,
-                        cipher,
-                    });
-                    at += posted;
-                    start += slice.size();
-                }
-                Self::Crypt(Box::new(CryptReader::new(parts, ciphers, chains)?))
+                let chains =
+                    Chains::from_slices(&file.slices).map_err(|e| Error::Corrupt(e.reason()))?;
+                Self::Crypt(Box::new(CryptReader::new(parts, chains)?))
             }
         })
     }
@@ -177,7 +133,6 @@ fn parts_reader<'a>(
             &part.segments,
             part.offset,
             part.data.start..part.data.end,
-            false,
             part.proof.as_ref(),
             source,
         )?;
@@ -221,31 +176,17 @@ fn prefetch(read_ahead: u64, size: u64, floor: Option<usize>) -> usize {
 
 /// Stream segments; `offset` is where the first starts in its posted file and `data` is
 /// the posted bytes read from them, so each segment knows where its article is posted.
-/// `whole`: the segments are the whole posted file, so trusted sizes also give its
-/// `=ybegin size`.
 fn append_layout(
     layout: &mut Vec<Segment>,
     omitted: &mut Vec<(usize, Omitted)>,
     segments: &Segments,
     mut at: u64,
     data: Range<u64>,
-    whole: bool,
     proof: Option<&Par2Proof>,
     source: Option<(BlobId, i64)>,
 ) -> Result<(), Error> {
     let expects = Expect::for_run(segments, at, data);
-    let file_size = (segments.sizes_trusted && whole).then(|| segments.posted_size());
-    let part_size = part_size(segments);
     for (s, expect) in segments.items.iter().zip(expects) {
-        let expected = BodyExpectation {
-            file_size,
-            name_crc: segments.name_crc,
-            // Equal-sized parts give each one's number, counted from the posted file's start.
-            layout_part: part_size
-                .filter(|&size| whole && at.is_multiple_of(size))
-                .and_then(|size| u32::try_from(at / size + 1).ok()),
-            ..BodyExpectation::NONE
-        };
         let end = at
             .checked_add(u64::from(s.size))
             .ok_or(Error::Corrupt("segment range overflow"))?;
@@ -260,19 +201,10 @@ fn append_layout(
             size: u64::from(s.size),
             expect,
             trusted: segments.sizes_trusted,
-            expected,
         });
         at = end;
     }
     Ok(())
-}
-
-/// The size every part but the last was posted at, when trusted sizes show one.
-fn part_size(segments: &Segments) -> Option<u64> {
-    let (last, rest) = segments.items.split_last()?;
-    let size = rest.first()?.size;
-    (segments.sizes_trusted && size > 0 && last.size <= size && rest.iter().all(|s| s.size == size))
-        .then_some(u64::from(size))
 }
 
 impl Reader {
@@ -290,74 +222,122 @@ impl Reader {
         }
     }
 
-    /// Applies `f` to the segment reader underneath, if any.
-    fn map_segments(self, f: impl FnOnce(SegmentReader) -> SegmentReader) -> Self {
+    pub(crate) fn with_access(self, access: Access) -> Self {
         match self {
             Self::Memory(_) | Self::Live(_) => self,
-            Self::Segments(r) => Self::Segments(f(r)),
+            Self::Segments(r) => Self::Segments(r.with_access(access)),
             Self::Parts(mut r) => {
-                r.inner = f(r.inner);
+                r.inner = r.inner.with_access(access);
                 Self::Parts(r)
             }
             Self::Crypt(mut r) => {
-                r.inner.inner = f(r.inner.inner);
+                r.inner.inner = r.inner.inner.with_access(access);
                 Self::Crypt(r)
             }
         }
     }
 
-    pub(crate) fn with_access(self, access: Access) -> Self {
-        self.map_segments(|r| r.with_access(access))
-    }
-
     /// Shares `gaps` with the file's other readers; analysis readers stay without.
     #[must_use]
     pub(crate) fn with_gaps(self, gaps: Arc<Gaps>) -> Self {
-        self.map_segments(|r| r.with_gaps(gaps))
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_gaps(gaps)),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_gaps(gaps);
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_gaps(gaps);
+                Self::Crypt(r)
+            }
+        }
     }
 
     /// Names the library item read in warnings.
     #[must_use]
     pub(crate) fn with_item(self, item: impl std::fmt::Display + Copy) -> Self {
-        self.map_segments(|r| r.with_item(item))
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_item(item)),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_item(item);
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_item(item);
+                Self::Crypt(r)
+            }
+        }
     }
 
     /// Keeps `watch` up to date with what the reader is blocked on.
     #[must_use]
     pub(crate) fn with_watch(self, watch: Arc<Watch>) -> Self {
-        self.map_segments(|r| r.with_watch(watch))
-    }
-
-    /// Strict background warming on spare capacity, whatever the container; see
-    /// [`SegmentReader::with_warming`].
-    #[must_use]
-    pub fn with_warming(self) -> Self {
-        self.map_segments(SegmentReader::with_warming)
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_watch(watch)),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_watch(watch);
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_watch(watch);
+                Self::Crypt(r)
+            }
+        }
     }
 
     /// Fails reads instead of serving bytes that are not exactly as posted.
     #[must_use]
     pub(crate) fn into_strict(self) -> Self {
-        self.map_segments(SegmentReader::with_strict)
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_strict()),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_strict();
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_strict();
+                Self::Crypt(r)
+            }
+        }
     }
 
-    /// Whether reads fail on a segment no provider serves exactly as posted, on the
-    /// reader's own workload; see [`SegmentReader::strict`].
+    /// [`Self::into_strict`], but fetched as playback of the given rank.
     #[must_use]
-    pub fn strict(self, strict: bool) -> Self {
-        self.map_segments(|r| r.strict(strict))
+    pub fn with_exact(self, rank: Rank) -> Self {
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_exact(rank)),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_exact(rank);
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_exact(rank);
+                Self::Crypt(r)
+            }
+        }
     }
 
-    /// For a file posted at `posted`; see [`SegmentReader::with_posted`].
+    /// Waits for each article to finish decoding and validate any posted CRC before serving
+    /// any bytes.
     #[must_use]
-    pub fn with_posted(self, posted: i64) -> Self {
-        self.map_segments(|r| r.with_posted(posted))
-    }
-
-    /// Fetches on `workload`; see [`SegmentReader::with_workload`].
-    #[must_use]
-    pub fn with_workload(self, workload: Workload) -> Self {
-        self.map_segments(|r| r.with_workload(workload))
+    pub(crate) fn with_whole_articles(self) -> Self {
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_whole_articles()),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_whole_articles();
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_whole_articles();
+                Self::Crypt(r)
+            }
+        }
     }
 
     /// The caller reads no further than `end`, so read-ahead stops there.
@@ -466,6 +446,10 @@ impl AsyncRead for PartsReader {
 
 impl PartsReader {
     fn set_end(&mut self, end: u64) {
+        self.set_end_bounded(end, end < self.len);
+    }
+
+    fn set_end_bounded(&mut self, end: u64, bounded: bool) {
         let end = end.min(self.len);
         let inner_end = match end.checked_sub(1) {
             Some(last) => {
@@ -474,7 +458,7 @@ impl PartsReader {
             }
             None => 0,
         };
-        self.inner.set_end(inner_end);
+        self.inner.set_end_bounded(inner_end, bounded);
     }
 
     fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
@@ -547,33 +531,12 @@ impl AsyncSeek for PartsReader {
     }
 }
 
-/// One CBC chain of a [`CryptReader`]: plaintext `skip..size` of the chain is file
-/// bytes `start..`, and its ciphertext starts at block 0 of the chain.
-#[derive(Clone, Copy, Debug)]
-struct Chain {
-    /// Offset of the chain's first ciphertext block in the [`PartsReader`].
-    at: u64,
-    /// File offset of the chain's first plaintext byte after `skip`.
-    start: u64,
-    /// Plaintext bytes before the file's in the chain's first block.
-    skip: u64,
-    /// Plaintext bytes in the chain, `skip` included.
-    size: u64,
-    iv: [u8; BLOCK],
-    /// Index into [`CryptReader::ciphers`].
-    cipher: usize,
-}
-
 /// AES-CBC plaintext over a [`PartsReader`] of ciphertext, in one or more chains laid end
 /// to end. A seek costs one extra block: the ciphertext block before the target is its
 /// IV. All chains share the one segment reader, so read-ahead runs across them.
 pub struct CryptReader {
     inner: PartsReader,
-    ciphers: Vec<Cipher>,
-    /// In file order, starting at file offset 0, each holding plaintext.
-    chains: Vec<Chain>,
-    /// Plaintext length; the ciphertext pads each chain to whole blocks.
-    size: u64,
+    chains: Chains,
     pos: u64,
     /// Decrypted bytes of chain `plain_chain`, starting at its offset `plain_at`.
     plain: Vec<u8>,
@@ -596,14 +559,17 @@ impl CryptReader {
     /// Reads further than the caller asks so small reads still decrypt in batches.
     const MIN_READ: usize = 64 * 1024;
 
-    fn new(inner: PartsReader, ciphers: Vec<Cipher>, chains: Vec<Chain>) -> Result<Self, Error> {
+    fn new(inner: PartsReader, chains: Chains) -> Result<Self, Error> {
         let mut size = 0u64;
-        for chain in &chains {
+        for chain in &chains.chains {
             let cipher_end = chain
                 .size
                 .checked_next_multiple_of(BLOCK as u64)
                 .and_then(|end| chain.at.checked_add(end));
-            if chain.start != size || chain.skip >= chain.size || chain.cipher >= ciphers.len() {
+            if chain.start != size
+                || chain.skip >= chain.size
+                || chain.cipher >= chains.ciphers.len()
+            {
                 return Err(Error::Corrupt("an encrypted chain holds no plaintext"));
             }
             if cipher_end.is_none_or(|end| end > inner.len) {
@@ -616,9 +582,7 @@ impl CryptReader {
         }
         Ok(Self {
             inner,
-            ciphers,
             chains,
-            size,
             pos: 0,
             plain: Vec::new(),
             plain_at: 0,
@@ -632,21 +596,17 @@ impl CryptReader {
         })
     }
 
-    /// The chain holding file offset `pos`, which must be below `size`.
-    fn chain_of(&self, pos: u64) -> usize {
-        self.chains.partition_point(|c| c.start <= pos) - 1
-    }
-
     fn set_end(&mut self, end: u64) {
-        let end = end.min(self.size);
+        let bounded = end < self.chains.size;
+        let end = end.min(self.chains.size);
         let inner_end = match end.checked_sub(1) {
             Some(last) => {
-                let c = self.chains[self.chain_of(last)];
+                let c = self.chains.chains[self.chains.chain_of(last)];
                 c.at + (last - c.start + c.skip + 1).next_multiple_of(BLOCK as u64)
             }
             None => 0,
         };
-        self.inner.set_end(inner_end);
+        self.inner.set_end_bounded(inner_end, bounded);
     }
 
     fn fill_plain(
@@ -656,8 +616,8 @@ impl CryptReader {
     ) -> Poll<io::Result<(Chain, u64, usize)>> {
         let block_len = BLOCK as u64;
         loop {
-            let index = self.chain_of(self.pos);
-            let chain = self.chains[index];
+            let index = self.chains.chain_of(self.pos);
+            let chain = self.chains.chains[index];
             // The chain offset of `pos`.
             let at = self.pos - chain.start + chain.skip;
             if self.plain_chain == index
@@ -733,7 +693,7 @@ impl CryptReader {
                     self.plain.extend_from_slice(&src[..from_src]);
                     src = &src[from_src..];
                     self.tail_len = 0;
-                    self.ciphers[chain.cipher].decrypt(&mut self.iv, &mut self.plain);
+                    self.chains.ciphers[chain.cipher].decrypt(&mut self.iv, &mut self.plain);
                     self.plain_at = chain_at;
                     self.plain_chain = index;
                     chain_at += whole as u64;
@@ -748,7 +708,7 @@ impl CryptReader {
     }
 
     fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.pos >= self.size || buf.remaining() == 0 {
+        if self.pos >= self.chains.size || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         let (chain, at, within) = ready!(self.fill_plain(cx, buf.remaining()))?;
@@ -760,7 +720,7 @@ impl CryptReader {
     }
 
     fn poll_chunk(&mut self, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
-        if self.pos >= self.size || max == 0 {
+        if self.pos >= self.chains.size || max == 0 {
             return Poll::Ready(Ok(None));
         }
         let (chain, at, within) = ready!(self.fill_plain(cx, max))?;
@@ -791,7 +751,7 @@ impl AsyncSeek for CryptReader {
     fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
         let pos = match position {
             SeekFrom::Start(pos) => Some(pos),
-            SeekFrom::End(delta) => self.size.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.chains.size.checked_add_signed(delta),
             SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
         };
         self.pos = pos.ok_or_else(|| {
@@ -810,116 +770,14 @@ mod tests {
     use std::process::Command;
     use std::time::Duration;
 
+    use crate::vendor::core::crypt::Cipher;
     use crate::vendor::core::trace::{Event, Step};
     use crate::vendor::core::{NzbFile, Segment as MetaSegment};
     use crate::vendor::nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use crate::vendor::testkit::{Article, Corpus, LoopbackServer, post};
+    use crate::vendor::testkit::{Corpus, LoopbackServer};
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     use super::*;
-
-    const SMALL: usize = 16 * 1024;
-
-    fn providers(servers: &[&LoopbackServer]) -> Arc<Client> {
-        let downloads = Downloads::new(16);
-        Arc::new(Client::new(servers.iter().zip(0..).map(
-            |(server, priority)| {
-                let endpoint = Endpoint::new(
-                    "127.0.0.1",
-                    server.addr().port(),
-                    TlsMode::Plain,
-                    None,
-                    Duration::from_secs(5),
-                )
-                .unwrap();
-                let config = PoolConfig {
-                    max_connections: 4,
-                    pipeline_depth: 4,
-                    idle_timeout: Duration::from_secs(5),
-                    min_connections: 0,
-                };
-                Provider {
-                    pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
-                    key: priority.to_string(),
-                    name: priority.to_string(),
-                    priority,
-                    backbone: None,
-                }
-            },
-        )))
-    }
-
-    fn trusted(articles: &[Article], sizes: impl Fn(usize) -> u32) -> FileMeta {
-        FileMeta::Nzb(NzbFile {
-            segments: Segments {
-                items: articles
-                    .iter()
-                    .enumerate()
-                    .map(|(i, article)| MetaSegment {
-                        id: article.message_id.clone(),
-                        size: sizes(i),
-                        fallbacks: Vec::new(),
-                    })
-                    .collect(),
-                sizes_trusted: true,
-                ..Segments::default()
-            },
-            proof: None,
-        })
-    }
-
-    /// #1915: a provider answering the first segment's id with the first part of another
-    /// file of the same article size. Its offset matches, so only the rest of the imported
-    /// geometry tells it apart.
-    #[tokio::test]
-    async fn a_wrong_first_article_is_never_played() {
-        let data: Vec<u8> = (0..4 * SMALL)
-            .map(|i| u8::try_from(i * 7 % 251).unwrap())
-            .collect();
-        let posted = post("f", "file.bin", &data, SMALL);
-        let mut wrong = post("o", "other.bin", &vec![0x5A; 6 * SMALL], SMALL).remove(0);
-        wrong.message_id.clone_from(&posted[0].message_id);
-        let mut swapped = posted.clone();
-        swapped[0] = wrong;
-        let bad = LoopbackServer::start(swapped).await.unwrap();
-        let good = LoopbackServer::start(posted.clone()).await.unwrap();
-        let meta = trusted(&posted, |_| u32::try_from(SMALL).unwrap());
-        let budget = Budget::new(64 * SMALL);
-        let read = |client: &Arc<Client>, strict: bool| {
-            let reader = Reader::new(
-                &meta,
-                None,
-                client,
-                &budget,
-                None,
-                8 * SMALL as u64,
-                None,
-                None,
-            )
-            .unwrap();
-            let mut reader = if strict { reader.into_strict() } else { reader };
-            async move {
-                let mut all = Vec::new();
-                reader.read_to_end(&mut all).await.map(|_| all)
-            }
-        };
-
-        let all = read(&providers(&[&bad, &good]), false).await.unwrap();
-        assert!(all == data, "the next provider serves the right article");
-        assert_eq!(
-            good.body_commands(),
-            1,
-            "only the wrong article failed over"
-        );
-
-        let all = read(&providers(&[&bad]), false).await.unwrap();
-        assert!(
-            all[..SMALL].iter().all(|&b| b == 0),
-            "an article no provider has right is a hole, not another file's bytes"
-        );
-        assert_eq!(all[SMALL..], data[SMALL..]);
-        assert!(read(&providers(&[&bad]), true).await.is_err());
-    }
 
     #[test]
     fn win_floor_widens_only_large_article_windows() {
@@ -980,7 +838,7 @@ mod tests {
         let enabled = std::env::var(CHILD).unwrap() == "win-floor";
         assert_eq!(crate::vendor::core::experiment("win-floor"), enabled);
 
-        let corpus = Corpus::generate(1025, 24, ARTICLE);
+        let corpus = Corpus::generate(1025, 32, ARTICLE);
         let server = LoopbackServer::start(corpus.articles.clone())
             .await
             .unwrap();
@@ -1012,6 +870,7 @@ mod tests {
         }]));
         let meta = FileMeta::Nzb(NzbFile {
             segments: Segments {
+                total: None,
                 items: corpus
                     .articles
                     .iter()
@@ -1063,21 +922,21 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        assert_eq!(queued(&trace), [0, 1], "opening window");
+        assert_eq!(queued(&trace), (0..8).collect::<Vec<_>>(), "opening window");
 
-        // The full window opens once 8 MB arrived in order.
-        let proven = 4;
-        let mut head = vec![0; proven * ARTICLE + 1];
+        let mut head = vec![0; 7 * ARTICLE];
         reader.read_exact(&mut head).await.unwrap();
         assert_eq!(head, corpus.data[..head.len()]);
         let window = if enabled { 16 } else { 8 };
         let count = queued(&trace).len();
         assert!(
-            (window + proven..=window + proven + 1).contains(&count),
-            "ramped window: {count}"
+            (6 + window..=7 + window).contains(&count),
+            "ramped window after 7 segments: {count} (expected {}..={})",
+            6 + window,
+            7 + window
         );
 
-        for offset in [22 * ARTICLE + 13, 3 * ARTICLE + 11] {
+        for offset in [28 * ARTICLE + 13, 3 * ARTICLE + 11] {
             let before = queued(&trace).len();
             reader.seek(SeekFrom::Start(offset as u64)).await.unwrap();
             let mut bytes = [0; 64];
@@ -1144,6 +1003,7 @@ mod tests {
 
     fn volume_segments(v: &Posted) -> Segments {
         Segments {
+            total: None,
             items: v
                 .articles
                 .iter()
@@ -1474,5 +1334,89 @@ mod tests {
             all.extend_from_slice(&chunk);
         }
         assert_eq!(all, fx.expected);
+    }
+
+    #[tokio::test]
+    async fn open_ended_archive_set_end_preserves_progressive_ramp() {
+        const SEG: usize = 750_000;
+        const SEG_COUNT: usize = 100;
+        let corpus = Corpus::generate(1025, SEG_COUNT, SEG);
+        let (_server, client) = loopback(corpus.articles.clone()).await;
+        let volume_len = u64::try_from(SEG_COUNT * SEG).unwrap();
+        // Simulate a stored archive member with a 128-byte header and a 512-byte trailer
+        // inside the volume, so `inner_end < layout.len()` even on an open-ended GET.
+        let file_len = volume_len - 640;
+        let meta = FileMeta::Multipart(crate::vendor::core::MultipartFile {
+            parts: vec![crate::vendor::core::FilePart {
+                segments: Segments {
+                    total: None,
+                    items: corpus
+                        .articles
+                        .iter()
+                        .map(|article| MetaSegment {
+                            id: article.message_id.clone(),
+                            size: u32::try_from(SEG).unwrap(),
+                            fallbacks: Vec::new(),
+                        })
+                        .collect(),
+                    ..Segments::default()
+                },
+                offset: 0,
+                data: crate::vendor::core::ByteRange {
+                    start: 128,
+                    end: volume_len - 512,
+                },
+                split_after: false,
+                proof: None,
+            }],
+            crypt: None,
+        });
+        let budget = Budget::new(128 * 1024 * 1024);
+
+        // Open-ended WebDAV GET calls `set_end(file_len)`: must keep `bounded = false`
+        // so the progressive ramp opens at 8.0 MB (11 segments), not full 60 MB (80).
+        let open_trace = Arc::new(Trace::new(10_000));
+        let mut open = Reader::new(
+            &meta,
+            None,
+            &client,
+            &budget,
+            None,
+            60_000_000,
+            Some(&open_trace),
+            None,
+        )
+        .unwrap()
+        .with_whole_articles();
+        open.set_end(file_len);
+        open.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(
+            queued(&open_trace).into_iter().max().unwrap(),
+            11,
+            "open-ended archive read with set_end(file_len) must stay on progressive ramp"
+        );
+        drop(open);
+
+        // Bounded range (`end < file_len`) must bypass the ramp and open full prefetch (80).
+        let bounded_trace = Arc::new(Trace::new(10_000));
+        let mut bounded = Reader::new(
+            &meta,
+            None,
+            &client,
+            &budget,
+            None,
+            60_000_000,
+            Some(&bounded_trace),
+            None,
+        )
+        .unwrap()
+        .with_whole_articles();
+        bounded.set_end(file_len - 1);
+        bounded.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(
+            queued(&bounded_trace).into_iter().max().unwrap(),
+            80,
+            "bounded archive read with set_end(end < file_len) must open full prefetch"
+        );
     }
 }

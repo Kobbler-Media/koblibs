@@ -1,0 +1,973 @@
+From 93f261efa7cc06aea75fd9d53e4b0bc7617b4dc2 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 13:01:46 +1100
+Subject: [PATCH 8/9] An expectation can name how many parts the post has
+
+---
+ crates/bench/src/bin/vfs.rs                   |  2 +
+ crates/bench/src/repair_bench.rs              |  1 +
+ crates/core/src/blob.rs                       |  1 +
+ crates/core/src/meta.rs                       |  3 +
+ crates/health/src/check.rs                    |  2 +
+ crates/health/src/checks.rs                   |  1 +
+ crates/health/src/structure.rs                |  3 +
+ crates/health/tests/verify.rs                 |  1 +
+ crates/import/src/altmount/meta.rs            |  5 ++
+ crates/import/src/csharp/apply.rs             |  1 +
+ crates/import/src/decypharr/meta.rs           |  1 +
+ crates/infinidysk/src/handoff.rs              |  1 +
+ crates/infinidysk/src/metrics/unread.rs       |  1 +
+ crates/infinidysk/src/provider_test/tests.rs  |  1 +
+ crates/infinidysk/src/repair/api/coverage.rs  |  1 +
+ .../src/repair/bucket/tests/parity.rs         |  1 +
+ crates/infinidysk/src/repair/tests.rs         |  8 +++
+ crates/infinidysk/tests/app.rs                |  4 ++
+ crates/infinidysk/tests/packaged_repair.rs    |  1 +
+ crates/infinidysk/tests/repair_mount.rs       |  1 +
+ crates/mount/tests/mount.rs                   |  2 +
+ crates/nntp/src/article.rs                    | 27 +++++++-
+ crates/nntp/src/framing.rs                    | 15 +++--
+ crates/nntp/tests/part_count.rs               | 66 +++++++++++++++++++
+ crates/queue/src/import.rs                    | 13 +++-
+ crates/queue/src/import/inspect.rs            |  1 +
+ crates/queue/src/import/layout.rs             |  6 +-
+ crates/queue/src/import/tests.rs              |  2 +
+ crates/queue/src/import/volume.rs             |  1 +
+ crates/queue/src/repair/metadata.rs           |  1 +
+ crates/queue/tests/repair.rs                  |  4 ++
+ crates/stream/tests/placement.rs              |  1 +
+ crates/vfs/src/fence.rs                       |  3 +
+ crates/vfs/src/lib.rs                         |  2 +
+ crates/vfs/src/reader.rs                      |  3 +
+ crates/vfs/tests/publication.rs               |  1 +
+ crates/vfs/tests/retire.rs                    |  2 +
+ crates/vfs/tests/vfs.rs                       |  2 +
+ crates/webdav/tests/webdav.rs                 |  3 +
+ 39 files changed, 184 insertions(+), 11 deletions(-)
+ create mode 100644 crates/nntp/tests/part_count.rs
+
+diff --git a/crates/bench/src/bin/vfs.rs b/crates/bench/src/bin/vfs.rs
+index 910f261b..c3df9d5d 100644
+--- a/crates/bench/src/bin/vfs.rs
++++ b/crates/bench/src/bin/vfs.rs
+@@ -246,6 +246,7 @@ fn setup(server_rt: &Runtime, client_rt: &Runtime) -> Result<Bench> {
+ 
+ fn segments(articles: &[Article], len: usize) -> Segments {
+     Segments {
++        total: None,
+         items: articles
+             .iter()
+             .enumerate()
+@@ -302,6 +303,7 @@ fn big(head: &[Article]) -> FileMeta {
+     };
+     FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items,
+             sizes_trusted: true,
+             ..Segments::default()
+diff --git a/crates/bench/src/repair_bench.rs b/crates/bench/src/repair_bench.rs
+index 75989467..9497f6ca 100644
+--- a/crates/bench/src/repair_bench.rs
++++ b/crates/bench/src/repair_bench.rs
+@@ -221,6 +221,7 @@ pub(super) fn run(
+                         fallbacks: Vec::new(),
+                     }).collect();
+                     let raw = blob::encode_meta(&FileMeta::Nzb(NzbFile { segments: Segments {
++                        total: None,
+                         items: segments, sizes_trusted: true, missing: Vec::new(), corrupt: Vec::new(),
+                     }, proof: None }))?;
+                     db.insert(&[item.clone()], &[(meta, &raw)]).await?;
+diff --git a/crates/core/src/blob.rs b/crates/core/src/blob.rs
+index bdd0a282..6c3a05bd 100644
+--- a/crates/core/src/blob.rs
++++ b/crates/core/src/blob.rs
+@@ -313,6 +313,7 @@ mod tests {
+ 
+     fn segments(n: u32) -> Segments {
+         Segments {
++            total: None,
+             items: (0..n)
+                 .map(|i| Segment {
+                     id: format!("part{i}of{n}.abc@example"),
+diff --git a/crates/core/src/meta.rs b/crates/core/src/meta.rs
+index f0c4091e..77960aee 100644
+--- a/crates/core/src/meta.rs
++++ b/crates/core/src/meta.rs
+@@ -220,6 +220,9 @@ pub struct Segments {
+     pub missing: Vec<u32>,
+     /// Ascending indices that decoded corrupt on every provider.
+     pub corrupt: Vec<u32>,
++    /// Parts of the whole post, by its articles' headers. Kept in memory only.
++    #[serde(skip)]
++    pub total: Option<u32>,
+ }
+ 
+ impl Segments {
+diff --git a/crates/health/src/check.rs b/crates/health/src/check.rs
+index 08057c9e..84415506 100644
+--- a/crates/health/src/check.rs
++++ b/crates/health/src/check.rs
+@@ -491,6 +491,7 @@ mod tests {
+     fn damage_indices_past_their_run_are_ignored() {
+         let run = |missing| infinidysk_core::FilePart {
+             segments: Segments {
++                total: None,
+                 items: (0..2)
+                     .map(|i| Segment {
+                         id: format!("{missing:?}{i}"),
+@@ -529,6 +530,7 @@ mod tests {
+             .collect();
+         FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items,
+                 ..Segments::default()
+             },
+diff --git a/crates/health/src/checks.rs b/crates/health/src/checks.rs
+index 5982b0c6..bcbd3903 100644
+--- a/crates/health/src/checks.rs
++++ b/crates/health/src/checks.rs
+@@ -649,6 +649,7 @@ mod tests {
+         };
+         let meta = FileMeta::Nzb(infinidysk_core::NzbFile {
+             segments: infinidysk_core::Segments {
++                total: None,
+                 items: vec![segment; 3],
+                 sizes_trusted: true,
+                 missing: Vec::new(),
+diff --git a/crates/health/src/structure.rs b/crates/health/src/structure.rs
+index ae1eb23e..d3b30f1a 100644
+--- a/crates/health/src/structure.rs
++++ b/crates/health/src/structure.rs
+@@ -630,6 +630,7 @@ mod tests {
+         assert_eq!(at, volume_bytes.len());
+         FilePart {
+             segments: Segments {
++                total: None,
+                 items,
+                 sizes_trusted: true,
+                 ..Segments::default()
+@@ -817,6 +818,7 @@ mod tests {
+             0,
+             FilePart {
+                 segments: Segments {
++                    total: None,
+                     items: vec![Segment {
+                         id: "empty-0".to_owned(),
+                         size: 64,
+@@ -1187,6 +1189,7 @@ mod tests {
+         };
+         let part = |file: u8| FilePart {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: String::new(),
+                     size: 16,
+diff --git a/crates/health/tests/verify.rs b/crates/health/tests/verify.rs
+index f00705e9..eed03cae 100644
+--- a/crates/health/tests/verify.rs
++++ b/crates/health/tests/verify.rs
+@@ -367,6 +367,7 @@ async fn stored_with_repairs(
+     item.nzb_blob = repairs.as_ref().map(|(nzb, _)| *nzb);
+     let mut meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: post("verify", "a.bin", data, ARTICLE)
+                 .iter()
+                 .zip(data.chunks(ARTICLE))
+diff --git a/crates/import/src/altmount/meta.rs b/crates/import/src/altmount/meta.rs
+index 2a3aaec5..4458a3d1 100644
+--- a/crates/import/src/altmount/meta.rs
++++ b/crates/import/src/altmount/meta.rs
+@@ -991,6 +991,7 @@ fn build_v3_parts(
+         }
+         parts.push(FilePart {
+             segments: Segments {
++                total: None,
+                 items: run.iter().map(|(_, s)| segment(s)).collect(),
+                 sizes_trusted: true,
+                 missing: run_missing,
+@@ -1340,6 +1341,7 @@ fn layout(
+         }
+         let sizes: Vec<u32> = segs.iter().map(|s| s.size).collect();
+         let segments = Segments {
++            total: None,
+             items: segs.iter().map(segment).collect(),
+             sizes_trusted: uniform(&sizes).is_some(),
+             missing,
+@@ -1876,6 +1878,7 @@ async fn probe_plain(
+         item.size = u32::try_from(len).map_err(|_| ProbeError::permanent("article too large"))?;
+         return Ok(FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![item],
+                 sizes_trusted: true,
+                 missing,
+@@ -1916,6 +1919,7 @@ async fn probe_plain(
+     }
+     Ok(FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items,
+             sizes_trusted: true,
+             missing,
+@@ -2226,6 +2230,7 @@ async fn probe_multipart_parts(
+         }
+         parts.push(FilePart {
+             segments: Segments {
++                total: None,
+                 items,
+                 sizes_trusted: true,
+                 missing: run_missing,
+diff --git a/crates/import/src/csharp/apply.rs b/crates/import/src/csharp/apply.rs
+index 09660194..b13ab3db 100644
+--- a/crates/import/src/csharp/apply.rs
++++ b/crates/import/src/csharp/apply.rs
+@@ -1529,6 +1529,7 @@ fn segments(
+         list.dedup();
+     }
+     Segments {
++        total: None,
+         items: origin
+             .iter()
+             .zip(&sized.sizes)
+diff --git a/crates/import/src/decypharr/meta.rs b/crates/import/src/decypharr/meta.rs
+index 60629ea7..c8870485 100644
+--- a/crates/import/src/decypharr/meta.rs
++++ b/crates/import/src/decypharr/meta.rs
+@@ -373,6 +373,7 @@ fn offline_part(
+ 
+     Some(FilePart {
+         segments: Segments {
++            total: None,
+             items,
+             sizes_trusted: false,
+             missing: Vec::new(),
+diff --git a/crates/infinidysk/src/handoff.rs b/crates/infinidysk/src/handoff.rs
+index 6d3fd1b7..24c06144 100644
+--- a/crates/infinidysk/src/handoff.rs
++++ b/crates/infinidysk/src/handoff.rs
+@@ -632,6 +632,7 @@ mod tests {
+ 
+         let sub_meta = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: articles
+                     .iter()
+                     .enumerate()
+diff --git a/crates/infinidysk/src/metrics/unread.rs b/crates/infinidysk/src/metrics/unread.rs
+index 3adf3340..b4a79536 100644
+--- a/crates/infinidysk/src/metrics/unread.rs
++++ b/crates/infinidysk/src/metrics/unread.rs
+@@ -859,6 +859,7 @@ mod tests {
+             .expect("seeded");
+         let meta = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: articles[0].message_id.clone(),
+                     size: 4096,
+diff --git a/crates/infinidysk/src/provider_test/tests.rs b/crates/infinidysk/src/provider_test/tests.rs
+index f2b4d463..505b6dbb 100644
+--- a/crates/infinidysk/src/provider_test/tests.rs
++++ b/crates/infinidysk/src/provider_test/tests.rs
+@@ -306,6 +306,7 @@ async fn seed_library(db: &std::path::Path) -> Vec<Posted> {
+     let job = Item::child(&tv, "job", ItemKind::Directory).expect("a valid name");
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .map(|a| Segment {
+diff --git a/crates/infinidysk/src/repair/api/coverage.rs b/crates/infinidysk/src/repair/api/coverage.rs
+index 34cebf20..473ff5d1 100644
+--- a/crates/infinidysk/src/repair/api/coverage.rs
++++ b/crates/infinidysk/src/repair/api/coverage.rs
+@@ -499,6 +499,7 @@ mod tests {
+     fn part(ids: &[&str], data: (u64, u64), proof: Option<Par2Proof>) -> FilePart {
+         FilePart {
+             segments: Segments {
++                total: None,
+                 items: ids.iter().map(|id| segment(id)).collect(),
+                 sizes_trusted: true,
+                 ..Segments::default()
+diff --git a/crates/infinidysk/src/repair/bucket/tests/parity.rs b/crates/infinidysk/src/repair/bucket/tests/parity.rs
+index 7c30f6aa..35260e35 100644
+--- a/crates/infinidysk/src/repair/bucket/tests/parity.rs
++++ b/crates/infinidysk/src/repair/bucket/tests/parity.rs
+@@ -87,6 +87,7 @@ async fn repair(provider_parity: bool) {
+     item.size = Some(100_000);
+     let metadata = blob::encode_meta(&FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: a
+                 .iter()
+                 .enumerate()
+diff --git a/crates/infinidysk/src/repair/tests.rs b/crates/infinidysk/src/repair/tests.rs
+index 4f5b9ba0..5a9f85c0 100644
+--- a/crates/infinidysk/src/repair/tests.rs
++++ b/crates/infinidysk/src/repair/tests.rs
+@@ -155,6 +155,7 @@ async fn ready_jobs_do_not_wait_for_the_idle_poll_between_attempts() {
+         item.meta_blob = Some(meta);
+         let data = blob::encode_meta(&FileMeta::Nzb(infinidysk_core::NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![],
+                 sizes_trusted: true,
+                 missing: vec![],
+@@ -335,6 +336,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
+     item.size = Some(100_000);
+     let metadata = blob::encode_meta(&FileMeta::Nzb(infinidysk_core::NzbFile {
+         segments: Segments {
++            total: None,
+             items: a
+                 .iter()
+                 .enumerate()
+@@ -635,6 +637,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
+     uncovered.size = Some(7000);
+     let raw = blob::encode_meta(&FileMeta::Nzb(infinidysk_core::NzbFile {
+         segments: Segments {
++            total: None,
+             items: vec![Segment {
+                 id: "uncovered@loopback".into(),
+                 size: 7000,
+@@ -1224,6 +1227,7 @@ impl Fixture {
+         let metadata = blob::encode_meta(&FileMeta::Multipart(MultipartFile {
+             parts: vec![FilePart {
+                 segments: Segments {
++                    total: None,
+                     items: vec![Segment {
+                         id: if omitted {
+                             String::new()
+@@ -3552,6 +3556,7 @@ async fn sliced_repair(repost: bool) {
+     xml.push_str("</nzb>");
+ 
+     let segments = |articles: &[infinidysk_testkit::Article], len: usize, size: usize| Segments {
++        total: None,
+         items: articles
+             .iter()
+             .enumerate()
+@@ -3812,6 +3817,7 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool, queued: bool) {
+     );
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: (1..=2_000u32)
+                 .map(|i| Segment {
+                     id: format!("big-{i}@test"),
+@@ -4611,6 +4617,7 @@ async fn multi_set_repair_accounts_for_retained_patches_and_rolls_back_atomicall
+     };
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: a
+                 .iter()
+                 .enumerate()
+@@ -4786,6 +4793,7 @@ fn file_meta_heap_bytes_includes_multipart_and_sliced_container_capacities() {
+ 
+     let make_part = || FilePart {
+         segments: Segments {
++            total: None,
+             items: vec![Segment {
+                 id: "seg@test".to_owned(),
+                 size: 100,
+diff --git a/crates/infinidysk/tests/app.rs b/crates/infinidysk/tests/app.rs
+index 082b11aa..041c4aa5 100644
+--- a/crates/infinidysk/tests/app.rs
++++ b/crates/infinidysk/tests/app.rs
+@@ -3860,6 +3860,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
+     let rel = Item::child(&tv, "1", ItemKind::Directory).unwrap();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .enumerate()
+@@ -4186,6 +4187,7 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
+     let job = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .enumerate()
+@@ -4528,6 +4530,7 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
+     let data = &data[..3071];
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: posts
+                 .iter()
+                 .enumerate()
+@@ -4810,6 +4813,7 @@ async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_l
+     let blob_id = BlobId::new();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: corpus
+                 .articles
+                 .iter()
+diff --git a/crates/infinidysk/tests/packaged_repair.rs b/crates/infinidysk/tests/packaged_repair.rs
+index 2f4028d4..bd55b2ec 100644
+--- a/crates/infinidysk/tests/packaged_repair.rs
++++ b/crates/infinidysk/tests/packaged_repair.rs
+@@ -377,6 +377,7 @@ async fn resume_after_shutdown(fuse: bool) {
+     item.size = Some(u64::try_from(PLAIN.len()).unwrap());
+     let metadata = blob::encode_meta(&FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: files[0]
+                 .2
+                 .iter()
+diff --git a/crates/infinidysk/tests/repair_mount.rs b/crates/infinidysk/tests/repair_mount.rs
+index 2adde890..06255adb 100644
+--- a/crates/infinidysk/tests/repair_mount.rs
++++ b/crates/infinidysk/tests/repair_mount.rs
+@@ -115,6 +115,7 @@ async fn committed_repairs_replace_cached_pages_for_both_open_aliases() {
+     let (metadata, nzb) = (BlobId::new(), BlobId::new());
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .enumerate()
+diff --git a/crates/mount/tests/mount.rs b/crates/mount/tests/mount.rs
+index d3e60cd8..6165d2c9 100644
+--- a/crates/mount/tests/mount.rs
++++ b/crates/mount/tests/mount.rs
+@@ -104,6 +104,7 @@ async fn reads_the_tree_through_the_kernel() {
+     let job = Item::child(&tv, "my job", ItemKind::Directory).unwrap();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .enumerate()
+@@ -784,6 +785,7 @@ async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
+     let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: corpus
+                 .articles
+                 .iter()
+diff --git a/crates/nntp/src/article.rs b/crates/nntp/src/article.rs
+index f6e5c64d..a9af86dc 100644
+--- a/crates/nntp/src/article.rs
++++ b/crates/nntp/src/article.rs
+@@ -159,6 +159,19 @@ pub struct Expect {
+     pub min_len: u32,
+     /// Most bytes the article may hold.
+     pub max_len: u32,
++    /// Parts of the post it belongs to; an article that does not say passes.
++    pub total: Option<u32>,
++}
++
++impl Expect {
++    /// One of a post's `total` parts.
++    #[must_use]
++    pub const fn of_parts(self, total: u32) -> Self {
++        Self {
++            total: Some(total),
++            ..self
++        }
++    }
+ }
+ 
+ impl Expect {
+@@ -169,6 +182,7 @@ impl Expect {
+             offset,
+             min_len: 0,
+             max_len: u32::MAX,
++            total: None,
+         }
+     }
+ 
+@@ -179,6 +193,7 @@ impl Expect {
+             offset,
+             min_len: len,
+             max_len: len,
++            total: None,
+         }
+     }
+ 
+@@ -190,6 +205,7 @@ impl Expect {
+             offset,
+             min_len: len,
+             max_len: u32::MAX,
++            total: None,
+         }
+     }
+ 
+@@ -226,17 +242,21 @@ impl Expect {
+             .map(|segment| {
+                 let (start, size) = (at, segment.size);
+                 at = at.saturating_add(u64::from(size));
++                let within = |expect: Self| Self {
++                    total: segments.total,
++                    ..expect
++                };
+                 if segments.sizes_trusted {
+-                    return Some(Self::exact(start, size));
++                    return Some(within(Self::exact(start, size)));
+                 }
+                 if segment.id.is_empty() || at <= data.start || start >= data.end {
+                     return None;
+                 }
+                 Some(if at >= data.end {
+                     let need = u32::try_from(data.end - start).unwrap_or(size);
+-                    Self::at_least(start, need)
++                    within(Self::at_least(start, need))
+                 } else {
+-                    Self::exact(start, size)
++                    within(Self::exact(start, size))
+                 })
+             })
+             .collect()
+@@ -312,6 +332,7 @@ mod tests {
+             fallbacks: Vec::new(),
+         };
+         let mut run = infinidysk_core::Segments {
++            total: None,
+             items: vec![
+                 segment("a", 10),
+                 segment("", 10),
+diff --git a/crates/nntp/src/framing.rs b/crates/nntp/src/framing.rs
+index 11795032..3d851bae 100644
+--- a/crates/nntp/src/framing.rs
++++ b/crates/nntp/src/framing.rs
+@@ -390,7 +390,7 @@ impl BodyFramer {
+             };
+             return Advance::more(consumed);
+         };
+-        if self.wrong_offset(offset) {
++        if self.elsewhere(header, offset) {
+             self.state = State::Drain {
+                 error: Some(placement_error(header, offset, expected, None)),
+             };
+@@ -490,7 +490,7 @@ impl BodyFramer {
+     }
+ 
+     fn finish_article(&self, body: BodyState) -> Result<Body, Error> {
+-        if body.wrong || (!body.checked && self.wrong_offset(body.offset)) {
++        if body.wrong || (!body.checked && self.elsewhere(body.header, body.offset)) {
+             return Err(placement_error(
+                 body.header,
+                 body.offset,
+@@ -558,7 +558,7 @@ impl BodyFramer {
+             }
+         } else if line.starts_with(b"part ") {
+             match parse_ypart(line) {
+-                Some((begin, len)) if self.wrong_offset(begin) => State::Drain {
++                Some((begin, len)) if self.elsewhere(body.header, begin) => State::Drain {
+                     error: Some(placement_error(body.header, begin, len, None)),
+                 },
+                 Some((begin, len)) => {
+@@ -653,7 +653,7 @@ impl BodyFramer {
+         else {
+             unreachable!("checked by caller");
+         };
+-        if !body.checked && self.wrong_offset(body.offset) {
++        if !body.checked && self.elsewhere(body.header, body.offset) {
+             return Advance::done(
+                 consumed,
+                 false,
+@@ -705,8 +705,11 @@ impl BodyFramer {
+         )
+     }
+ 
+-    fn wrong_offset(&self, offset: u64) -> bool {
+-        self.expect.is_some_and(|expect| expect.offset != offset)
++    fn elsewhere(&self, header: BeginHeader, offset: u64) -> bool {
++        self.expect.is_some_and(|expect| {
++            let parts = expect.total.zip(header.total);
++            expect.offset != offset || parts.is_some_and(|(wanted, posted)| wanted != posted)
++        })
+     }
+ 
+     fn misplaced(&self, offset: u64, len: usize) -> bool {
+diff --git a/crates/nntp/tests/part_count.rs b/crates/nntp/tests/part_count.rs
+new file mode 100644
+index 00000000..77c3af83
+--- /dev/null
++++ b/crates/nntp/tests/part_count.rs
+@@ -0,0 +1,66 @@
++#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
++
++//! One id can name the first part of different posts on different providers.
++
++use std::time::Duration;
++
++use infinidysk_nntp::{
++    Client, Downloads, Endpoint, Error, Expect, Pool, PoolConfig, Provider, TlsMode, Workload,
++};
++use infinidysk_testkit::{Article, Corpus, LoopbackServer};
++
++const SIZE: usize = 10_000;
++
++async fn client(posts: [Vec<Article>; 2]) -> (Client, [LoopbackServer; 2]) {
++    let [a, b] = posts;
++    let servers = [
++        LoopbackServer::start(a).await.unwrap(),
++        LoopbackServer::start(b).await.unwrap(),
++    ];
++    let downloads = Downloads::new(8);
++    let client = Client::new([0, 1].map(|i: usize| {
++        let endpoint = Endpoint::new(
++            "127.0.0.1",
++            servers[i].addr().port(),
++            TlsMode::Plain,
++            None,
++            Duration::from_secs(5),
++        )
++        .unwrap();
++        let config = PoolConfig {
++            max_connections: 1,
++            pipeline_depth: 1,
++            idle_timeout: Duration::from_secs(5),
++            min_connections: 0,
++        };
++        Provider {
++            pool: Pool::new(endpoint, config, downloads.clone()).unwrap(),
++            key: i.to_string(),
++            name: i.to_string(),
++            priority: u32::try_from(i).unwrap(),
++            backbone: None,
++        }
++    }));
++    (client, servers)
++}
++
++#[tokio::test]
++async fn a_first_part_of_a_post_with_another_part_count_fails_over() {
++    let (wanted, other) = (Corpus::generate(1, 3, SIZE), Corpus::generate(2, 5, SIZE));
++    let mut stray = other.articles[0].clone();
++    stray.message_id.clone_from(&wanted.articles[0].message_id);
++    let id = &wanted.articles[0].message_id;
++    let expect = Expect::at(0).of_parts(3);
++
++    let (both, _servers) = client([vec![stray.clone()], wanted.articles.clone()]).await;
++    let body = both
++        .body_with(id, Workload::Queue, None, None, Some(expect))
++        .await
++        .unwrap();
++    assert!(body.data == wanted.data[..SIZE]);
++
++    let (neither, _servers) = client([vec![stray.clone()], vec![stray]]).await;
++    let body = |expect| neither.body_with(id, Workload::Queue, None, None, Some(expect));
++    assert!(matches!(body(expect).await, Err(Error::Placement(_))));
++    assert!(body(Expect::at(0)).await.unwrap().data == other.data[..SIZE]);
++}
+diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
+index 7392a38b..17427a85 100644
+--- a/crates/queue/src/import.rs
++++ b/crates/queue/src/import.rs
+@@ -820,8 +820,19 @@ async fn plan(
+     job.step(Step::Headers, nzb.files.len() + rest);
+     let firsts = join_all(nzb.files.iter().map(|f| {
+         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
++        let distinct: HashSet<_> = f.segments.iter().map(|s| s.id.as_str()).collect();
++        let parts = u32::try_from(n).ok().filter(|_| distinct.len() == n);
+         async move {
+-            let body = fetch(&job, &id, Some(Expect::at(0))).await?;
++            let mut body = fetch(&job, &id, Some(Expect::at(0))).await?;
++            // One id can name another post's first part on some provider (#1915).
++            if let Some(parts) = parts
++                && let Some(posted) = body.as_ref().and_then(|b| b.total)
++                && posted != parts
++                && job.client.provider_names().len() > 1
++            {
++                let listed = Expect::at(0).of_parts(parts);
++                body = fetch(&job, &id, Some(listed)).await?.or(body);
++            }
+             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
+         }
+     }))
+diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
+index 631f965a..02cca125 100644
+--- a/crates/queue/src/import/inspect.rs
++++ b/crates/queue/src/import/inspect.rs
+@@ -1053,6 +1053,7 @@ mod tests {
+         let meta = FileMeta::Multipart(MultipartFile {
+             parts: vec![FilePart {
+                 segments: Segments {
++                    total: None,
+                     items: vec![Segment {
+                         id: "cut@loopback".into(),
+                         size: LEN,
+diff --git a/crates/queue/src/import/layout.rs b/crates/queue/src/import/layout.rs
+index fe065f7a..7a7c381d 100644
+--- a/crates/queue/src/import/layout.rs
++++ b/crates/queue/src/import/layout.rs
+@@ -343,7 +343,10 @@ pub(super) async fn layout(
+         .as_ref()
+         .filter(|_| !repairs.is_empty() && first.len < HEAD as u64)
+         .map(|p| p.md5_16k);
+-    let volume = volume(name, sizes, trusted, proof);
++    let mut volume = volume(name, sizes, trusted, proof);
++    for part in &mut volume.parts {
++        part.segments.total = first.total;
++    }
+     if let Some(hash) = prefix {
+         let head = volume.read(job, 0, HEAD as u64).await?;
+         if infinidysk_par2::hash_16k(&head) != hash {
+@@ -372,6 +375,7 @@ fn volume(
+         name,
+         vec![FilePart {
+             segments: Segments {
++                total: None,
+                 items: segments,
+                 sizes_trusted: trusted,
+                 missing: Vec::new(),
+diff --git a/crates/queue/src/import/tests.rs b/crates/queue/src/import/tests.rs
+index 2c161335..d6ad6653 100644
+--- a/crates/queue/src/import/tests.rs
++++ b/crates/queue/src/import/tests.rs
+@@ -599,6 +599,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+         meta: FileMeta::Multipart(MultipartFile {
+             parts: vec![FilePart {
+                 segments: Segments {
++                    total: None,
+                     items: vec![Segment {
+                         id: String::new(),
+                         size: 3,
+@@ -740,6 +741,7 @@ fn sample_output(prefix: &str, count: usize) -> Output {
+         path: vec!["media.mkv".to_owned()],
+         meta: FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: (0..count)
+                     .map(|index| Segment {
+                         id: format!("{prefix}-{index}@loopback"),
+diff --git a/crates/queue/src/import/volume.rs b/crates/queue/src/import/volume.rs
+index 4145423a..7d53b31a 100644
+--- a/crates/queue/src/import/volume.rs
++++ b/crates/queue/src/import/volume.rs
+@@ -355,6 +355,7 @@ impl Volume {
+                 }
+                 FilePart {
+                     segments: Segments {
++                        total: part.segments.total,
+                         items: part.segments.items[first.unwrap_or(last)..=last].to_vec(),
+                         sizes_trusted: part.segments.sizes_trusted,
+                         missing: Vec::new(),
+diff --git a/crates/queue/src/repair/metadata.rs b/crates/queue/src/repair/metadata.rs
+index e56e8537..dc05b268 100644
+--- a/crates/queue/src/repair/metadata.rs
++++ b/crates/queue/src/repair/metadata.rs
+@@ -194,6 +194,7 @@ impl VerifiedSource {
+                 .map(|s| s.id.clone())
+                 .collect(),
+             segments: Segments {
++                total: None,
+                 items,
+                 sizes_trusted: true,
+                 missing: Vec::new(),
+diff --git a/crates/queue/tests/repair.rs b/crates/queue/tests/repair.rs
+index 40317234..44046937 100644
+--- a/crates/queue/tests/repair.rs
++++ b/crates/queue/tests/repair.rs
+@@ -1031,6 +1031,7 @@ async fn bounded_execution_verifies_whole_sources_before_returning_replacement_a
+     // A standalone file holding only the source's first article is not that source.
+     let mut prefix = infinidysk_core::FileMeta::Nzb(infinidysk_core::NzbFile {
+         segments: infinidysk_core::Segments {
++            total: None,
+             items: source.segments.items[..1].to_vec(),
+             sizes_trusted: false,
+             ..infinidysk_core::Segments::default()
+@@ -1408,6 +1409,7 @@ async fn trusted_metadata_restores_trailing_omitted_parts_after_identity_checks(
+     let nzb = Arc::new(document(&[("one", &a), ("two", &b[..3])]));
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: b
+                 .iter()
+                 .enumerate()
+@@ -1497,6 +1499,7 @@ async fn trusted_stored_ranges_allow_adjacent_or_entirely_missing_source_parts()
+             .file;
+         let meta = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: articles
+                     .iter()
+                     .enumerate()
+@@ -3471,6 +3474,7 @@ async fn stored_ranges_count_a_missing_article_without_its_neighbour() {
+     let release = Release::new();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: release.posted[0]
+                 .iter()
+                 .map(|article| Segment {
+diff --git a/crates/stream/tests/placement.rs b/crates/stream/tests/placement.rs
+index 2d5901d3..5ae4ca70 100644
+--- a/crates/stream/tests/placement.rs
++++ b/crates/stream/tests/placement.rs
+@@ -36,6 +36,7 @@ fn id(index: usize) -> String {
+ /// posted bytes `data` are read.
+ fn layout(sizes: &[u32], trusted: bool, data: std::ops::Range<u64>) -> Arc<Layout> {
+     let segments = Segments {
++        total: None,
+         items: sizes
+             .iter()
+             .enumerate()
+diff --git a/crates/vfs/src/fence.rs b/crates/vfs/src/fence.rs
+index 530b0bb4..25ea74c7 100644
+--- a/crates/vfs/src/fence.rs
++++ b/crates/vfs/src/fence.rs
+@@ -755,6 +755,7 @@ mod tests {
+         use infinidysk_core::{NzbFile, Segment, Segments};
+         Arc::new(FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: id.into(),
+                     size: 1,
+@@ -845,6 +846,7 @@ mod tests {
+         let registry = Fences::default();
+         let meta = Arc::new(FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: "shared@test".into(),
+                     size: 1,
+@@ -904,6 +906,7 @@ mod tests {
+         let registry = Fences::default();
+         let meta = Arc::new(FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: "shared@test".into(),
+                     size: 1,
+diff --git a/crates/vfs/src/lib.rs b/crates/vfs/src/lib.rs
+index 3a0b7235..4a257367 100644
+--- a/crates/vfs/src/lib.rs
++++ b/crates/vfs/src/lib.rs
+@@ -1275,6 +1275,7 @@ mod tests {
+ 
+         let plain = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: "part1@example.test".to_owned(),
+                     size: 750_000,
+@@ -1288,6 +1289,7 @@ mod tests {
+         });
+         let with_extras = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: "part1@example.test".to_owned(),
+                     size: 750_000,
+diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
+index b1c7f0b7..81740a51 100644
+--- a/crates/vfs/src/reader.rs
++++ b/crates/vfs/src/reader.rs
+@@ -933,6 +933,7 @@ mod tests {
+         }]));
+         let meta = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: corpus
+                     .articles
+                     .iter()
+@@ -1065,6 +1066,7 @@ mod tests {
+ 
+     fn volume_segments(v: &Posted) -> Segments {
+         Segments {
++            total: None,
+             items: v
+                 .articles
+                 .iter()
+@@ -1408,6 +1410,7 @@ mod tests {
+         let meta = FileMeta::Multipart(infinidysk_core::MultipartFile {
+             parts: vec![infinidysk_core::FilePart {
+                 segments: Segments {
++                    total: None,
+                     items: corpus
+                         .articles
+                         .iter()
+diff --git a/crates/vfs/tests/publication.rs b/crates/vfs/tests/publication.rs
+index 7a3552b2..2f50a59c 100644
+--- a/crates/vfs/tests/publication.rs
++++ b/crates/vfs/tests/publication.rs
+@@ -41,6 +41,7 @@ async fn setup() -> (Vfs, Vec<Item>, BlobId, Patch) {
+     {
+         let meta = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: vec![Segment {
+                     id: id.into(),
+                     size: 1,
+diff --git a/crates/vfs/tests/retire.rs b/crates/vfs/tests/retire.rs
+index 1faeeb51..6b4a7253 100644
+--- a/crates/vfs/tests/retire.rs
++++ b/crates/vfs/tests/retire.rs
+@@ -52,6 +52,7 @@ async fn retirement_replaces_buffered_bytes_at_the_open_cursor() {
+     let vfs =
+         Vfs::new(db.clone(), client, Budget::new(1 << 20), 1 << 20, "/mnt").with_repair_publisher();
+     let segments = Segments {
++        total: None,
+         items: vec![Segment {
+             id: "article@test".into(),
+             size: 8192,
+@@ -222,6 +223,7 @@ async fn linked_file(publisher: bool) -> (Vfs, Item, BlobId, Vec<u8>) {
+     };
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: vec![Segment {
+                 id: "article@test".into(),
+                 size: 4096,
+diff --git a/crates/vfs/tests/vfs.rs b/crates/vfs/tests/vfs.rs
+index e72cb72d..398c9224 100644
+--- a/crates/vfs/tests/vfs.rs
++++ b/crates/vfs/tests/vfs.rs
+@@ -24,6 +24,7 @@ const ARTICLE: usize = 4096;
+ 
+ fn segments(articles: &[Article], len: usize) -> Segments {
+     Segments {
++        total: None,
+         items: articles
+             .iter()
+             .enumerate()
+@@ -1025,6 +1026,7 @@ async fn fuse_reads_wait_for_whole_articles_while_webdav_streams_partial_bytes()
+ 
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: vec![Segment {
+                 id: corpus.articles[0].message_id.clone(),
+                 size: u32::try_from(SIZE).unwrap(),
+diff --git a/crates/webdav/tests/webdav.rs b/crates/webdav/tests/webdav.rs
+index 86434082..abe6a10b 100644
+--- a/crates/webdav/tests/webdav.rs
++++ b/crates/webdav/tests/webdav.rs
+@@ -91,6 +91,7 @@ async fn setup_published(
+     let inner = Item::child(&nested, "a & b", ItemKind::NzbFile).unwrap();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .enumerate()
+@@ -1065,6 +1066,7 @@ async fn altmount_stream_resolves_literal_plus_ampersand_and_embedded_key_collis
+     ] {
+         let meta = FileMeta::Nzb(NzbFile {
+             segments: Segments {
++                total: None,
+                 items: articles
+                     .iter()
+                     .map(|a| Segment {
+@@ -1203,6 +1205,7 @@ async fn setup_with_shutdown(data: &[u8]) -> (LoopbackServer, Router, Item, Arc<
+     let job = Item::child(&tv, "my job", ItemKind::Directory).unwrap();
+     let meta = FileMeta::Nzb(NzbFile {
+         segments: Segments {
++            total: None,
+             items: articles
+                 .iter()
+                 .enumerate()
+-- 
+2.56.1
+

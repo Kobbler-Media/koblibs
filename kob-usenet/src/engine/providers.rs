@@ -26,7 +26,7 @@ impl Providers {
         let providers = accounts.build(&servers, &shape)?;
         let built = providers.iter().map(|p| p.key.clone()).collect();
         Ok(Self {
-            client: Arc::new(Client::new(providers)),
+            client: Arc::new(Client::new(providers).with_strict_levels()),
             store,
             servers: RwLock::new(servers),
             accounts,
@@ -46,7 +46,7 @@ impl Providers {
         let _runtime = self.runtime.enter();
         let providers = self.accounts.build(&servers, &self.shape)?;
         let built = providers.iter().map(|p| p.key.clone()).collect();
-        self.client.replace(providers);
+        self.client.retire(providers);
         *self.built.lock().unwrap_or_else(PoisonError::into_inner) = built;
         *self.servers.write().unwrap_or_else(PoisonError::into_inner) = servers;
         Ok(())

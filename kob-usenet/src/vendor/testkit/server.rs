@@ -1,21 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_rustls::TlsAcceptor;
 
 use crate::vendor::testkit::Article;
+use crate::vendor::testkit::net::{LISTEN, TcpListener};
 
 /// Simulated provider latency and per-connection bandwidth.
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,92 +31,231 @@ pub struct Impairment {
 
 const BODY_CHUNK: usize = 64 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Behavior {
     close_after: Option<usize>,
-    max_connections: usize,
     impairment: Impairment,
     /// Zero-based BODY command (counted across connections) delayed by the duration;
     /// with `true`, after half its body is sent.
     stall: Option<(usize, Duration, bool)>,
-    /// Connections beyond `max_connections` get no greeting instead of a 502.
+    /// Connections refused at the greeting get no greeting instead of the refusal.
     hang: bool,
+    /// STAT answers 223 for every ID, also one the server does not hold.
+    stat_present: bool,
 }
 
-impl Default for Behavior {
+/// Where the server enforces its [slot limit](LoopbackServer::limit_slots), and the
+/// status line it sends to a connection beyond it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Sends this line instead of the greeting and closes. A slot is taken on accept.
+    /// A connection is refused when all slots are held or when more connections are
+    /// open than the limit, refused ones included.
+    Greeting(String),
+    /// Greets, answers the AUTHINFO command that would succeed with this line and
+    /// closes. A slot is taken on login, so unauthenticated connections hold none.
+    Login(String),
+}
+
+impl Default for Refusal {
+    /// `502 too many connections` at the greeting, as [`LoopbackServer::start_limited`].
+    fn default() -> Self {
+        Self::Greeting("502 too many connections".to_owned())
+    }
+}
+
+/// How the server answers QUIT.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum QuitReply {
+    /// `205 closing connection`, then close.
+    #[default]
+    Closing,
+    /// This status line instead of 205, then close.
+    Status(String),
+    /// No reply. The connection stays open until the client closes it.
+    Hang,
+}
+
+struct SlotLimit {
+    max: usize,
+    refusal: Refusal,
+}
+
+/// Login, slot and QUIT state shared by all connections.
+struct Sessions {
+    authenticated: AtomicUsize,
+    peak_authenticated: AtomicUsize,
+    /// Slots taken by open connections plus closed ones not yet released.
+    held_slots: AtomicUsize,
+    refusals: AtomicUsize,
+    body_drops: AtomicUsize,
+    limit: Mutex<SlotLimit>,
+    release_delay: Mutex<Duration>,
+    release_now: watch::Sender<()>,
+    login_holds: Mutex<VecDeque<HeldReply>>,
+    quit: Mutex<QuitReply>,
+}
+
+impl Default for Sessions {
     fn default() -> Self {
         Self {
-            close_after: None,
-            max_connections: usize::MAX,
-            impairment: Impairment::default(),
-            stall: None,
-            hang: false,
+            authenticated: AtomicUsize::new(0),
+            peak_authenticated: AtomicUsize::new(0),
+            held_slots: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
+            body_drops: AtomicUsize::new(0),
+            limit: Mutex::new(SlotLimit {
+                max: usize::MAX,
+                refusal: Refusal::default(),
+            }),
+            release_delay: Mutex::new(Duration::ZERO),
+            release_now: watch::Sender::new(()),
+            login_holds: Mutex::default(),
+            quit: Mutex::default(),
         }
+    }
+}
+
+impl Sessions {
+    /// The slot maximum and refusal line when the limit applies at the greeting
+    /// (`greeting`) or at login (`!greeting`).
+    fn limit_at(&self, greeting: bool) -> Option<(usize, String)> {
+        let limit = lock(&self.limit);
+        match &limit.refusal {
+            Refusal::Greeting(reply) if greeting => Some((limit.max, reply.clone())),
+            Refusal::Login(reply) if !greeting => Some((limit.max, reply.clone())),
+            _ => None,
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One server-held slot. Dropping it releases the slot after the release delay.
+struct Slot(Arc<Sessions>);
+
+impl Slot {
+    fn acquire(sessions: &Arc<Sessions>, max: usize) -> Option<Self> {
+        sessions
+            .held_slots
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(sessions)))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let delay = *lock(&self.0.release_delay);
+        match Handle::try_current() {
+            Ok(runtime) if !delay.is_zero() => {
+                let sessions = Arc::clone(&self.0);
+                let mut release_now = sessions.release_now.subscribe();
+                runtime.spawn(async move {
+                    tokio::select! {
+                        () = sleep(delay) => {}
+                        _ = release_now.changed() => {}
+                    }
+                    sessions.held_slots.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            // No delay, or no runtime left to wait on.
+            _ => {
+                self.0.held_slots.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Counts one authenticated connection until dropped.
+struct Authenticated(Arc<Sessions>);
+
+impl Authenticated {
+    fn new(sessions: &Arc<Sessions>) -> Self {
+        let now = sessions.authenticated.fetch_add(1, Ordering::SeqCst) + 1;
+        sessions.peak_authenticated.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(sessions))
+    }
+}
+
+impl Drop for Authenticated {
+    fn drop(&mut self) {
+        self.0.authenticated.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// NNTP server on `127.0.0.1` serving a fixed set of articles.
 ///
 /// Accepts any AUTHINFO unless told to [refuse logins](Self::refuse_logins), answers BODY with 222 or 430, STAT with 223 or 430, DATE with
-/// 111, QUIT with 205 and anything else with 500. Pipelined commands are answered in
-/// request order. Stops accepting when dropped.
+/// 111, QUIT with 205 unless told [otherwise](Self::answer_quit) and anything else with 500.
+/// Pipelined commands are answered in request order. Stops accepting when dropped.
+///
+/// Counts open TCP connections, authenticated connections and server-held
+/// [slots](Self::limit_slots) separately. A slot can outlive its connection by a
+/// [release delay](Self::delay_slot_release), like a provider that frees a session late.
 pub struct LoopbackServer {
     addr: SocketAddr,
     accept: Mutex<Option<JoinHandle<()>>>,
-    refusing: Mutex<Option<TcpSocket>>,
     acceptor: Acceptor,
     open: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     bodies: Arc<AtomicUsize>,
+    body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
-    stats_miss: Arc<AtomicBool>,
 }
 
 /// Per message-id: BODY replies still to stall, for how long, and how many were.
 type Stalls = Arc<Mutex<HashMap<String, (usize, Duration, usize)>>>;
 
-/// Where a held BODY reply waits for its release.
+/// Where a held reply waits for its release.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HoldAt {
+    /// Before the STAT reply.
+    Stat,
     /// Before the status line.
     Reply,
     /// After every data line, before the `=yend` trailer.
     Trailer,
     /// After half the body; the release closes the connection.
     Midway,
-    /// After this many body bytes.
-    After(usize),
     /// After the status line, before any of the body; the release closes the connection.
     Status,
 }
 
-struct HeldBody {
+struct HeldReply {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
     at: HoldAt,
 }
 
-type Holds = Arc<Mutex<HashMap<String, Vec<HeldBody>>>>;
+type Holds = Arc<Mutex<HashMap<String, HeldReply>>>;
 
 #[derive(Clone)]
 struct Acceptor {
     articles: Arc<HashMap<String, Vec<u8>>>,
+    primary_bytes: Arc<AtomicUsize>,
+    duplicate_bytes: Arc<AtomicUsize>,
     tls: Option<TlsAcceptor>,
     behavior: Behavior,
     open: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     bodies: Arc<AtomicUsize>,
+    body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
     /// Status line for `AUTHINFO PASS`; `None` accepts every login.
     login_reply: LoginReply,
-    stats_miss: Arc<AtomicBool>,
     stalls: Stalls,
     holds: Holds,
     hang_up: Arc<watch::Sender<()>>,
+    sessions: Arc<Sessions>,
 }
 
 type LoginReply = Arc<Mutex<Option<String>>>;
@@ -128,33 +268,57 @@ impl Acceptor {
                 let tls = self.tls.clone();
                 let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(now, Ordering::SeqCst);
-                let counted = Counted(Arc::clone(&self.open));
+                let open_count = Arc::clone(&self.open);
+                let (slot, rejected) = self.admit(now);
                 let limit = Limit {
                     behavior: self.behavior,
-                    rejected: now > self.behavior.max_connections,
+                    primary_bytes: Arc::clone(&self.primary_bytes),
+                    duplicate_bytes: Arc::clone(&self.duplicate_bytes),
+                    rejected,
                     bodies: Arc::clone(&self.bodies),
+                    body_counts: Arc::clone(&self.body_counts),
                     stats: Arc::clone(&self.stats),
                     quits: Arc::clone(&self.quits),
                     logins: Arc::clone(&self.logins),
                     login_reply: Arc::clone(&self.login_reply),
-                    stats_miss: Arc::clone(&self.stats_miss),
                     stalls: Arc::clone(&self.stalls),
                     holds: Arc::clone(&self.holds),
                     hang_up: self.hang_up.subscribe(),
+                    sessions: Arc::clone(&self.sessions),
+                    slot,
+                    authenticated: None,
                 };
                 // A failed connection only affects the test that owns it.
                 tokio::spawn(async move {
-                    stream.set_nodelay(true)?;
-                    match tls {
-                        None => serve_counted(stream, articles, limit, counted).await,
-                        Some(tls) => {
-                            let stream = tls.accept(stream).await?;
-                            serve_counted(stream, articles, limit, counted).await
+                    let result = async {
+                        stream.set_nodelay(true)?;
+                        match tls {
+                            None => serve(stream, articles, limit).await,
+                            Some(tls) => serve(tls.accept(stream).await?, articles, limit).await,
                         }
                     }
+                    .await;
+                    open_count.fetch_sub(1, Ordering::SeqCst);
+                    result
                 });
             }
         })
+    }
+
+    /// Takes a slot for the `now`th open connection under a greeting limit, or returns
+    /// the refusal line. Login limits take their slot later.
+    fn admit(&self, now: usize) -> (Option<Slot>, Option<String>) {
+        let Some((max, reply)) = self.sessions.limit_at(true) else {
+            return (None, None);
+        };
+        let slot = (now <= max)
+            .then(|| Slot::acquire(&self.sessions, max))
+            .flatten();
+        if slot.is_some() {
+            return (slot, None);
+        }
+        self.sessions.refusals.fetch_add(1, Ordering::SeqCst);
+        (None, Some(reply))
     }
 }
 
@@ -176,16 +340,15 @@ impl LoopbackServer {
     }
 
     /// Greets connections beyond `max_connections` open at once with
-    /// `502 too many connections` and closes them.
+    /// `502 too many connections` and closes them. Same as [`start`](Self::start)
+    /// followed by [`limit_slots`](Self::limit_slots) with the default [`Refusal`].
     pub async fn start_limited(
         articles: impl IntoIterator<Item = Article>,
         max_connections: usize,
     ) -> io::Result<Self> {
-        let behavior = Behavior {
-            max_connections,
-            ..Behavior::default()
-        };
-        Self::start_with(articles, None, behavior).await
+        let server = Self::start(articles).await?;
+        server.limit_slots(max_connections, Refusal::default());
+        Ok(server)
     }
 
     /// Every connection is closed abruptly after answering `bodies` BODY commands,
@@ -237,9 +400,22 @@ impl LoopbackServer {
         delay: Duration,
     ) -> io::Result<Self> {
         let behavior = Behavior {
-            max_connections,
             stall: Some((nth, delay, false)),
             hang: true,
+            ..Behavior::default()
+        };
+        let server = Self::start_with(articles, None, behavior).await?;
+        server.limit_slots(max_connections, Refusal::default());
+        Ok(server)
+    }
+
+    /// Answers STAT with 223 for every ID, like a provider whose index outlives its
+    /// articles. BODY still answers 430 for an ID not in `articles`.
+    pub async fn start_stat_present(
+        articles: impl IntoIterator<Item = Article>,
+    ) -> io::Result<Self> {
+        let behavior = Behavior {
+            stat_present: true,
             ..Behavior::default()
         };
         Self::start_with(articles, None, behavior).await
@@ -261,44 +437,43 @@ impl LoopbackServer {
                 .map(|a| (a.message_id, a.wire))
                 .collect(),
         );
-        let listener =
-            reserve(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))?.listen(1024)?;
+        let listener = TcpListener::bind((LISTEN, 0)).await?;
         let addr = listener.local_addr()?;
         let acceptor = Acceptor {
             articles,
+            primary_bytes: Arc::default(),
+            duplicate_bytes: Arc::default(),
             tls,
             behavior,
             open: Arc::default(),
             peak: Arc::default(),
             bodies: Arc::default(),
+            body_counts: Arc::default(),
             stats: Arc::default(),
             quits: Arc::default(),
             logins: Arc::default(),
             login_reply: Arc::default(),
-            stats_miss: Arc::default(),
             stalls: Arc::default(),
             holds: Arc::default(),
             hang_up: Arc::new(watch::Sender::new(())),
+            sessions: Arc::default(),
         };
         Ok(Self {
             addr,
             accept: Mutex::new(Some(acceptor.clone().spawn(listener))),
-            refusing: Mutex::default(),
             open: Arc::clone(&acceptor.open),
             peak: Arc::clone(&acceptor.peak),
             bodies: Arc::clone(&acceptor.bodies),
+            body_counts: Arc::clone(&acceptor.body_counts),
             stats: Arc::clone(&acceptor.stats),
             quits: Arc::clone(&acceptor.quits),
             logins: Arc::clone(&acceptor.logins),
-            stats_miss: Arc::clone(&acceptor.stats_miss),
             acceptor,
         })
     }
 
     /// Stops listening, so new connects are refused; open connections keep serving.
     pub async fn refuse(&self) {
-        // Reserved before the listener closes, so the port is never free.
-        *self.refusing.lock().unwrap_or_else(PoisonError::into_inner) = reserve(self.addr).ok();
         let accept = self
             .accept
             .lock()
@@ -312,16 +487,7 @@ impl LoopbackServer {
 
     /// Listens again on the same port after [`refuse`](Self::refuse).
     pub async fn resume(&self) -> io::Result<()> {
-        let reserved = self
-            .refusing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // Listens on the reserved socket: closing it first would free the port to anyone.
-        let listener = match reserved {
-            Some(socket) => socket.listen(1024)?,
-            None => reserve(self.addr)?.listen(1024)?,
-        };
+        let listener = TcpListener::bind(self.addr).await?;
         let accept = self.acceptor.clone().spawn(listener);
         if let Some(old) = self
             .accept
@@ -344,6 +510,73 @@ impl LoopbackServer {
             .unwrap_or_else(PoisonError::into_inner) = reply.map(str::to_owned);
     }
 
+    /// From now on, allows at most `max` server-held slots and refuses connections
+    /// beyond them as `refusal` says. Slots already held stay held, even beyond `max`.
+    pub fn limit_slots(&self, max: usize, refusal: Refusal) {
+        *lock(&self.acceptor.sessions.limit) = SlotLimit { max, refusal };
+    }
+
+    /// Keeps the slot of each connection that closes from now on for `delay` after
+    /// the close, so new connections may be refused while no connection is open.
+    /// [`release_slots`](Self::release_slots) ends every pending delay early.
+    pub fn delay_slot_release(&self, delay: Duration) {
+        *lock(&self.acceptor.sessions.release_delay) = delay;
+    }
+
+    /// Wakes pending slot releases. Wait for [`held_slots`](Self::held_slots) to fall
+    /// before attempting a replacement login.
+    pub fn release_slots(&self) {
+        self.acceptor.sessions.release_now.send_replace(());
+    }
+
+    /// Slots held right now: open connections that took one plus closed connections
+    /// whose [release delay](Self::delay_slot_release) has not passed.
+    #[must_use]
+    pub fn held_slots(&self) -> usize {
+        self.acceptor.sessions.held_slots.load(Ordering::SeqCst)
+    }
+
+    /// Connections refused by the [slot limit](Self::limit_slots), at the greeting or
+    /// at login. Excludes logins refused by [`refuse_logins`](Self::refuse_logins).
+    #[must_use]
+    pub fn limit_refusals(&self) -> usize {
+        self.acceptor.sessions.refusals.load(Ordering::SeqCst)
+    }
+
+    /// Open connections whose login the server has accepted.
+    #[must_use]
+    pub fn authenticated_connections(&self) -> usize {
+        self.acceptor.sessions.authenticated.load(Ordering::SeqCst)
+    }
+
+    /// Most connections that were ever authenticated at the same time.
+    #[must_use]
+    pub fn peak_authenticated(&self) -> usize {
+        self.acceptor
+            .sessions
+            .peak_authenticated
+            .load(Ordering::SeqCst)
+    }
+
+    /// Holds the final AUTHINFO reply of the next login on any connection until
+    /// released, before the slot limit is checked. Each call holds one more login, in
+    /// arrival order. Returns the signals as [`hold_article`](Self::hold_article) does.
+    pub fn hold_login(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, arrival) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        lock(&self.acceptor.sessions.login_holds).push_back(HeldReply {
+            arrived,
+            release: released,
+            at: HoldAt::Reply,
+        });
+        (arrival, release)
+    }
+
+    /// From now on, answers QUIT as `reply` says.
+    pub fn answer_quit(&self, reply: QuitReply) {
+        *lock(&self.acceptor.sessions.quit) = reply;
+    }
+
     /// `AUTHINFO USER` commands received across all connections: logins tried.
     #[must_use]
     pub fn logins(&self) -> usize {
@@ -356,8 +589,35 @@ impl LoopbackServer {
         self.bodies.load(Ordering::SeqCst)
     }
 
-    /// STAT commands received across all connections.
+    /// Connections closed by [`Self::start_dropping`] on the first BODY beyond the limit.
     #[must_use]
+    pub fn body_drops(&self) -> usize {
+        self.acceptor.sessions.body_drops.load(Ordering::SeqCst)
+    }
+
+    /// Encoded payload bytes written for all BODYs, including partial writes
+    /// and drains. Excludes status lines.
+    #[must_use]
+    pub fn total_wire_bytes(&self) -> usize {
+        self.acceptor.primary_bytes.load(Ordering::Relaxed) + self.duplicate_wire_bytes()
+    }
+
+    /// Encoded payload bytes written for second and subsequent BODYs per id,
+    /// including partial writes and drained replies. Excludes the status line.
+    #[must_use]
+    pub fn duplicate_wire_bytes(&self) -> usize {
+        self.acceptor.duplicate_bytes.load(Ordering::Relaxed)
+    }
+
+    /// BODY commands received per message-id across all connections.
+    #[must_use]
+    pub fn body_counts(&self) -> HashMap<String, usize> {
+        self.body_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn stat_commands(&self) -> usize {
         self.stats.load(Ordering::SeqCst)
     }
@@ -374,9 +634,9 @@ impl LoopbackServer {
         self.acceptor.hang_up.send_replace(());
     }
 
-    /// Answers every STAT with 430 while on, whatever the articles.
-    pub fn miss_stats(&self, on: bool) {
-        self.stats_miss.store(on, Ordering::SeqCst);
+    /// Like [`Self::hold_article`], for a STAT. A BODY for the same ID passes through.
+    pub fn hold_stat(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, HoldAt::Stat)
     }
 
     /// Holds the next BODY reply until released; returns its arrival and release signals.
@@ -398,17 +658,6 @@ impl LoopbackServer {
         self.hold(message_id, HoldAt::Midway)
     }
 
-    /// Sends the next BODY reply's status line and its first `bytes` body bytes, then
-    /// holds the rest until released; returns its arrival and release signals. Holds
-    /// placed before that reply all apply to it, in order of `bytes`.
-    pub fn hold_article_after(
-        &self,
-        message_id: &str,
-        bytes: usize,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.hold(message_id, HoldAt::After(bytes))
-    }
-
     /// Sends the status line of the next BODY reply and nothing of its body, then holds
     /// it. The release closes the connection, as [`drop_midway`](Self::drop_midway)'s does.
     pub fn drop_after_status(
@@ -425,13 +674,14 @@ impl LoopbackServer {
             .holds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(message_id.to_owned())
-            .or_default()
-            .push(HeldBody {
-                arrived,
-                release: released,
-                at,
-            });
+            .insert(
+                message_id.to_owned(),
+                HeldReply {
+                    arrived,
+                    release: released,
+                    at,
+                },
+            );
         (arrival, release)
     }
 
@@ -488,16 +738,50 @@ impl Drop for LoopbackServer {
 
 struct Limit {
     behavior: Behavior,
-    rejected: bool,
+    primary_bytes: Arc<AtomicUsize>,
+    duplicate_bytes: Arc<AtomicUsize>,
+    /// The greeting refusal line for a connection beyond the slot limit.
+    rejected: Option<String>,
     bodies: Arc<AtomicUsize>,
+    body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
     login_reply: LoginReply,
-    stats_miss: Arc<AtomicBool>,
     stalls: Stalls,
     holds: Holds,
     hang_up: watch::Receiver<()>,
+    sessions: Arc<Sessions>,
+    // Drop this count before another login can take the slot.
+    authenticated: Option<Authenticated>,
+    /// Released when the connection ends, after the release delay.
+    slot: Option<Slot>,
+}
+
+impl Limit {
+    /// Takes a slot for a login under a login limit, or returns the refusal line.
+    fn login_slot(&mut self) -> Result<(), String> {
+        if self.slot.is_some() {
+            return Ok(());
+        }
+        let Some((max, reply)) = self.sessions.limit_at(false) else {
+            return Ok(());
+        };
+        self.slot = Some(Slot::acquire(&self.sessions, max).ok_or_else(|| {
+            self.sessions.refusals.fetch_add(1, Ordering::SeqCst);
+            reply
+        })?);
+        Ok(())
+    }
+
+    fn take_hold(&self, id: &str, stat: bool) -> Option<HeldReply> {
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if (holds.get(id)?.at == HoldAt::Stat) == stat {
+            holds.remove(id)
+        } else {
+            None
+        }
+    }
 }
 
 async fn delay(duration: Duration) {
@@ -506,39 +790,20 @@ async fn delay(duration: Duration) {
     }
 }
 
-// Bound but not listening, so connects are refused and no other server is handed the port.
-// Address reuse is on only for the bind, past connections on the port. Port reuse lets this
-// server's own sockets overlap while it hands the port over; a socket without it cannot
-// take the port, and the kernel never picks a bound port for
-// a bind to port 0.
-fn reserve(addr: SocketAddr) -> io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
-    socket.set_reuseaddr(true)?;
-    socket.set_reuseport(true)?;
-    socket.bind(addr)?;
-    socket.set_reuseaddr(false)?;
-    Ok(socket)
-}
-
-struct Counted(Arc<AtomicUsize>);
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-// Uncounts before the socket closes: a client that saw the close may connect again at once,
-// and must not be counted alongside the connection it replaced.
-async fn serve_counted<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    articles: Arc<HashMap<String, Vec<u8>>>,
-    limit: Limit,
-    counted: Counted,
+async fn write_body(
+    write: &mut (impl AsyncWrite + Unpin),
+    mut bytes: &[u8],
+    count: &AtomicUsize,
 ) -> io::Result<()> {
-    let result = serve(&mut stream, articles, limit).await;
-    drop(counted);
-    result
+    while !bytes.is_empty() {
+        let n = write.write(bytes).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        count.fetch_add(n, Ordering::Relaxed);
+        bytes = &bytes[n..];
+    }
+    Ok(())
 }
 
 async fn serve<S: AsyncRead + AsyncWrite>(
@@ -547,12 +812,12 @@ async fn serve<S: AsyncRead + AsyncWrite>(
     mut limit: Limit,
 ) -> io::Result<()> {
     let (mut read, mut write) = tokio::io::split(stream);
-    if limit.rejected && limit.behavior.hang {
+    if limit.rejected.is_some() && limit.behavior.hang {
         tokio::io::copy(&mut read, &mut tokio::io::sink()).await?;
         return Ok(());
     }
-    if limit.rejected {
-        write.write_all(b"502 too many connections\r\n").await?;
+    if let Some(reply) = &limit.rejected {
+        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
         return write.flush().await;
     }
     let impairment = limit.behavior.impairment;
@@ -585,13 +850,45 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                match refusal {
-                    Some(_) if user => write.write_all(b"381 password required\r\n").await?,
-                    Some(reply) => write.write_all(format!("{reply}\r\n").as_bytes()).await?,
-                    None => write.write_all(b"281 authentication accepted\r\n").await?,
+                if refusal.is_some() && user {
+                    write.write_all(b"381 password required\r\n").await?;
+                } else {
+                    let hold = lock(&limit.sessions.login_holds).pop_front();
+                    if let Some(hold) = hold {
+                        let _ = hold.arrived.send(());
+                        let mut release = hold.release;
+                        // A client that hangs up while held gives its slot back at once.
+                        tokio::select! {
+                            _ = &mut release => {}
+                            gone = async {
+                                lines.get_mut().fill_buf().await.map_or(true, <[u8]>::is_empty)
+                            } => {
+                                if gone {
+                                    return Ok(());
+                                }
+                                // Pipelined input stays buffered until the release.
+                                let _ = release.await;
+                            }
+                        }
+                    }
+                    if let Some(reply) = refusal {
+                        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                    } else if let Err(reply) = limit.login_slot() {
+                        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                        return write.flush().await;
+                    } else {
+                        // The client can check the count as soon as it reads the reply.
+                        if limit.authenticated.is_none() {
+                            limit.authenticated = Some(Authenticated::new(&limit.sessions));
+                        }
+                        write.write_all(b"281 authentication accepted\r\n").await?;
+                    }
                 }
             }
-            "BODY" if remaining == 0 => return write.flush().await,
+            "BODY" if remaining == 0 => {
+                limit.sessions.body_drops.fetch_add(1, Ordering::SeqCst);
+                return write.flush().await;
+            }
             "BODY" => {
                 remaining -= 1;
                 let nth = limit.bodies.fetch_add(1, Ordering::SeqCst);
@@ -604,26 +901,30 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 }
                 delay(impairment.response_delay).await;
                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
-                let (before, midway): (Vec<_>, Vec<_>) = limit
-                    .holds
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .partition(|hold| hold.at == HoldAt::Reply);
-                let (mut midway, later): (Vec<_>, Vec<_>) = midway
-                    .into_iter()
-                    .partition(|hold| matches!(hold.at, HoldAt::After(_)));
-                let mut later_hold = later.into_iter().next();
-                for hold in before {
+                let payload_bytes = {
+                    let mut counts = limit
+                        .body_counts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let count = counts.entry(id.to_owned()).or_default();
+                    *count += 1;
+                    let duplicate = *count > 1;
+                    drop(counts);
+                    if duplicate {
+                        &limit.duplicate_bytes
+                    } else {
+                        &limit.primary_bytes
+                    }
+                };
+                let hold = limit.take_hold(id, false);
+                let (hold, mut later_hold) = match hold {
+                    Some(hold) if hold.at != HoldAt::Reply => (None, Some(hold)),
+                    hold => (hold, None),
+                };
+                if let Some(hold) = hold {
                     let _ = hold.arrived.send(());
                     let _ = hold.release.await;
                 }
-                midway.sort_by_key(|hold| match hold.at {
-                    HoldAt::After(bytes) => bytes,
-                    _ => 0,
-                });
                 let held = limit
                     .stalls
                     .lock()
@@ -643,22 +944,9 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                         .write_all(format!("222 0 <{id}> body follows\r\n").as_bytes())
                         .await?;
                     let mut wire = wire.as_slice();
-                    let mut sent = 0;
-                    for hold in midway {
-                        let HoldAt::After(after) = hold.at else {
-                            continue;
-                        };
-                        let at = after.clamp(sent, sent + wire.len());
-                        let (head, tail) = wire.split_at(at - sent);
-                        write.write_all(head).await?;
-                        write.flush().await?;
-                        let _ = hold.arrived.send(());
-                        let _ = hold.release.await;
-                        (wire, sent) = (tail, at);
-                    }
                     if let Some((_, duration, true)) = stall {
                         let (head, tail) = wire.split_at(wire.len() / 2);
-                        write.write_all(head).await?;
+                        write_body(&mut write, head, payload_bytes).await?;
                         write.flush().await?;
                         delay(duration).await;
                         wire = tail;
@@ -671,7 +959,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                         } else {
                             0
                         };
-                        write.write_all(&wire[..sent]).await?;
+                        write_body(&mut write, &wire[..sent], payload_bytes).await?;
                         write.flush().await?;
                         let _ = hold.arrived.send(());
                         let _ = hold.release.await;
@@ -684,20 +972,20 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                             .rposition(|w| w == b"=yend")
                             .unwrap_or(wire.len());
                         let (data, trailer) = wire.split_at(at);
-                        write.write_all(data).await?;
+                        write_body(&mut write, data, payload_bytes).await?;
                         write.flush().await?;
                         let _ = hold.arrived.send(());
                         let _ = hold.release.await;
                         wire = trailer;
                     }
                     match impairment.bandwidth {
-                        None => write.write_all(wire).await?,
+                        None => write_body(&mut write, wire, payload_bytes).await?,
                         Some(rate) => {
                             // Pace against a deadline so timer rounding does not accumulate.
                             let start = Instant::now();
                             let mut sent = 0u128;
                             for chunk in wire.chunks(BODY_CHUNK) {
-                                write.write_all(chunk).await?;
+                                write_body(&mut write, chunk, payload_bytes).await?;
                                 sent += chunk.len() as u128;
                                 let nanos = sent * 1_000_000_000 / u128::from(rate.max(1));
                                 let nanos = u64::try_from(nanos).unwrap_or(u64::MAX);
@@ -713,8 +1001,11 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 limit.stats.fetch_add(1, Ordering::SeqCst);
                 delay(impairment.response_delay).await;
                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
-                let reply = if articles.contains_key(id) && !limit.stats_miss.load(Ordering::SeqCst)
-                {
+                if let Some(hold) = limit.take_hold(id, true) {
+                    let _ = hold.arrived.send(());
+                    let _ = hold.release.await;
+                }
+                let reply = if limit.behavior.stat_present || articles.contains_key(id) {
                     format!("223 0 <{id}>\r\n")
                 } else {
                     "430 no such article\r\n".to_owned()
@@ -724,7 +1015,28 @@ async fn serve<S: AsyncRead + AsyncWrite>(
             "DATE" => write.write_all(b"111 20261013000000\r\n").await?,
             "QUIT" => {
                 limit.quits.fetch_add(1, Ordering::SeqCst);
-                write.write_all(b"205 closing connection\r\n").await?;
+                let reply = lock(&limit.sessions.quit).clone();
+                match reply {
+                    QuitReply::Closing => write.write_all(b"205 closing connection\r\n").await?,
+                    QuitReply::Status(reply) => {
+                        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                    }
+                    QuitReply::Hang => {
+                        write.flush().await?;
+                        // Silent until the client closes, or until `hang_up`.
+                        loop {
+                            tokio::select! {
+                                line = lines.next_line() => if line?.is_none() {
+                                    return Ok(());
+                                },
+                                _ = limit.hang_up.changed() => {
+                                    write.write_all(b"400 idle timeout\r\n").await?;
+                                    return write.flush().await;
+                                }
+                            }
+                        }
+                    }
+                }
                 break;
             }
             _ => write.write_all(b"500 unsupported command\r\n").await?,
@@ -734,17 +1046,25 @@ async fn serve<S: AsyncRead + AsyncWrite>(
     write.flush().await
 }
 
-/// A TLS acceptor with a fresh self-signed certificate for `localhost`.
-pub(crate) fn self_signed() -> io::Result<TlsAcceptor> {
+/// A self-signed TLS server config for `localhost` supporting the given protocol versions.
+pub fn self_signed_server_config_for(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> io::Result<Arc<ServerConfig>> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .map_err(io::Error::other)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .and_then(|b| {
             b.with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key)
         })
         .map_err(io::Error::other)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok(Arc::new(config))
+}
+
+/// A TLS acceptor with a fresh self-signed certificate for `localhost`.
+pub(crate) fn self_signed() -> io::Result<TlsAcceptor> {
+    let config = self_signed_server_config_for(rustls::DEFAULT_VERSIONS)?;
+    Ok(TlsAcceptor::from(config))
 }

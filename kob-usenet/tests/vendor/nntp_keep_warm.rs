@@ -1,18 +1,14 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kob_usenet::vendor::nntp::{
-    Client, ConnectionPath, ConnectionRoute, Downloads, Endpoint, Error, Pool, PoolConfig,
-    Provider, TlsMode, Usage, Workload,
+    Client, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, TlsMode, Workload,
 };
 use kob_usenet::vendor::testkit::{Article, Corpus, Impairment, LoopbackServer};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::sleep;
 
 const ARTICLE: usize = 16 * 1024;
 const TICKS_PER_SECOND: usize = 4;
@@ -63,21 +59,6 @@ async fn warm(client: &Arc<Client>, articles: &[Article]) {
     }
 }
 
-/// A playback read the provider sits on: a viewer stays active until released.
-async fn viewer(
-    client: &Arc<Client>,
-    server: &LoopbackServer,
-    id: &str,
-) -> (JoinHandle<Result<(), Error>>, oneshot::Sender<()>) {
-    let (arrived, release) = server.hold_article(id);
-    let read = read(client, id, Workload::Stream);
-    timeout(Duration::from_secs(1), arrived)
-        .await
-        .unwrap()
-        .unwrap();
-    (read, release)
-}
-
 async fn stats_over(server: &LoopbackServer, span: Duration) -> usize {
     let before = server.stat_commands();
     sleep(span).await;
@@ -85,155 +66,32 @@ async fn stats_over(server: &LoopbackServer, span: Duration) -> usize {
 }
 
 #[tokio::test]
-async fn keep_warm_runs_only_while_a_viewer_is_active_and_stops_after() {
+async fn a_viewer_has_a_few_connections_kept_warm_whatever_the_round_trip() {
     let corpus = corpus();
-    let server = LoopbackServer::start(corpus.articles.clone())
-        .await
-        .unwrap();
-    let client = client_on(&server, 16);
-
-    read(&client, &corpus.articles[20].message_id, Workload::Queue)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stats_over(&server, Duration::from_millis(700)).await,
-        0,
-        "download-only work keeps nothing warm"
-    );
-
-    warm(&client, &corpus.articles[..3]).await;
-    let (held, release) = viewer(&client, &server, &corpus.articles[3].message_id).await;
-    assert!(stats_over(&server, Duration::from_millis(1100)).await >= TICKS_PER_SECOND);
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
-    sleep(Duration::from_millis(2300)).await;
-    assert_eq!(
-        stats_over(&server, Duration::from_millis(700)).await,
-        0,
-        "nobody is watching"
-    );
-    assert!(client.stats()[0].keep_warm_stats > 0);
-}
-
-#[tokio::test]
-async fn keep_warm_holds_the_named_count_and_interval_and_opens_nothing() {
-    let corpus = corpus();
-    let server = LoopbackServer::start(corpus.articles.clone())
-        .await
-        .unwrap();
+    let server = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(150),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
     let client = client_on(&server, 16);
     warm(&client, &corpus.articles[..8]).await;
-    let (held, release) = viewer(&client, &server, &corpus.articles[8].message_id).await;
-    sleep(Duration::from_millis(300)).await;
     let open = server.open_connections();
+    sleep(Duration::from_millis(300)).await;
     let sent = stats_over(&server, Duration::from_secs(1)).await;
     let wanted = KEPT * TICKS_PER_SECOND;
     assert!(
         (wanted - 4..=wanted + 4).contains(&sent),
         "{sent} STATs in a second"
     );
-    assert_eq!(server.open_connections(), open);
-    assert!(client.stats()[0].warm_connections >= KEPT);
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
+    assert_eq!(server.open_connections(), open, "it opens nothing");
 }
 
 #[tokio::test]
-async fn a_seek_takes_a_kept_connection_after_its_last_body_has_aged() {
-    let corpus = corpus();
-    let server = LoopbackServer::start(corpus.articles.clone())
-        .await
-        .unwrap();
-    let client = client_on(&server, 16);
-    warm(&client, &corpus.articles[..3]).await;
-    let (held, release) = viewer(&client, &server, &corpus.articles[3].message_id).await;
-    sleep(Duration::from_millis(1400)).await;
-    let before = client.stream_stages().snapshot()[0].path(ConnectionPath::Warm);
-    read(&client, &corpus.articles[4].message_id, Workload::Stream)
-        .await
-        .unwrap()
-        .unwrap();
-    let stream = client.stream_stages().snapshot().remove(0);
-    assert_eq!(stream.path(ConnectionPath::Warm), before + 1);
-    assert_eq!(stream.route(ConnectionRoute::Busy), 0);
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn a_backup_tier_is_never_kept_warm() {
-    let corpus = corpus();
-    let missing = &corpus.articles[0];
-    let primary = LoopbackServer::start(corpus.articles[1..].to_vec())
-        .await
-        .unwrap();
-    let backup = LoopbackServer::start(corpus.articles.clone())
-        .await
-        .unwrap();
-    let client = Arc::new(Client::new([
-        provider(endpoint(primary.addr().port(), TlsMode::Plain), 16, 4, 0),
-        provider(endpoint(backup.addr().port(), TlsMode::Plain), 16, 4, 1),
-    ]));
-    read(&client, &missing.message_id, Workload::Stream)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(backup.body_commands(), 1);
-    warm(&client, &corpus.articles[1..4]).await;
-    let (held, release) = viewer(&client, &primary, &corpus.articles[4].message_id).await;
-    sleep(Duration::from_millis(900)).await;
-    assert!(primary.stat_commands() > 0);
-    assert_eq!(backup.stat_commands(), 0);
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn a_keep_warm_miss_touches_no_health_memory_or_quota() {
-    let corpus = corpus();
-    let server = LoopbackServer::start(corpus.articles.clone())
-        .await
-        .unwrap();
-    server.miss_stats(true);
-    let usage = Arc::new(Usage::default());
-    let endpoint = endpoint(server.addr().port(), TlsMode::Plain).with_usage(Arc::clone(&usage));
-    let client = Arc::new(Client::new([provider(endpoint, 16, 4, 0)]));
-    warm(&client, &corpus.articles[..3]).await;
-    let (held, release) = viewer(&client, &server, &corpus.articles[3].message_id).await;
-    sleep(Duration::from_millis(300)).await;
-    let used = usage.used();
-    let sent = stats_over(&server, Duration::from_millis(800)).await;
-    assert!(sent > 0);
-    assert_eq!(usage.used(), used, "keep-warm replies are not quota");
-    let before = client.stats().remove(0);
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
-    for article in &corpus.articles[..3] {
-        client
-            .body(&article.message_id, Workload::Stream, None)
-            .await
-            .unwrap();
-    }
-    let after = client.stats().remove(0);
-    assert_eq!((after.trips, after.connect_failures), (0, 0));
-    assert_eq!(client.missing_hits(), 0);
-    assert_eq!(
-        before.workloads[Workload::ALL
-            .iter()
-            .position(|w| *w == Workload::Stream)
-            .unwrap()]
-        .attempts
-        .iter()
-        .sum::<u64>()
-            + 3,
-        after.workloads[0].attempts.iter().sum::<u64>() - 1,
-        "only the released read and the three reads were counted"
-    );
-}
-
-#[tokio::test]
-async fn a_real_request_is_answered_correctly_and_promptly_beside_keep_warm() {
+async fn a_seek_beside_keep_warm_is_answered_correctly_and_promptly() {
     let corpus = corpus();
     let delay = Duration::from_millis(40);
     let server = LoopbackServer::start_impaired(
@@ -247,96 +105,117 @@ async fn a_real_request_is_answered_correctly_and_promptly_beside_keep_warm() {
     .unwrap();
     let client = client_on(&server, 16);
     warm(&client, &corpus.articles[..4]).await;
-    let (held, release) = viewer(&client, &server, &corpus.articles[4].message_id).await;
     for round in 0..12 {
-        sleep(Duration::from_millis(83)).await;
-        let article = &corpus.articles[5 + round];
+        sleep(Duration::from_millis(283)).await;
         let started = Instant::now();
         let body = client
-            .body(&article.message_id, Workload::Stream, None)
+            .body(
+                &corpus.articles[5 + round].message_id,
+                Workload::Stream,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(body.data.len(), ARTICLE);
         assert!(started.elapsed() < delay * 4, "{:?}", started.elapsed());
     }
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn a_second_command_goes_out_while_the_first_body_is_being_read() {
-    let corpus = corpus();
-    let (first, second) = (corpus.articles[0].clone(), corpus.articles[1].clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (a, b) = (first.clone(), second.clone());
-    let provider_side = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
-        write.write_all(b"200 ready\r\n").await.unwrap();
-        assert!(
-            lines
-                .next_line()
-                .await
-                .unwrap()
-                .unwrap()
-                .contains(&a.message_id)
-        );
-        let (head, tail) = a.wire.split_at(a.wire.len() / 2);
-        let reply = format!("222 0 <{}> body\r\n", a.message_id);
-        write.write_all(reply.as_bytes()).await.unwrap();
-        write.write_all(head).await.unwrap();
-        let next = timeout(Duration::from_secs(1), lines.next_line())
-            .await
-            .expect("the second command waited for the first body to finish")
-            .unwrap()
-            .unwrap();
-        assert!(next.contains(&b.message_id));
-        write.write_all(tail).await.unwrap();
-        let reply = format!("222 0 <{}> body\r\n", b.message_id);
-        write.write_all(reply.as_bytes()).await.unwrap();
-        write.write_all(&b.wire).await.unwrap();
-        let _ = lines.next_line().await;
-    });
-    let client = Arc::new(Client::new([provider(
-        endpoint(port, TlsMode::Plain),
-        1,
-        4,
-        0,
-    )]));
-    let head = read(&client, &first.message_id, Workload::Stream);
-    sleep(Duration::from_millis(60)).await;
-    let behind = client.body(&second.message_id, Workload::Stream, None);
-    let body = timeout(Duration::from_secs(3), behind)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(body.data.len(), ARTICLE);
-    head.await.unwrap().unwrap();
-    drop(client);
-    provider_side.await.unwrap();
-}
-
-#[tokio::test]
-async fn pipelined_requests_over_tls_stay_in_order_when_written_mid_body() {
-    let corpus = corpus();
-    let server = LoopbackServer::start_tls(corpus.articles.clone())
-        .await
-        .unwrap();
-    let endpoint = endpoint(server.addr().port(), TlsMode::Unverified);
-    let client = Arc::new(Client::new([provider(endpoint, 1, 4, 0)]));
-    let reads: Vec<_> = corpus.articles[..24]
-        .iter()
-        .map(|article| {
-            let (client, id) = (Arc::clone(&client), article.message_id.clone());
-            tokio::spawn(async move {
-                let body = client.body(&id, Workload::Stream, None).await.unwrap();
-                assert_eq!(body.data.len(), ARTICLE);
-            })
-        })
-        .collect();
-    for read in reads {
-        read.await.unwrap();
+/// A download with twice the pool's requests in hand, until the set is dropped.
+fn download(client: &Arc<Client>, articles: &[Article], requests: usize) -> JoinSet<()> {
+    let ids: Arc<Vec<String>> = Arc::new(articles.iter().map(|a| a.message_id.clone()).collect());
+    let mut tasks = JoinSet::new();
+    for worker in 0..requests {
+        let (client, ids) = (Arc::clone(client), Arc::clone(&ids));
+        tasks.spawn(async move {
+            for at in worker..=usize::MAX {
+                let id = &ids[at % ids.len()];
+                client.body(id, Workload::Queue, None).await.unwrap();
+            }
+        });
     }
+    tasks
+}
+
+/// A viewer who starts beside a download gets a connection that is already moving data.
+#[tokio::test]
+async fn a_download_keeps_its_one_spare_connection_warm() {
+    let corpus = corpus();
+    let server = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(50),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = client_on(&server, 16);
+    client.prewarm(16).await;
+    // Every connection has gone cold.
+    sleep(Duration::from_millis(1200)).await;
+    let _tasks = download(&client, &corpus.articles, 16 * 8);
+    sleep(Duration::from_secs(1)).await;
+    for _ in 0..20 {
+        let stats = client.stats().remove(0);
+        let idle: Vec<_> = stats
+            .connections
+            .iter()
+            .filter(|c| c.requests == 0)
+            .map(|c| c.since_byte)
+            .collect();
+        assert!(
+            idle.iter()
+                .any(|age| age.is_some_and(|age| age < Duration::from_millis(500))),
+            "{idle:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_download_leaves_a_viewer_connections_and_takes_them_back() {
+    const CONNECTIONS: usize = 16;
+    let corpus = corpus();
+    let server = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(50),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = client_on(&server, CONNECTIONS);
+    let _tasks = download(&client, &corpus.articles, CONNECTIONS * 8);
+    let idle = || {
+        let stats = client.stats().remove(0);
+        stats.connections.iter().filter(|c| c.requests == 0).count()
+    };
+    let mostly = async |least: usize, most: usize| {
+        let mut held = 0;
+        for _ in 0..50 {
+            held += usize::from((least..=most).contains(&idle()));
+            sleep(Duration::from_millis(5)).await;
+        }
+        held >= 40
+    };
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        mostly(0, 1).await,
+        "a download alone uses the pool: {}",
+        idle()
+    );
+
+    let id = &corpus.articles[0].message_id;
+    client.body(id, Workload::Stream, None).await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        mostly(KEPT, KEPT + 1).await,
+        "a viewer's spares: {}",
+        idle()
+    );
+
+    sleep(Duration::from_secs(10)).await;
+    assert!(mostly(0, 1).await, "the viewer has left: {}", idle());
 }

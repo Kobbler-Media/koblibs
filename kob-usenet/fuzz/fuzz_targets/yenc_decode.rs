@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, TcpListener as StdListener};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use kob_usenet::vendor::nntp::{BodyExpectation, Connection, Endpoint, TlsMode};
+use kob_usenet::vendor::nntp::{Connection, Endpoint, Expect, TlsMode};
 use libfuzzer_sys::fuzz_target;
 use simd_yenc::{DecodeEnd, DecoderState, decode, decode_incremental};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,7 +55,7 @@ fn incremental_terminates(src: &[u8], step: usize) {
     }
 }
 
-async fn article(reply: &[u8], expected: BodyExpectation) {
+async fn article(reply: &[u8], expected: Option<Expect>) {
     let listener = TcpListener::from_std(LISTENER.try_clone().unwrap()).unwrap();
     let port = listener.local_addr().unwrap().port();
     let endpoint = Endpoint::new(
@@ -84,29 +84,32 @@ async fn article(reply: &[u8], expected: BodyExpectation) {
         let mut connection = Connection::connect(&endpoint).await.ok()?;
         connection.send_body("a@fuzz").ok()?;
         connection.flush().await.ok()?;
-        let body = connection.read_body_with(None, None, expected, || {}).await;
+        let body = connection.read_body_with(None, expected, || {}).await;
         drop(connection);
         body.ok()
     };
     let ((), body) = tokio::join!(server, client);
     if let Some(body) = body {
         assert!(body.data.len() <= reply.len());
-        if let Some(offset) = expected.offset {
-            assert_eq!(body.offset, offset);
+        if let Some(expected) = expected {
+            assert_eq!(body.offset, expected.offset);
         }
     }
 }
 
-fn expectation(control: u8, value: u8) -> BodyExpectation {
+fn expectation(control: u8, value: u8) -> Option<Expect> {
     let wanted = |bit: u8| control & bit != 0;
-    BodyExpectation {
-        part: wanted(0x01).then_some(u32::from(value % 8)),
-        total: wanted(0x02).then_some(u32::from(value / 8 % 8)),
-        file_size: wanted(0x04).then_some(u64::from(value) * 64),
-        offset: wanted(0x08).then_some(u64::from(value) * 128),
-        decoded_len: wanted(0x10).then_some(u64::from(value) * 16),
-        ..BodyExpectation::NONE
-    }
+    let len = u32::from(value) * 16;
+    wanted(0x01).then(|| Expect {
+        offset: if wanted(0x02) {
+            u64::from(value) * 128
+        } else {
+            0
+        },
+        min_len: if wanted(0x04) { len } else { 0 },
+        max_len: if wanted(0x08) { len } else { u32::MAX },
+        total: wanted(0x10).then_some(u32::from(value % 8)),
+    })
 }
 
 fuzz_target!(|data: &[u8]| {

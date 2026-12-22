@@ -283,7 +283,7 @@ async fn a_tunnel_refused_for_one_provider_cascades_to_the_next_through_the_prox
         "second",
         endpoint("second.invalid", 119, TlsMode::Plain, route),
     );
-    second.priority = 0;
+    second.priority = 1;
     let client = Client::new([first, second]);
 
     let article = &corpus.articles[0];

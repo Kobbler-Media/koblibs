@@ -357,24 +357,3 @@ fn only_the_declaration_that_opens_the_document_counts() {
     let xml = one_file(&format!("{plain}{gap}{later}"), b"\xf4");
     assert_eq!(subject(&xml), "\u{f4}");
 }
-
-#[test]
-fn extreme_segment_numbers_count_as_a_gap_without_overflowing() {
-    for (low, high, gap) in [
-        (i64::MIN, i64::MAX, true),
-        (-1, i64::MAX, true),
-        (i64::MIN, 1, true),
-        (i64::MAX - 1, i64::MAX, true),
-        (-1, 0, false),
-    ] {
-        let xml = format!(
-            r#"<nzb><file subject="s"><segments>
-            <segment bytes="1" number="{low}">a@x</segment>
-            <segment bytes="1" number="{high}">b@x</segment>
-            </segments></file></nzb>"#
-        );
-        let nzb = parse(xml.as_bytes()).unwrap();
-        assert_eq!(nzb.files[0].gap, gap, "{low}..{high}");
-        assert_eq!(nzb.files[0].segments.len(), 2);
-    }
-}

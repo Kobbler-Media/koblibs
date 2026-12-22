@@ -6,7 +6,7 @@ use futures_util::{StreamExt, stream};
 use crate::Error;
 use crate::store::Layout;
 use crate::vendor::core::FileMeta;
-use crate::vendor::nntp::{self, Client, Lane, Workload};
+use crate::vendor::nntp::{self, Client, Workload};
 use crate::vendor::queue::import::Error as ImportError;
 
 const CONCURRENCY: usize = 16;
@@ -29,14 +29,9 @@ pub async fn sample(
         .div_ceil(100)
         .clamp(ids.len().min(1), ids.len());
     let picked = (0..wanted).map(|i| ids[i * ids.len() / wanted].clone());
-    let posted = layout.posted;
     tally(picked, CONCURRENCY, |id| {
         let client = Arc::clone(client);
-        async move {
-            client
-                .stat_in_lane(&id, Lane::default(), Workload::Health, None, posted)
-                .await
-        }
+        async move { client.provider_stat(&id, Workload::Health, None).await }
     })
     .await
 }
@@ -48,11 +43,10 @@ pub async fn quick(
     output: Option<usize>,
 ) -> Result<HealthSample, Error> {
     let ids = article_ids(layout, output);
-    let posted = layout.posted;
     let picked = spread(ids.len(), articles).map(|i| ids[i].clone());
     tally(picked, QUICK_CONCURRENCY, |id| {
         let client = Arc::clone(client);
-        async move { client.stat_quick(&id, posted).await }
+        async move { client.provider_stat(&id, Workload::Stream, None).await }
     })
     .await
 }

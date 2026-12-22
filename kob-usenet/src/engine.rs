@@ -10,14 +10,17 @@ use quick_cache::sync::Cache;
 use tokio::task::JoinHandle;
 
 use crate::config::{EngineConfig, ServerConfig};
+use crate::distrust::Distrust;
 use crate::flight::Flights;
 use crate::health::{self, HealthSample};
 use crate::jobs::{JobSpec, JobStatus, Jobs};
 use crate::providers::Shape;
 use crate::reader::OutputReader;
 use crate::release::{OutputInfo, Release, ReleaseKey};
+use crate::stages::{self, StreamWaits};
 use crate::store::{Layout, Store};
-use crate::vendor::nntp::{ProviderStats, StageMetrics};
+use crate::vendor::core::trace::{Causes, Trace};
+use crate::vendor::nntp::ProviderStats;
 use crate::vendor::queue::import::{Error as ImportError, Imported, Progress, Rules, import};
 use crate::vendor::queue::nzb;
 use crate::{Error, ImportMode, Purpose, verify};
@@ -35,6 +38,8 @@ pub struct Engine {
     importing: KeyedLocks,
     maintenance: JoinHandle<()>,
     jobs: Jobs,
+    waits: Arc<StreamWaits>,
+    distrust: Arc<Distrust>,
 }
 
 impl Engine {
@@ -81,6 +86,8 @@ impl Engine {
             importing: KeyedLocks::default(),
             maintenance,
             jobs,
+            waits: Arc::default(),
+            distrust: Arc::default(),
         })
     }
 
@@ -150,6 +157,7 @@ impl Engine {
                 None,
                 None,
                 false,
+                &[],
             )
             .await
         };
@@ -182,10 +190,7 @@ impl Engine {
         if let (true, Some(reason)) = (kept.is_empty(), dropped) {
             return Err(Error::Import(ImportError::Unsupported(reason)));
         }
-        let layout = Layout {
-            posted,
-            outputs: kept,
-        };
+        let layout = Layout { outputs: kept };
         store.put_layout(&key, &layout)?;
         let release = describe(&key, &layout);
         self.layouts.insert(key, Arc::new(layout));
@@ -213,12 +218,20 @@ impl Engine {
                 key: key.clone(),
                 index: output,
             })?;
-        let reader = self.flights.reader(&self.providers.client, meta, purpose)?;
-        let reader = match layout.posted {
-            Some(posted) => reader.with_posted(posted),
-            None => reader,
-        };
-        Ok(OutputReader::new(reader, meta.size()))
+        let trace = Arc::new(Trace::new(stages::EVENTS));
+        let early = purpose == Purpose::Play && !self.distrust.holds(key);
+        let inner = self
+            .flights
+            .reader(&self.providers.client, meta, purpose, early, &trace)?;
+        Ok(OutputReader {
+            inner,
+            len: meta.size(),
+            key: key.clone(),
+            purpose,
+            trace,
+            waits: Arc::clone(&self.waits),
+            distrust: Arc::clone(&self.distrust),
+        })
     }
 
     pub async fn sample_health(
@@ -318,9 +331,10 @@ impl Engine {
         self.providers.client.stats()
     }
 
+    /// Time the article requests of finished readers spent, by what they waited on.
     #[must_use]
-    pub fn stream_stages(&self) -> Arc<StageMetrics> {
-        self.providers.client.stream_stages()
+    pub fn stream_waits(&self, purpose: Purpose) -> Causes {
+        self.waits.total(purpose)
     }
 
     fn known(&self, key: &ReleaseKey) -> Result<Option<Release>, Error> {

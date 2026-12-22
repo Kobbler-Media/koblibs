@@ -19,7 +19,7 @@ use crate::disk::JobDisk;
 use crate::jobs::fetch::{Fetcher, Outcome};
 use crate::space::SpaceGate;
 use crate::vendor::core::FileMeta;
-use crate::vendor::nntp::{self, Lane};
+use crate::vendor::nntp;
 use ledger::Ledger;
 use map::{Identity, Mark, SegmentMap};
 use pieces::Piece;
@@ -138,7 +138,7 @@ impl Writer<'_> {
         let mut inflight = FuturesUnordered::new();
         let (mut latency, mut answered) = (Duration::ZERO, 0u32);
         let mut waiting = None;
-        let attempt = |key: (usize, usize), lane: Lane, outputs: &[Output], delay: Duration| {
+        let attempt = |key: (usize, usize), outputs: &[Output], delay: Duration| {
             let output = &outputs[key.0];
             let piece = output.pieces[key.1].clone();
             let file = Arc::clone(&output.file);
@@ -147,7 +147,7 @@ impl Writer<'_> {
             async move {
                 tokio::time::sleep(delay).await;
                 let started = Instant::now();
-                let landed = land(&fetcher, lane, &piece, file, disk).await;
+                let landed = land(&fetcher, &piece, file, disk).await;
                 (key, landed, started.elapsed())
             }
         };
@@ -175,7 +175,7 @@ impl Writer<'_> {
                         ..Flight::default()
                     },
                 );
-                inflight.push(attempt(key, self.fetcher.lane, &outputs, Duration::ZERO));
+                inflight.push(attempt(key, &outputs, Duration::ZERO));
             }
             tokio::select! {
                 Some((key, landed, took)) = inflight.next() => {
@@ -215,7 +215,7 @@ impl Writer<'_> {
                             flight.pending = 1;
                             flight.since = None;
                             let delay = BACKOFF * flight.failures;
-                            inflight.push(attempt(key, self.fetcher.lane, &outputs, delay));
+                            inflight.push(attempt(key, &outputs, delay));
                         }
                     }
                 }
@@ -231,7 +231,7 @@ impl Writer<'_> {
                         flight.hedged = true;
                         flight.pending += 1;
                         tracing::debug!(segment = %outputs[key.0].pieces[key.1].id, "re-issuing a straggler");
-                        inflight.push(attempt(key, Lane::default(), &outputs, Duration::ZERO));
+                        inflight.push(attempt(key, &outputs, Duration::ZERO));
                     }
                 }
             }
@@ -246,14 +246,8 @@ impl Writer<'_> {
     }
 }
 
-async fn land(
-    fetcher: &Fetcher,
-    lane: Lane,
-    piece: &Piece,
-    file: Arc<File>,
-    disk: Arc<dyn JobDisk>,
-) -> Landed {
-    let body = match fetcher.once(&piece.id, lane, piece.expectation()).await {
+async fn land(fetcher: &Fetcher, piece: &Piece, file: Arc<File>, disk: Arc<dyn JobDisk>) -> Landed {
+    let body = match fetcher.once(&piece.id, piece.expectation()).await {
         Ok(Outcome::Body(body)) => body,
         Ok(Outcome::Missing | Outcome::Corrupt) => return Landed::Damaged,
         Err(error) => return Landed::Failed(error),

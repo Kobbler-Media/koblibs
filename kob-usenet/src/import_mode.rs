@@ -17,8 +17,8 @@ impl ImportMode {
 
     pub(crate) const fn workload(self) -> Workload {
         match self {
-            Self::Stream => Workload::Import,
-            Self::Prewarm => Workload::Warm,
+            Self::Stream => Workload::Stream,
+            Self::Prewarm => Workload::Health,
             Self::Download => Workload::Queue,
         }
     }

@@ -5,13 +5,19 @@ use kob_usenet::vendor::testkit::{LoopbackServer, post};
 
 use crate::support::{ARTICLE, Fixture, POSTED, Posted, engine, quoted, server};
 
+async fn roomy(dir: &std::path::Path, nntp: &LoopbackServer) -> kob_usenet::Engine {
+    let mut server = server("a", nntp, 0);
+    server.connections = 16;
+    engine(dir, vec![server]).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_import_never_waits_behind_another_imports_stalled_reply() {
     let fixture = Fixture::season();
     let nntp = LoopbackServer::start(fixture.articles()).await.unwrap();
     let (arrived, release) = nntp.hold_article(&fixture.files[1].articles[0].message_id);
     let dir = tempfile::tempdir().unwrap();
-    let engine = engine(dir.path(), vec![server("a", &nntp, 0)]).await;
+    let engine = roomy(dir.path(), &nntp).await;
     let (held, free) = (
         fixture.nzb(&[1], quoted, POSTED),
         fixture.nzb(&[0], quoted, POSTED),
@@ -58,7 +64,7 @@ async fn a_play_import_never_queues_behind_prewarm_imports() {
         .map(|w| nntp.hold_article(&w.articles[0].message_id))
         .collect();
     let dir = tempfile::tempdir().unwrap();
-    let engine = engine(dir.path(), vec![server("a", &nntp, 0)]).await;
+    let engine = roomy(dir.path(), &nntp).await;
     let prewarm = Fixture { files: warming };
     let nzbs: Vec<Vec<u8>> = (0..prewarm.files.len())
         .map(|i| prewarm.nzb(&[i], quoted, POSTED))

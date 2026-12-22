@@ -14,8 +14,8 @@ use crate::vendor::core::FileMeta;
 use crate::vendor::core::blob;
 pub(crate) use files::{sweep_tmp, write_atomic};
 
-// 2: upstream renumbered blob versions; a layout of 1 may hold an old v5 (posted size) that now decodes as v5 without it.
-const LAYOUT_VERSION: u16 = 2;
+// 3: layouts of 2 may hold blob versions 6 and 7, which only our patched engine wrote.
+const LAYOUT_VERSION: u16 = 3;
 const ALIASES: usize = 100_000;
 const DIRS: [&str; 3] = ["nzb", "alias", "release"];
 
@@ -27,15 +27,39 @@ pub struct Store {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
-    pub posted: Option<i64>,
     pub outputs: Vec<(String, FileMeta)>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredLayout {
     version: u16,
-    posted: Option<i64>,
-    outputs: Vec<(String, Vec<u8>)>,
+    outputs: Vec<StoredOutput>,
+}
+
+// The metadata blob is upstream's format and has no place for the part count of each run.
+#[derive(Serialize, Deserialize)]
+struct StoredOutput {
+    path: String,
+    meta: Vec<u8>,
+    totals: Vec<Option<u32>>,
+}
+
+impl StoredOutput {
+    fn of(path: &str, meta: &FileMeta) -> Result<Self, blob::Error> {
+        Ok(Self {
+            path: path.to_owned(),
+            meta: blob::encode_meta(meta)?,
+            totals: meta.segment_lists().iter().map(|s| s.total).collect(),
+        })
+    }
+
+    fn read(self) -> Result<(String, FileMeta), blob::Error> {
+        let mut meta = blob::decode_meta(&self.meta)?;
+        for (segments, total) in meta.segment_lists_mut().into_iter().zip(self.totals) {
+            segments.total = total;
+        }
+        Ok((self.path, meta))
+    }
 }
 
 impl Store {
@@ -136,12 +160,11 @@ impl Store {
         let outputs = layout
             .outputs
             .iter()
-            .map(|(path, meta)| Ok((path.clone(), blob::encode_meta(meta)?)))
+            .map(|(path, meta)| StoredOutput::of(path, meta))
             .collect::<Result<_, blob::Error>>()
             .map_err(|e| Error::Stored(e.to_string()))?;
         let stored = StoredLayout {
             version: LAYOUT_VERSION,
-            posted: layout.posted,
             outputs,
         };
         let bytes = postcard::to_stdvec(&stored).map_err(|e| Error::Stored(e.to_string()))?;
@@ -198,13 +221,10 @@ fn decode_layout(bytes: &[u8]) -> Result<Layout, String> {
     let outputs = stored
         .outputs
         .into_iter()
-        .map(|(path, meta)| Ok((path, blob::decode_meta(&meta)?)))
+        .map(StoredOutput::read)
         .collect::<Result<_, blob::Error>>()
         .map_err(|e| e.to_string())?;
-    Ok(Layout {
-        posted: stored.posted,
-        outputs,
-    })
+    Ok(Layout { outputs })
 }
 
 #[cfg(test)]
@@ -212,7 +232,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_layout_stored_before_upstream_renumbered_blob_versions_imports_again() {
+    fn a_layout_of_an_earlier_version_imports_again() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), u64::MAX, u64::MAX).unwrap();
         let key = ReleaseKey::from_nzb(
@@ -220,8 +240,7 @@ mod tests {
         )
         .unwrap();
         let stored = StoredLayout {
-            version: 1,
-            posted: None,
+            version: LAYOUT_VERSION - 1,
             outputs: Vec::new(),
         };
         write_atomic(

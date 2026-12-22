@@ -260,9 +260,8 @@ async fn plan_cached(
         None,
         None,
         false,
-        None,
     );
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
         .await
         .unwrap();
     (server, job, nzb, outputs)
@@ -434,7 +433,6 @@ async fn bodies_the_cache_lets_go_of_are_cut_as_the_job_grows() {
         None,
         None,
         false,
-        None,
     );
     let body = || Bytes::from(vec![7; 100_000]);
     let cut = |data: Bytes| Held::cut(0, data, HEAD, 100_000 - TAIL);
@@ -466,7 +464,6 @@ async fn growth_sweeps_visit_a_linear_number_of_entries() {
         None,
         None,
         false,
-        None,
     );
     let mut next = SWEEP_EVERY;
     let mut visits = 0;
@@ -488,7 +485,7 @@ async fn blocked_file_sharing_a_first_article_preserves_the_wanted_body() {
     let mut blocked = nzb.files[0].clone();
     blocked.subject = "a.nfo".into();
     nzb.files.push(blocked);
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
         .await
         .unwrap();
     let [output] = &outputs[..] else {
@@ -567,7 +564,6 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
             }
             Ok(Some(Body {
                 announced: data.len() as u64,
-                name_crc: None,
                 data: Bytes::from_static(data),
                 offset,
                 file_size,
@@ -581,12 +577,10 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
         source: Some((nzb, 0)),
         repair: true,
         inspection: None,
-        requests: Semaphore::new(CONCURRENCY),
-        lane: crate::vendor::nntp::Lane::default(),
         workload: Workload::Queue,
-        concurrency: CONCURRENCY,
-        posted: None,
+        requests: Semaphore::new(CONCURRENCY),
         progress: Arc::new(Progress::default()),
+        verify_article_offsets: false,
         blocklist: vec![],
         bodies: Mutex::default(),
         password: None,
@@ -601,12 +595,13 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
         Held::whole(0, Bytes::from_static(b"old")),
     );
     let output = |file: u8| Output {
+        crc32: None,
         path: vec![format!("source-{file}.bin")],
         origin: POSTED,
-        crc32: None,
         meta: FileMeta::Multipart(MultipartFile {
             parts: vec![FilePart {
                 segments: Segments {
+                    total: None,
                     items: vec![Segment {
                         id: String::new(),
                         size: 3,
@@ -703,21 +698,12 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
     ));
 }
 
-#[tokio::test]
-async fn a_full_check_fails_at_the_first_missing_video_segment() {
-    use crate::vendor::nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use crate::vendor::testkit::{Impairment, LoopbackServer};
+fn check_client(
+    server: &crate::vendor::testkit::LoopbackServer,
+    connections: usize,
+) -> Arc<Client> {
+    use crate::vendor::nntp::{Endpoint, Pool, PoolConfig, Provider, TlsMode};
 
-    // Replies come late, so every request slot the rules allow is taken first.
-    let server = LoopbackServer::start_impaired(
-        Vec::new(),
-        Impairment {
-            response_delay: Duration::from_millis(300),
-            ..Impairment::default()
-        },
-    )
-    .await
-    .unwrap();
     let endpoint = Endpoint::new(
         "127.0.0.1",
         server.addr().port(),
@@ -726,65 +712,247 @@ async fn a_full_check_fails_at_the_first_missing_video_segment() {
         Duration::from_secs(5),
     )
     .unwrap();
-    for (rules, concurrency) in [
-        (Rules::default(), CONCURRENCY),
-        (
-            Rules {
-                concurrency: 48,
-                ..Rules::default()
-            },
-            48,
-        ),
-    ] {
-        let config = PoolConfig {
-            max_connections: 4,
-            pipeline_depth: 4,
-            idle_timeout: Duration::from_secs(5),
-            min_connections: 0,
-        };
-        let client = Arc::new(Client::new([Provider {
-            pool: Pool::new(endpoint.clone(), config, Downloads::new(32)).unwrap(),
-            key: "test".to_owned(),
-            name: String::new(),
-            priority: 0,
-            backbone: None,
-        }]));
-        let job = job(
-            &client,
-            &rules,
-            None,
-            Arc::new(Progress::default()),
-            None,
-            None,
-            false,
-            None,
-        );
-        let output = Output {
-            path: vec!["media.mkv".to_owned()],
-            meta: FileMeta::Nzb(NzbFile {
-                segments: Segments {
-                    items: (0..200)
-                        .map(|index| Segment {
-                            id: format!("missing-{index}@loopback"),
-                            size: 1000,
-                            ..Segment::default()
-                        })
-                        .collect(),
-                    sizes_trusted: true,
-                    ..Segments::default()
-                },
-                proof: None,
-            }),
-            origin: POSTED,
-            crc32: None,
-        };
+    let config = PoolConfig {
+        max_connections: connections,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Client::new([Provider {
+        pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+        key: "test".to_owned(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]);
+    Arc::new(client)
+}
 
-        let error = check_articles(&job, vec![output], 100).await.unwrap_err();
-        assert!(matches!(&error, Error::Missing(_)), "{error}");
-        assert_eq!(error.to_string(), missing("media.mkv").to_string());
-        let issued = job.progress.issued.load(Ordering::Relaxed);
-        assert_eq!(issued, concurrency as u64);
+fn check_job(client: &Arc<Client>) -> Arc<Job> {
+    job(
+        client,
+        &Rules::default(),
+        None,
+        Arc::default(),
+        None,
+        None,
+        false,
+    )
+}
+
+fn sample_output(prefix: &str, count: usize) -> Output {
+    Output {
+        crc32: None,
+        path: vec!["media.mkv".to_owned()],
+        meta: FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                total: None,
+                items: (0..count)
+                    .map(|index| Segment {
+                        id: format!("{prefix}-{index}@loopback"),
+                        size: 1000,
+                        ..Segment::default()
+                    })
+                    .collect(),
+                sizes_trusted: true,
+                ..Segments::default()
+            },
+            proof: None,
+        }),
+        origin: POSTED,
     }
+}
+
+#[tokio::test]
+async fn a_full_check_fails_at_the_first_missing_video_segment() {
+    let server = crate::vendor::testkit::LoopbackServer::start([])
+        .await
+        .unwrap();
+    let job = check_job(&check_client(&server, 4));
+    let output = sample_output("missing", 200);
+    let error = check_articles(&job, vec![output], 100).await.unwrap_err();
+    assert!(matches!(&error, Error::Missing(_)), "{error}");
+    assert_eq!(error.to_string(), missing("media.mkv").to_string());
+    let issued = job.progress.issued.load(Ordering::Relaxed);
+    assert!(issued > 0 && issued <= 12, "{issued}");
+}
+
+#[tokio::test]
+async fn a_late_import_gets_a_turn_while_playback_bypasses_the_check_window() {
+    use crate::vendor::nntp::Workload;
+    use crate::vendor::testkit::{LoopbackServer, post};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let server = LoopbackServer::start(
+            post("long", "media.mkv", &[1; 50], 1)
+                .into_iter()
+                .chain(post("short", "media.mkv", &[2; 1], 1)),
+        )
+        .await
+        .unwrap();
+        let client = check_client(&server, 50);
+        client.prewarm(50).await;
+        let mut holds: Vec<_> = (0..50)
+            .map(|i| server.hold_stat(&format!("long-{i}@loopback")))
+            .collect();
+        let long = check_job(&client);
+        let task = tokio::spawn({
+            let job = Arc::clone(&long);
+            async move { check_articles(&job, vec![sample_output("long", 50)], 100).await }
+        });
+        for (arrived, _) in &mut holds[..42] {
+            arrived.await.unwrap();
+        }
+        assert_eq!(long.progress.issued.load(Ordering::Relaxed), 42);
+        assert_eq!(long.requests.available_permits(), CONCURRENCY);
+        assert_eq!(client.background_free_permits(), Some(196 - 42));
+        assert!(!long.progress.only_waiting_for_check());
+        let short = check_job(&client);
+        let mut check = Box::pin(check_articles(&short, vec![sample_output("short", 1)], 100));
+        assert!(futures_util::poll!(&mut check).is_pending());
+        assert!(short.progress.only_waiting_for_check());
+        assert_eq!(short.progress.issued.load(Ordering::Relaxed), 0);
+        let body = client
+            .body("short-0@loopback", Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(body.data.as_ref(), &[2]);
+        client
+            .stat("short-0@loopback", Workload::Health, None)
+            .await
+            .unwrap();
+
+        // The long job already had one refill queued before the short job.
+        let (arrived, release) = holds.remove(42);
+        holds.remove(0).1.send(()).unwrap();
+        arrived.await.unwrap();
+        assert!(futures_util::poll!(&mut check).is_pending());
+        holds.remove(0).1.send(()).unwrap();
+        assert_eq!(check.await.unwrap().len(), 1);
+        assert!(!short.progress.only_waiting_for_check());
+        assert!(!task.is_finished());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!long.progress.only_waiting_for_check());
+        assert_ne!(client.background_free_permits(), Some(196));
+        drop(release);
+        drop(holds);
+        while client.background_free_permits() != Some(196) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_wide_sample_still_bounds_local_repair_reads() {
+    let server = crate::vendor::testkit::LoopbackServer::start([])
+        .await
+        .unwrap();
+    let client = check_client(&server, 50);
+    let gate = Arc::new(Semaphore::new(0));
+    client.set_repairs(Box::new({
+        let gate = Arc::clone(&gate);
+        move |_| {
+            let gate = Arc::clone(&gate);
+            Some(Box::pin(async move {
+                let _permit = gate.acquire().await.unwrap();
+                Ok(Some(crate::vendor::nntp::Body {
+                    announced: 1,
+                    data: Bytes::from_static(&[1]),
+                    offset: 0,
+                    file_size: 1,
+                    part: None,
+                    total: None,
+                }))
+            }))
+        }
+    }));
+    let job = check_job(&client);
+    let mut check = Box::pin(check_articles(
+        &job,
+        vec![sample_output("repaired", 50)],
+        100,
+    ));
+    assert!(futures_util::poll!(&mut check).is_pending());
+    assert_eq!(job.progress.issued.load(Ordering::Relaxed), 42);
+    assert!(!job.progress.only_waiting_for_check());
+    assert_eq!(job.requests.available_permits(), 0);
+    gate.add_permits(1);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(job.progress.answered(), 50);
+    assert_eq!(server.stat_commands(), 0);
+}
+
+#[tokio::test]
+async fn import_stat_uses_providers_during_a_repair_storage_outage() {
+    use crate::vendor::nntp::Error as E;
+    use crate::vendor::testkit::{LoopbackServer, post};
+
+    let server = LoopbackServer::start(post("present", "f.bin", &[1; 1000], 1000))
+        .await
+        .unwrap();
+    let client = check_client(&server, 4);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async { Err(E::RepairUnavailable) }))
+    }));
+    let job = check_job(&client);
+    check_articles(&job, vec![sample_output("present", 1)], 100)
+        .await
+        .unwrap();
+    assert_eq!(server.stat_commands(), 1);
+    assert!(matches!(
+        check_articles(&job, vec![sample_output("missing", 1)], 100).await,
+        Err(Error::Retry(E::RepairUnavailable))
+    ));
+}
+
+#[tokio::test]
+async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
+    use crate::vendor::nntp::Error as E;
+    let server = crate::vendor::testkit::LoopbackServer::start([])
+        .await
+        .unwrap();
+    let client = check_client(&server, 50);
+    let first = Arc::new(Semaphore::new(0));
+    client.set_repairs(Box::new({
+        let first = Arc::clone(&first);
+        move |key| {
+            let wait = Arc::clone(&first);
+            let quota = matches!(
+                key,
+                crate::vendor::nntp::RepairKey::Article("sample-1@loopback")
+            );
+            Some(Box::pin(async move {
+                if quota {
+                    return Err(E::QuotaExhausted);
+                }
+                let _permit = wait.acquire().await.unwrap();
+                Err(E::DamagedRepair(0))
+            }))
+        }
+    }));
+    let job = check_job(&client);
+    let mut check = Box::pin(check_articles(&job, vec![sample_output("sample", 2)], 100));
+    assert!(futures_util::poll!(&mut check).is_pending());
+    assert_eq!(job.progress.answered(), 1);
+    first.add_permits(1);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap(),
+        Err(Error::Retry(E::DamagedRepair(0)))
+    ));
+    assert_eq!(job.progress.answered(), 1 + STAT_ATTEMPTS as u64);
+    assert_eq!(server.stat_commands(), 0);
 }
 
 #[tokio::test]
@@ -793,12 +961,10 @@ async fn key_derivations_wait_for_a_free_slot() {
         client: Arc::new(Client::new([])),
         source: None,
         repair: false,
-        requests: Semaphore::new(CONCURRENCY),
-        lane: crate::vendor::nntp::Lane::default(),
         workload: Workload::Queue,
-        concurrency: CONCURRENCY,
-        posted: None,
+        requests: Semaphore::new(CONCURRENCY),
         progress: Arc::new(Progress::default()),
+        verify_article_offsets: false,
         blocklist: Vec::new(),
         bodies: Mutex::default(),
         password: Some("secret".to_owned()),
@@ -841,12 +1007,10 @@ async fn a_dropped_key_derivation_frees_its_slot() {
         client: Arc::new(Client::new([])),
         source: None,
         repair: false,
-        requests: Semaphore::new(CONCURRENCY),
-        lane: crate::vendor::nntp::Lane::default(),
         workload: Workload::Queue,
-        concurrency: CONCURRENCY,
-        posted: None,
+        requests: Semaphore::new(CONCURRENCY),
         progress: Arc::new(Progress::default()),
+        verify_article_offsets: false,
         blocklist: Vec::new(),
         bodies: Mutex::default(),
         password: Some("p".repeat(4096)),
@@ -893,13 +1057,13 @@ fn progress_never_goes_back_and_stops_short_of_done() {
 #[tokio::test]
 async fn names_obfuscated_videos_after_their_folder_or_release() {
     let out = |path: &str| Output {
+        crc32: None,
         path: path.split('/').map(str::to_owned).collect(),
         meta: FileMeta::Multipart(MultipartFile {
             parts: Vec::new(),
             crypt: None,
         }),
         origin: POSTED,
-        crc32: None,
     };
     let mut outputs = vec![
         out("a1b2c3d4e5f6.mkv"),
@@ -933,6 +1097,7 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
 #[test]
 fn fails_full_discs_only_for_video_arrs() {
     let disc = [Output {
+        crc32: None,
         path: ["Release", "BDMV", "STREAM", "00086.m2ts"]
             .map(str::to_owned)
             .to_vec(),
@@ -941,7 +1106,6 @@ fn fails_full_discs_only_for_video_arrs() {
             crypt: None,
         }),
         origin: POSTED,
-        crc32: None,
     }];
     assert!(require(&disc, &[media::Kind::Video], None).is_err());
     assert!(
@@ -949,6 +1113,7 @@ fn fails_full_discs_only_for_video_arrs() {
         "unowned categories keep it"
     );
     let audiobook = [Output {
+        crc32: None,
         path: ["Release", "book.mp4"].map(str::to_owned).to_vec(),
         ..disc[0].clone()
     }];
@@ -959,6 +1124,7 @@ fn fails_full_discs_only_for_video_arrs() {
 fn a_dropped_file_never_overrides_a_full_disc_rejection() {
     let dropped = || Some(Error::Missing("Release.nfo".to_owned()));
     let disc = [Output {
+        crc32: None,
         path: ["Release", "BDMV", "STREAM", "00086.m2ts"]
             .map(str::to_owned)
             .to_vec(),
@@ -967,13 +1133,13 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
             crypt: None,
         }),
         origin: POSTED,
-        crc32: None,
     }];
     assert!(matches!(
         require(&disc, &[media::Kind::Video], dropped()),
         Err(Error::Unrepairable(_))
     ));
     let sidecar = [Output {
+        crc32: None,
         path: ["Release", "Release.srt"].map(str::to_owned).to_vec(),
         ..disc[0].clone()
     }];
@@ -989,6 +1155,7 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
         Err(Error::Missing(_))
     ));
     let obfuscated = [Output {
+        crc32: None,
         path: ["Release", "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"]
             .map(str::to_owned)
             .to_vec(),
@@ -1066,4 +1233,91 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
     until(|| started.load(Ordering::SeqCst) >= WINDOW).await;
     task.abort();
     until(|| dropped.load(Ordering::SeqCst) == started.load(Ordering::SeqCst)).await;
+}
+
+#[tokio::test]
+async fn a_stream_opening_shrinks_the_window_before_a_free_grant_or_handoff() {
+    use std::sync::atomic::AtomicBool;
+
+    let server = crate::vendor::testkit::LoopbackServer::start([])
+        .await
+        .unwrap();
+    let client = check_client(&server, 50);
+    let playing = Arc::new(AtomicBool::new(false));
+    client.set_check_streaming({
+        let playing = Arc::clone(&playing);
+        move || playing.load(Ordering::Relaxed)
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let checks = client.begin_import_checks();
+        let mut slots = Vec::new();
+        for _ in 0..16 {
+            slots.push(checks.acquire().await);
+        }
+        // No slot has returned since the sample started. The idle window still has room.
+        playing.store(true, Ordering::Relaxed);
+        assert!(futures_util::poll!(Box::pin(checks.acquire())).is_pending());
+        playing.store(false, Ordering::Relaxed);
+        for _ in 16..42 {
+            slots.push(checks.acquire().await);
+        }
+        let mut next = Box::pin(checks.acquire());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        playing.store(true, Ordering::Relaxed);
+        slots.truncate(16);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        slots.truncate(15);
+        slots.push(next.await);
+        playing.store(false, Ordering::Relaxed);
+        slots.truncate(15);
+        for _ in 15..42 {
+            slots.push(checks.acquire().await);
+        }
+        assert!(futures_util::poll!(Box::pin(checks.acquire())).is_pending());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_omitted_range_needs_one_posting_for_its_protected_file() {
+    let index = include_bytes!("../../../../tests/vendor/fixtures/par2/set.par2");
+    let set = crate::vendor::par2::read(index);
+    let file = set.files.iter().find(|f| f.length == 100_000).unwrap();
+    let bytes: Vec<u8> = (0..100_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let (_server, job, nzb, _) = plan_posted(
+        &[
+            ("a.bin".into(), bytes.clone()),
+            ("b.bin".into(), bytes),
+            ("set.par2".into(), index.to_vec()),
+        ],
+        20_000,
+    )
+    .await;
+    let key = Omitted {
+        nzb: BlobId::new(),
+        generation: 0,
+        set: set.set_id.unwrap(),
+        file: file.id,
+        file_length: file.length,
+        range: ByteRange {
+            start: 40_000,
+            end: 60_000,
+        },
+    };
+    // Without the ownership check both complete postings would be accepted.
+    let result = plan(
+        &job,
+        &nzb,
+        0,
+        Instant::now(),
+        &mut Timings::default(),
+        &[key],
+    )
+    .await;
+    assert!(
+        matches!(result, Err(Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file"))
+    );
 }

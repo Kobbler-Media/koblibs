@@ -550,9 +550,9 @@ impl Inspector {
     }
 
     /// Reads `nzb` as an import does, without the checks that read media content: the
-    /// existence sample, media readiness and the first health check. Names use `release`
-    /// and `rules.blocklist`; encrypted archives open with `password`. Provider misses
-    /// are not remembered.
+    /// optional offset verification, existence sample, media readiness and first health check.
+    /// Names use `release` and `rules.blocklist`. Encrypted archives open with `password`.
+    /// Provider misses are not remembered.
     pub async fn inspect(
         &mut self,
         client: &Arc<Client>,
@@ -564,16 +564,7 @@ impl Inspector {
         let started = Instant::now();
         let limits = self.run.limits;
         let (progress, run) = (Arc::clone(&self.progress), Arc::clone(&self.run));
-        let job = &super::job(
-            client,
-            rules,
-            password,
-            progress,
-            Some(run),
-            None,
-            false,
-            super::posted(nzb),
-        );
+        let job = &super::job(client, rules, password, progress, Some(run), None, false);
         let mut timings = Timings::default();
         self.files_read = self.files_read.saturating_add(nzb.files.len());
         let (planned, step) = if self.files_read > limits.files {
@@ -581,7 +572,7 @@ impl Inspector {
         } else {
             let planning = async {
                 let (outputs, _) =
-                    plan(job, nzb, rules.check_percent, started, &mut timings).await?;
+                    plan(job, nzb, rules.check_percent, started, &mut timings, &[]).await?;
                 // An import stops at an unreadable member before it looks for an NZB file.
                 let inner = if job.went_past() {
                     None
@@ -953,9 +944,9 @@ mod tests {
             Some(Arc::clone(&inspector.run)),
             None,
             false,
-            None,
         );
         let output = Output {
+            crc32: None,
             path: vec!["Readable Name.txt".to_owned()],
             meta: FileMeta::Multipart(MultipartFile {
                 parts: Vec::new(),
@@ -965,10 +956,7 @@ mod tests {
                 source: NameSource::Subject,
                 set: None,
             },
-            crc32: None,
         };
-        // Timers advance by the millisecond, and naming can finish within the first one.
-        tokio::time::sleep(Duration::from_millis(5)).await;
         let result = inspector.files(&job, vec![output; 512], "job").await;
         assert!(matches!(result, Err(Error::Limit(TIMED_OUT))));
         assert!(inspector.run.notes().exceeded);
@@ -1039,7 +1027,6 @@ mod tests {
             Some(Box::pin(async move {
                 Ok(Some(Body {
                     announced: data.len() as u64,
-                    name_crc: None,
                     file_size: data.len() as u64,
                     data,
                     offset: 0,
@@ -1053,12 +1040,10 @@ mod tests {
             source: None,
             repair: false,
             inspection: Some(Arc::clone(&Inspector::default().run)),
-            requests: tokio::sync::Semaphore::new(CONCURRENCY),
-            lane: crate::vendor::nntp::Lane::default(),
             workload: crate::vendor::nntp::Workload::Queue,
-            concurrency: CONCURRENCY,
-            posted: None,
+            requests: tokio::sync::Semaphore::new(CONCURRENCY),
             progress: Arc::new(Progress::default()),
+            verify_article_offsets: false,
             blocklist: vec![],
             bodies: Mutex::default(),
             password: None,
@@ -1072,6 +1057,7 @@ mod tests {
         let meta = FileMeta::Multipart(MultipartFile {
             parts: vec![FilePart {
                 segments: Segments {
+                    total: None,
                     items: vec![Segment {
                         id: "cut@loopback".into(),
                         size: LEN,

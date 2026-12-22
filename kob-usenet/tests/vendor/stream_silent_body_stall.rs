@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use kob_usenet::vendor::core::trace::{Event, Step, Trace};
 use kob_usenet::vendor::core::wait::Watch;
-use kob_usenet::vendor::nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use kob_usenet::vendor::nntp::{
+    Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Usage,
+};
 use kob_usenet::vendor::stream::{Layout, Segment, SegmentReader};
 use kob_usenet::vendor::testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -17,9 +19,7 @@ use tokio::sync::oneshot;
 
 const SIZE: usize = 64 * 1024;
 const SEGMENTS: usize = 16;
-/// The head and one more, which neither provider answers: a later segment that finished, or
-/// none at all, would set off the hedge whatever the transfer did.
-const PREFETCH: usize = 2;
+const PREFETCH: usize = 8;
 /// Far above the hedge and drain limits, so waiting for it shows as a failure.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The segment the silent provider holds.
@@ -41,13 +41,15 @@ struct Stalled {
     reader: SegmentReader,
     trace: Arc<Trace>,
     watch: Arc<Watch>,
+    started: oneshot::Receiver<()>,
+    healthy_usage: Arc<Usage>,
     // Kept so the silent provider never resumes; servers last as long as the test.
     _held: oneshot::Sender<()>,
-    later: Vec<oneshot::Sender<()>>,
     _servers: (LoopbackServer, LoopbackServer),
 }
 
-/// Provider 0 is asked first and goes silent; provider 1 is warm and idle.
+/// Keep the warm peer unavailable until the target stalls so the initial window
+/// queues behind it on the silent provider's single connection.
 /// [`assert_hedged_while_quiet`] checks that this routing held.
 async fn stalled(silence: Silence) -> Stalled {
     let corpus = Corpus::generate(1025, SEGMENTS, SIZE);
@@ -64,18 +66,14 @@ async fn stalled(silence: Silence) -> Stalled {
         .await
         .unwrap();
     let id = &corpus.articles[TARGET].message_id;
-    let (_, held) = match silence {
+    let (started, held) = match silence {
         Silence::AfterStatus => silent.drop_after_status(id),
         Silence::Midway => silent.drop_midway(id),
         Silence::BeforeTrailer => silent.hold_trailer(id),
     };
 
-    let next = &corpus.articles[TARGET + 1].message_id;
-    let later = [&silent, &healthy]
-        .map(|server| server.hold_article(next).1)
-        .into();
-
     let downloads = Downloads::new(32);
+    let healthy_usage = Arc::new(Usage::default());
     let mut providers = Vec::new();
     for (index, (server, max_connections)) in [(&silent, 1), (&healthy, 4)].into_iter().enumerate()
     {
@@ -87,6 +85,11 @@ async fn stalled(silence: Silence) -> Stalled {
             TIMEOUT,
         )
         .unwrap();
+        let endpoint = if index == 1 {
+            endpoint.with_usage(Arc::clone(&healthy_usage))
+        } else {
+            endpoint
+        };
         let config = PoolConfig {
             max_connections,
             pipeline_depth: 4,
@@ -96,6 +99,8 @@ async fn stalled(silence: Silence) -> Stalled {
         let pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
         if index == 1 {
             pool.prewarm(max_connections).await;
+            healthy_usage.set_used(1);
+            healthy_usage.set_cap(Some(1));
         }
         providers.push(Provider {
             pool,
@@ -115,7 +120,6 @@ async fn stalled(silence: Silence) -> Stalled {
                 size: SIZE as u64,
                 expect: None,
                 trusted: false,
-                expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
             })
             .collect(),
     ));
@@ -130,8 +134,9 @@ async fn stalled(silence: Silence) -> Stalled {
         reader,
         trace,
         watch,
+        started,
+        healthy_usage,
         _held: held,
-        later,
         _servers: (silent, healthy),
     }
 }
@@ -146,7 +151,14 @@ async fn first_byte(stalled: &mut Stalled, offset: usize) -> Duration {
         .unwrap();
     let started = Instant::now();
     let mut byte = [0];
-    stalled.reader.read_exact(&mut byte).await.unwrap();
+    let (read, ()) = tokio::join!(stalled.reader.read_exact(&mut byte), async {
+        tokio::time::timeout(TIMEOUT / 4, &mut stalled.started)
+            .await
+            .unwrap()
+            .unwrap();
+        stalled.healthy_usage.set_cap(None);
+    });
+    read.unwrap();
     assert_eq!(byte[0], stalled.corpus.data[position]);
     started.elapsed()
 }
@@ -212,7 +224,6 @@ async fn a_head_whose_body_goes_silent_after_a_seek_is_hedged() {
 async fn a_silent_head_frees_its_connection_soon_after_the_hedge_wins() {
     let mut stalled = stalled(Silence::Midway).await;
     first_byte(&mut stalled, SIZE * 3 / 4).await;
-    stalled.later.clear();
     let started = Instant::now();
     // The requests pipelined behind the silent one are answered once it is given up on.
     while stalled.client.stats()[0].busy != 0

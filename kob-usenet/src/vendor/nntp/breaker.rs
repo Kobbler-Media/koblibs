@@ -1,6 +1,23 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+#[cfg(all(infinidysk_loom, test))]
+use loom::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::sync::{Arc, PoisonError};
+#[cfg(not(all(infinidysk_loom, test)))]
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+
+use crate::vendor::nntp::sim::Instant;
+
+#[cfg(test)]
+#[cfg(infinidysk_loom)]
+mod loom_models;
 
 /// Failures counted towards a trip must fall within this window. Exceeds
 /// `(TRIP_FAILURES - 1) * (PROVIDER_TIMEOUT + margin)` so consecutive 30 s
@@ -30,6 +47,7 @@ pub(crate) enum Outcome {
 pub(crate) struct Breaker {
     state: Mutex<State>,
     next_probe: AtomicU64,
+    changed: Notify,
 }
 
 impl Breaker {
@@ -37,6 +55,7 @@ impl Breaker {
         Self {
             state: Mutex::new(State::closed(INITIAL_COOLDOWN)),
             next_probe: AtomicU64::new(1),
+            changed: Notify::new(),
         }
     }
 
@@ -60,6 +79,28 @@ impl Breaker {
                 .is_some_and(|until| Instant::now() >= until)
     }
 
+    /// Snapshot of whether [`attempt`](Self::attempt) would admit a request right now,
+    /// without reserving the probe slot.
+    pub(crate) fn may_attempt(&self, force: bool) -> bool {
+        let state = self.lock();
+        let now = Instant::now();
+        match state.open_until {
+            None => true,
+            Some(until) if now >= until && !state.probing => true,
+            _ => force,
+        }
+    }
+
+    /// Open with cooldown still running (not due for or running a recovery probe).
+    pub(crate) fn in_cooldown(&self) -> bool {
+        let state = self.lock();
+        !state.probing && state.open_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
     /// `None` while open and not probing. `force` admits regardless.
     pub(crate) fn attempt(self: &Arc<Self>, force: bool) -> Option<Attempt> {
         let mut state = self.lock();
@@ -70,11 +111,20 @@ impl Breaker {
             token
         });
         drop(state);
-        Some(Attempt(Arc::new(AttemptInner {
+        Some(self.admitted(probe))
+    }
+
+    /// A speculative duplicate cannot claim the probe after a cooldown.
+    pub(crate) fn speculative(self: &Arc<Self>) -> Option<Attempt> {
+        (!self.is_open()).then(|| self.admitted(None))
+    }
+
+    fn admitted(self: &Arc<Self>, probe: Option<u64>) -> Attempt {
+        Attempt(Arc::new(AttemptInner {
             breaker: Arc::clone(self),
             probe,
             done: AtomicBool::new(false),
-        })))
+        }))
     }
 
     /// Closes the circuit and restarts the cooldown ladder: a connection to the
@@ -109,18 +159,28 @@ struct AttemptInner {
 }
 
 impl Attempt {
+    pub(crate) fn is_probe(&self) -> bool {
+        self.0.probe.is_some()
+    }
+
     /// Records `outcome` once across all clones of this attempt.
     /// `true` when this outcome tripped the breaker.
     pub(crate) fn finish(&self, outcome: Outcome) -> bool {
         if self.0.done.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let mut state = self.0.breaker.lock();
-        let is_probe = self
-            .0
-            .probe
-            .is_some_and(|token| state.probing && state.probe_token == token);
-        state.record(outcome, is_probe, Instant::now())
+        let tripped = {
+            let mut state = self.0.breaker.lock();
+            let is_probe = self
+                .0
+                .probe
+                .is_some_and(|token| state.probing && state.probe_token == token);
+            state.record(outcome, is_probe, Instant::now())
+        };
+        if tripped {
+            self.0.breaker.changed.notify_waiters();
+        }
+        tripped
     }
 }
 
@@ -221,6 +281,18 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_requests_leave_recovery_probes_for_normal_traffic() {
+        let breaker = Arc::new(Breaker::new());
+        assert!(breaker.speculative().is_some());
+        breaker.lock().open_until = Some(Instant::now());
+        assert!(breaker.speculative().is_none());
+        assert!(breaker.probe_due());
+        let _probe = breaker.attempt(false).unwrap();
+        assert!(!breaker.probe_due());
+        assert!(breaker.speculative().is_none());
+    }
 
     #[test]
     fn trips_probes_and_backs_off() {

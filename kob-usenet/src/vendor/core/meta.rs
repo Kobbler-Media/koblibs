@@ -220,13 +220,9 @@ pub struct Segments {
     pub missing: Vec<u32>,
     /// Ascending indices that decoded corrupt on every provider.
     pub corrupt: Vec<u32>,
-    /// The `=ybegin size=` every article carries, when it is not the decoded size (a
-    /// poster that wrote a wrong size). Blob version 5 stores it.
+    /// Parts of the whole post, by its articles' headers. Kept in memory only.
     #[serde(skip)]
-    pub posted_size: Option<u64>,
-    /// CRC-32 of the `=ybegin name=` every article carries. Blob version 6 stores it.
-    #[serde(skip)]
-    pub name_crc: Option<u32>,
+    pub total: Option<u32>,
 }
 
 impl Segments {
@@ -248,12 +244,6 @@ impl Segments {
             .iter()
             .chain(&self.corrupt)
             .all(|&i| self.holds(i))
-    }
-
-    /// The `=ybegin size=` the articles carry.
-    #[must_use]
-    pub fn posted_size(&self) -> u64 {
-        self.posted_size.unwrap_or_else(|| self.size())
     }
 }
 

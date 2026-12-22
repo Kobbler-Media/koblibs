@@ -6,7 +6,7 @@ use regex::Regex;
 
 use crate::jobs::fetch::{Fetcher, First, Outcome};
 use crate::repair::spool::{HEADER, MAGIC, RECOVERY, Spool};
-use crate::vendor::nntp::{self, BodyExpectation};
+use crate::vendor::nntp;
 use crate::vendor::par2::{Id, Reader};
 use crate::vendor::queue::names::{self, Kind};
 use crate::vendor::queue::nzb::{File, Nzb};
@@ -65,13 +65,9 @@ impl Par2s {
             .filter(|(_, f)| !f.segments.is_empty() && worth_reading(f))
             .map(|(index, file)| {
                 let fetcher = fetcher.clone();
-                let expected = BodyExpectation {
-                    part: Some(1),
-                    total: u32::try_from(file.segments.len()).ok(),
-                    ..BodyExpectation::at(Some(0))
-                };
+                let parts = u32::try_from(file.segments.len()).ok();
                 let id = file.segments[0].id.clone();
-                async move { (index, fetcher.first(&id, expected).await) }
+                async move { (index, fetcher.first(&id, parts).await) }
             })
             .collect();
         let read: Vec<_> = stream::iter(probes)

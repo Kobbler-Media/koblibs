@@ -69,16 +69,10 @@ async fn a_body_naming_another_article_fails_before_any_byte_is_published() {
     let progress = Progress {
         tx,
         wanted: Arc::new(AtomicBool::new(true)),
-        strict: false,
     };
     let mut replied = false;
     let result = conn
-        .read_body_with(
-            Some(&progress),
-            None,
-            kob_usenet::vendor::nntp::BodyExpectation::NONE,
-            || replied = true,
-        )
+        .read_body_with(Some(&progress), None, || replied = true)
         .await;
     assert!(matches!(result, Err(Error::WrongArticle)));
     assert!(!result.err().unwrap().is_connection_reusable());

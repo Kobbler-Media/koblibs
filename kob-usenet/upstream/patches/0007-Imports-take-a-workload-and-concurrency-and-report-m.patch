@@ -1,0 +1,556 @@
+From f28034cdc5f135d8fd20a5f09d97681e1441fea9 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 12:56:11 +1100
+Subject: [PATCH 7/9] Imports take a workload and concurrency, and report
+ member CRCs and blocked files
+
+---
+ crates/queue/src/import.rs          | 46 +++++++++++++++++++++--------
+ crates/queue/src/import/archive.rs  | 15 ++++++++--
+ crates/queue/src/import/articles.rs | 10 +++----
+ crates/queue/src/import/check.rs    |  1 +
+ crates/queue/src/import/inspect.rs  | 44 ++++++++++++++++++++++++++-
+ crates/queue/src/import/outputs.rs  |  2 +-
+ crates/queue/src/import/tests.rs    | 11 +++++++
+ crates/vfs/src/reader.rs            |  2 +-
+ 8 files changed, 109 insertions(+), 22 deletions(-)
+
+diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
+index 51775b4b..7392a38b 100644
+--- a/crates/queue/src/import.rs
++++ b/crates/queue/src/import.rs
+@@ -43,8 +43,8 @@ use outputs::{filter, name, require};
+ use par2::{proof, read_par2};
+ 
+ pub use inspect::{
+-    Access, ArchiveSet, ArchiveType, Encrypted, Failure, FailureKind, Inspected, Inspection,
+-    Inspector, Level, Timings,
++    Access, ArchiveSet, ArchiveType, BlockedFile, Encrypted, Failure, FailureKind, Inspected,
++    Inspection, Inspector, Level, Timings,
+ };
+ pub use progress::{Progress, Snapshot, Step};
+ 
+@@ -98,6 +98,10 @@ pub struct Rules {
+     pub blocklist: Vec<String>,
+     /// Media kinds the Arrs owning each lowercased category import.
+     pub owners: HashMap<String, Vec<media::Kind>>,
++    /// Requests in flight per import, across all its steps.
++    pub concurrency: usize,
++    /// Whom the import's requests are for: a viewer waiting on it ranks above downloads.
++    pub workload: Workload,
+ }
+ 
+ impl Default for Rules {
+@@ -107,6 +111,8 @@ impl Default for Rules {
+             verify_article_offsets: false,
+             blocklist: Vec::new(),
+             owners: HashMap::new(),
++            concurrency: CONCURRENCY,
++            workload: Workload::Queue,
+         }
+     }
+ }
+@@ -118,6 +124,8 @@ pub struct Output {
+     pub path: Vec<String>,
+     pub meta: FileMeta,
+     pub origin: Origin,
++    /// CRC32 of the whole plaintext file, when its archive header records one.
++    pub crc32: Option<u32>,
+ }
+ 
+ /// What gave an output its name.
+@@ -211,6 +219,8 @@ pub trait Verifier: Send + Sync {
+ 
+ /// One NZB file entry.
+ struct Input {
++    /// As the NZB lists it, encoded.
++    size: u64,
+     name: String,
+     source: NameSource,
+     kind: Kind,
+@@ -515,6 +525,7 @@ struct Job {
+     repair: bool,
+     /// Full offset verification applies to imports only. Dry runs keep their own budget.
+     verify_article_offsets: bool,
++    workload: Workload,
+     requests: Semaphore,
+     progress: Arc<Progress>,
+     /// Extra filename globs to drop.
+@@ -526,15 +537,19 @@ struct Job {
+     password: Option<String>,
+     /// Keys derived from `password`, once per KDF: volumes of a set share one salt.
+     keys: Mutex<HashMap<Kdf, Arc<tokio::sync::OnceCell<Derived>>>>,
+-    /// Request time by what it waited on; `budget` is a slot of [`CONCURRENCY`].
++    /// Request time by what it waited on; `budget` is a slot of `requests`.
+     waits: Mutex<Causes>,
+     /// Set for a dry run: the inspection's budget and what the planner saw.
+     inspection: Option<Arc<inspect::Run>>,
+ }
+ 
+ impl Job {
+-    fn blocks(&self, name: &str) -> bool {
+-        names::is_blocked(name, &self.blocklist)
++    fn blocks(&self, name: &str, size: Option<u64>) -> bool {
++        let blocked = names::is_blocked(name, &self.blocklist);
++        if blocked {
++            self.note_blocked(name, size);
++        }
++        blocked
+     }
+ 
+     /// The bodies. One the segment cache has let go of is cut when it is read
+@@ -636,7 +651,7 @@ impl Articles for Job {
+         Box::pin(async move {
+             let (_slot, probe) = self.slot().await;
+             self.progress.request();
+-            let found = self.client.stat(id, Workload::Queue, Some(&probe)).await;
++            let found = self.client.stat(id, self.workload, Some(&probe)).await;
+             self.progress.answer();
+             self.done(&probe);
+             found
+@@ -670,11 +685,11 @@ impl Articles for Job {
+                 }
+                 let body = if self.inspected() {
+                     self.client
+-                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
++                        .body_unremembered(id, self.workload, Some(&probe), expect)
+                         .await?
+                 } else {
+                     self.client
+-                        .body_with(id, Workload::Queue, Some(&probe), None, expect)
++                        .body_with(id, self.workload, Some(&probe), None, expect)
+                         .await?
+                 };
+                 Ok(body.data)
+@@ -737,7 +752,8 @@ fn job(
+         source,
+         repair,
+         verify_article_offsets: rules.verify_article_offsets && inspection.is_none(),
+-        requests: Semaphore::new(CONCURRENCY),
++        workload: rules.workload,
++        requests: Semaphore::new(rules.concurrency.max(1)),
+         progress,
+         blocklist: rules.blocklist.clone(),
+         bodies: Mutex::default(),
+@@ -921,6 +937,7 @@ async fn plan(
+                 }
+             };
+             Input {
++                size: file.bytes(),
+                 name,
+                 source: if matched.is_some() {
+                     NameSource::Par2
+@@ -987,7 +1004,7 @@ async fn plan(
+             let input = &inputs[i];
+             match input.kind {
+                 Kind::Par2 => false,
+-                Kind::Plain => !job.blocks(&input.name),
++                Kind::Plain => !job.blocks(&input.name, Some(input.size)),
+                 _ => true,
+             }
+         })
+@@ -1114,7 +1131,10 @@ async fn plan(
+                 Kind::Par2 => continue,
+                 // Even the protected name may hide an archive. A vanished
+                 // patch cannot establish that this was a disposable sidecar.
+-                Kind::Plain if media::kind(&file.name).is_none() || job.blocks(&file.name) => {
++                Kind::Plain
++                    if media::kind(&file.name).is_none()
++                        || job.blocks(&file.name, Some(file.length)) =>
++                {
+                     let head = layout::patch(job, &file.name, key).await?;
+                     // A small patch can end inside the signature.
+                     if ![
+@@ -1348,7 +1368,7 @@ async fn inner_nzb(job: &Job, outputs: &[Output]) -> Result<Option<Vec<u8>>, Err
+         let Some(name) = output.path.last() else {
+             continue;
+         };
+-        if job.blocks(name) {
++        if job.blocks(name, Some(output.meta.size())) {
+             continue;
+         }
+         if !is_nzb(name) {
+@@ -1388,6 +1408,7 @@ fn plain(v: Volume, origin: Origin) -> Option<Output> {
+     let path = path_of(&v.name);
+     let part = v.parts.into_iter().next()?;
+     (!path.is_empty()).then_some(Output {
++        crc32: None,
+         path,
+         meta: FileMeta::Nzb(NzbFile {
+             segments: part.segments,
+@@ -1408,6 +1429,7 @@ fn split_set(vols: Vec<Volume>, origin: Origin) -> Option<Output> {
+         parts.extend(v.part(0..v.size(), i + 1 < count).unwrap_or_default());
+     }
+     (!path.is_empty()).then_some(Output {
++        crc32: None,
+         path,
+         meta: FileMeta::Multipart(MultipartFile { parts, crypt: None }),
+         origin,
+diff --git a/crates/queue/src/import/archive.rs b/crates/queue/src/import/archive.rs
+index 75198476..b91ad434 100644
+--- a/crates/queue/src/import/archive.rs
++++ b/crates/queue/src/import/archive.rs
+@@ -117,6 +117,8 @@ struct Member {
+     /// plaintext range there. They become slices only once the member is imported, so
+     /// a member left out never reads the ciphertext that seeds a slice.
+     chunks: Vec<(usize, Range<u64>)>,
++    /// From the last volume's header: the CRC of the whole file.
++    crc32: Option<u32>,
+ }
+ 
+ /// Reads `vols` as one group of RAR volumes. `named` says their file names put them in
+@@ -180,6 +182,7 @@ pub(super) async fn rar_set(
+                     open: false,
+                     parts: Vec::new(),
+                     chunks: Vec::new(),
++                    crc32: None,
+                 });
+                 members.last_mut().expect("pushed above")
+             };
+@@ -188,6 +191,9 @@ pub(super) async fn rar_set(
+             member.stored &= e.stored;
+             member.encrypted |= e.encrypted;
+             member.open = e.split_after;
++            if !e.split_after {
++                member.crc32 = e.crc32;
++            }
+             member.sized &= sizes_agree(member.size, e.size);
+             member.renamed |= member.name != e.name;
+             member.size = e.size.or(member.size);
+@@ -197,7 +203,7 @@ pub(super) async fn rar_set(
+     let mut out = Vec::new();
+     for (i, m) in members.into_iter().enumerate() {
+         // A member never imported needs no streamable flags.
+-        if job.blocks(&m.name) {
++        if job.blocks(&m.name, m.size) {
+             continue;
+         }
+         if m.open || headless.contains(&i) {
+@@ -227,6 +233,8 @@ pub(super) async fn rar_set(
+             job.unreadable(set, error, &m.name, m.size)?;
+             continue;
+         }
++        // RAR5 stores an encrypted file's CRC keyed by the password.
++        let crc32 = m.crc32.filter(|_| !m.encrypted);
+         if !m.chunks.is_empty() {
+             match sliced(&m) {
+                 Ok(()) => {
+@@ -238,6 +246,7 @@ pub(super) async fn rar_set(
+                     let path = path_of(&m.name);
+                     if !path.is_empty() {
+                         out.push(Output {
++                            crc32,
+                             path,
+                             meta,
+                             origin: Origin {
+@@ -288,6 +297,7 @@ pub(super) async fn rar_set(
+         let path = path_of(&m.name);
+         if !path.is_empty() {
+             out.push(Output {
++                crc32,
+                 path,
+                 meta: FileMeta::Multipart(meta),
+                 origin: Origin {
+@@ -495,7 +505,7 @@ pub(super) async fn sevenzip_set(
+         // Mapping an entry rescans every volume's segments and may not await, so a large
+         // archive would otherwise run past the inspection deadline without a cancel point.
+         tokio::task::consume_budget().await;
+-        if job.blocks(&e.name) {
++        if job.blocks(&e.name, Some(e.size)) {
+             continue;
+         }
+         if e.encrypted {
+@@ -535,6 +545,7 @@ pub(super) async fn sevenzip_set(
+         let path = path_of(&e.name);
+         if !path.is_empty() {
+             out.push(Output {
++                crc32: e.crc32,
+                 path,
+                 meta: FileMeta::Multipart(MultipartFile { parts, crypt }),
+                 origin: Origin {
+diff --git a/crates/queue/src/import/articles.rs b/crates/queue/src/import/articles.rs
+index c6adbefd..0fface0e 100644
+--- a/crates/queue/src/import/articles.rs
++++ b/crates/queue/src/import/articles.rs
+@@ -4,7 +4,7 @@
+ use std::future::Future;
+ 
+ use infinidysk_core::trace::Probe;
+-use infinidysk_nntp::{Body, Expect, Workload};
++use infinidysk_nntp::{Body, Expect};
+ use sha2::{Digest as _, Sha256};
+ use tokio::task::JoinSet;
+ 
+@@ -105,11 +105,11 @@ async fn read(
+         job.client.scan_body(id, &probe, expect).await
+     } else if job.inspected() {
+         job.client
+-            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
++            .body_unremembered(id, job.workload, Some(&probe), expect)
+             .await
+     } else {
+         job.client
+-            .body_with(id, Workload::Queue, Some(&probe), None, expect)
++            .body_with(id, job.workload, Some(&probe), None, expect)
+             .await
+     };
+     job.progress.answer();
+@@ -152,12 +152,12 @@ pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Err
+             Ok(Some(_)) => Ok(()),
+             Ok(None) => {
+                 job.client
+-                    .provider_stat(id, Workload::Queue, Some(probe))
++                    .provider_stat(id, job.workload, Some(probe))
+                     .await
+             }
+             Err(E::RepairUnavailable) => job
+                 .client
+-                .provider_stat(id, Workload::Queue, Some(probe))
++                .provider_stat(id, job.workload, Some(probe))
+                 .await
+                 .map_err(|_| E::RepairUnavailable),
+             Err(error) => Err(error),
+diff --git a/crates/queue/src/import/check.rs b/crates/queue/src/import/check.rs
+index aa15c3ed..bf65e4f5 100644
+--- a/crates/queue/src/import/check.rs
++++ b/crates/queue/src/import/check.rs
+@@ -394,6 +394,7 @@ mod tests {
+ 
+     fn output(name: &str) -> Output {
+         Output {
++            crc32: None,
+             path: vec![name.to_owned()],
+             meta: FileMeta::Nzb(NzbFile {
+                 segments: Segments::default(),
+diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
+index 1598ad7f..631f965a 100644
+--- a/crates/queue/src/import/inspect.rs
++++ b/crates/queue/src/import/inspect.rs
+@@ -1,7 +1,7 @@
+ //! Inspection: the planner run on an NZB that is never imported, and the report of what
+ //! it saw.
+ 
+-use std::collections::HashSet;
++use std::collections::{BTreeMap, HashSet};
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+@@ -81,6 +81,10 @@ struct Notes {
+     opaque: bool,
+     /// A limit was reached; stays set whatever became of the error.
+     exceeded: bool,
++    /// Files and members the block list dropped, with the largest size seen for the name.
++    blocked: BTreeMap<String, Option<u64>>,
++    /// Filtering left nothing to import.
++    emptied: bool,
+ }
+ 
+ struct Unread {
+@@ -272,6 +276,14 @@ pub struct Inspected {
+     pub set: Option<usize>,
+ }
+ 
++/// A file or member the block list dropped.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct BlockedFile {
++    pub name: String,
++    /// `None` when its archive does not record a size.
++    pub size: Option<u64>,
++}
++
+ /// What an inspection established about an NZB.
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ #[allow(
+@@ -293,6 +305,11 @@ pub struct Inspection {
+     pub limit_exceeded: bool,
+     /// An archive inside an archive stayed a file, so its members are not listed.
+     pub nested_archive_opaque: bool,
++    /// Files and members the block list dropped, which [`Self::files`] leaves out.
++    pub blocked: Vec<BlockedFile>,
++    /// Every name was read and the block list dropped all of them, so an import finds
++    /// nothing; [`Self::manifest_complete`] is false for that failure.
++    pub only_blocked: bool,
+     pub failure: Option<Failure>,
+     pub timings: Timings,
+     /// Article requests the planner issued for every NZB read; failover inside the client
+@@ -324,6 +341,20 @@ impl Job {
+             .is_some_and(|run| run.notes().failure.is_some())
+     }
+ 
++    pub(super) fn note_blocked(&self, name: &str, size: Option<u64>) {
++        let Some(run) = &self.inspection else {
++            return;
++        };
++        let mut notes = run.notes();
++        if let Some(known) = notes.blocked.get_mut(name) {
++            *known = (*known).max(size);
++        } else if notes.blocked.len() < run.limits.reported {
++            notes.blocked.insert(name.to_owned(), size);
++        } else {
++            notes.exceeded = true;
++        }
++    }
++
+     fn over(&self, why: &'static str) -> Error {
+         if let Some(run) = &self.inspection {
+             run.notes().exceeded = true;
+@@ -597,6 +628,14 @@ impl Inspector {
+             .collect();
+         Level::Report(Inspection {
+             manifest_complete: listed && !notes.opaque && !notes.exceeded,
++            only_blocked: notes.emptied
++                && !notes.opaque
++                && !notes.exceeded
++                && !notes.blocked.is_empty(),
++            blocked: std::mem::take(&mut notes.blocked)
++                .into_iter()
++                .map(|(name, size)| BlockedFile { name, size })
++                .collect(),
+             files,
+             password_not_validated: notes
+                 .sets
+@@ -623,6 +662,7 @@ impl Inspector {
+         let listing = async {
+             let outputs = filter(outputs, job);
+             if outputs.is_empty() && self.run.notes().unread.is_empty() {
++                self.run.notes().emptied = true;
+                 return Err(failed("No importable files found."));
+             }
+             let limit = self.run.limits.reported;
+@@ -904,6 +944,7 @@ mod tests {
+             false,
+         );
+         let output = Output {
++            crc32: None,
+             path: vec!["Readable Name.txt".to_owned()],
+             meta: FileMeta::Multipart(MultipartFile {
+                 parts: Vec::new(),
+@@ -995,6 +1036,7 @@ mod tests {
+             source: None,
+             repair: false,
+             inspection: Some(Arc::clone(&Inspector::default().run)),
++            workload: infinidysk_nntp::Workload::Queue,
+             requests: tokio::sync::Semaphore::new(CONCURRENCY),
+             progress: Arc::new(Progress::default()),
+             verify_article_offsets: false,
+diff --git a/crates/queue/src/import/outputs.rs b/crates/queue/src/import/outputs.rs
+index 6eca3f56..6fbdda61 100644
+--- a/crates/queue/src/import/outputs.rs
++++ b/crates/queue/src/import/outputs.rs
+@@ -21,7 +21,7 @@ pub(super) fn filter(outputs: Vec<Output>, job: &Job) -> Vec<Output> {
+         .into_iter()
+         .filter(|output| {
+             let (file, dirs) = output.path.split_last().expect("paths are never empty");
+-            if job.blocks(file) {
++            if job.blocks(file, Some(output.meta.size())) {
+                 return false;
+             }
+             let Some(size) = video_size(output) else {
+diff --git a/crates/queue/src/import/tests.rs b/crates/queue/src/import/tests.rs
+index 09813149..2c161335 100644
+--- a/crates/queue/src/import/tests.rs
++++ b/crates/queue/src/import/tests.rs
+@@ -575,6 +575,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+         source: Some((nzb, 0)),
+         repair: true,
+         inspection: None,
++        workload: Workload::Queue,
+         requests: Semaphore::new(CONCURRENCY),
+         progress: Arc::new(Progress::default()),
+         verify_article_offsets: false,
+@@ -592,6 +593,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+         Held::whole(0, Bytes::from_static(b"old")),
+     );
+     let output = |file: u8| Output {
++        crc32: None,
+         path: vec![format!("source-{file}.bin")],
+         origin: POSTED,
+         meta: FileMeta::Multipart(MultipartFile {
+@@ -734,6 +736,7 @@ fn check_job(client: &Arc<Client>) -> Arc<Job> {
+ 
+ fn sample_output(prefix: &str, count: usize) -> Output {
+     Output {
++        crc32: None,
+         path: vec!["media.mkv".to_owned()],
+         meta: FileMeta::Nzb(NzbFile {
+             segments: Segments {
+@@ -945,6 +948,7 @@ async fn key_derivations_wait_for_a_free_slot() {
+         client: Arc::new(Client::new([])),
+         source: None,
+         repair: false,
++        workload: Workload::Queue,
+         requests: Semaphore::new(CONCURRENCY),
+         progress: Arc::new(Progress::default()),
+         verify_article_offsets: false,
+@@ -990,6 +994,7 @@ async fn a_dropped_key_derivation_frees_its_slot() {
+         client: Arc::new(Client::new([])),
+         source: None,
+         repair: false,
++        workload: Workload::Queue,
+         requests: Semaphore::new(CONCURRENCY),
+         progress: Arc::new(Progress::default()),
+         verify_article_offsets: false,
+@@ -1039,6 +1044,7 @@ fn progress_never_goes_back_and_stops_short_of_done() {
+ #[tokio::test]
+ async fn names_obfuscated_videos_after_their_folder_or_release() {
+     let out = |path: &str| Output {
++        crc32: None,
+         path: path.split('/').map(str::to_owned).collect(),
+         meta: FileMeta::Multipart(MultipartFile {
+             parts: Vec::new(),
+@@ -1078,6 +1084,7 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
+ #[test]
+ fn fails_full_discs_only_for_video_arrs() {
+     let disc = [Output {
++        crc32: None,
+         path: ["Release", "BDMV", "STREAM", "00086.m2ts"]
+             .map(str::to_owned)
+             .to_vec(),
+@@ -1093,6 +1100,7 @@ fn fails_full_discs_only_for_video_arrs() {
+         "unowned categories keep it"
+     );
+     let audiobook = [Output {
++        crc32: None,
+         path: ["Release", "book.mp4"].map(str::to_owned).to_vec(),
+         ..disc[0].clone()
+     }];
+@@ -1103,6 +1111,7 @@ fn fails_full_discs_only_for_video_arrs() {
+ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
+     let dropped = || Some(Error::Missing("Release.nfo".to_owned()));
+     let disc = [Output {
++        crc32: None,
+         path: ["Release", "BDMV", "STREAM", "00086.m2ts"]
+             .map(str::to_owned)
+             .to_vec(),
+@@ -1117,6 +1126,7 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
+         Err(Error::Unrepairable(_))
+     ));
+     let sidecar = [Output {
++        crc32: None,
+         path: ["Release", "Release.srt"].map(str::to_owned).to_vec(),
+         ..disc[0].clone()
+     }];
+@@ -1132,6 +1142,7 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
+         Err(Error::Missing(_))
+     ));
+     let obfuscated = [Output {
++        crc32: None,
+         path: ["Release", "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"]
+             .map(str::to_owned)
+             .to_vec(),
+diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
+index e8690f4a..b1c7f0b7 100644
+--- a/crates/vfs/src/reader.rs
++++ b/crates/vfs/src/reader.rs
+@@ -307,7 +307,7 @@ impl Reader {
+ 
+     /// [`Self::into_strict`], but fetched as playback of the given rank.
+     #[must_use]
+-    pub(crate) fn with_exact(self, rank: Rank) -> Self {
++    pub fn with_exact(self, rank: Rank) -> Self {
+         match self {
+             Self::Memory(_) | Self::Live(_) => self,
+             Self::Segments(r) => Self::Segments(r.with_exact(rank)),
+-- 
+2.56.1
+

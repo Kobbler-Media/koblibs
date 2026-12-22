@@ -70,7 +70,7 @@ pub(super) async fn key(job: &Job, name: &str, kdf: &Kdf) -> Result<Derived, Err
                 })
                 .await
                 {
-                    Ok(derived) => derived.map_err(|e| archive_error(name, &e)),
+                    Ok(derived) => derived.map_err(|e| archive_error(job, name, &e)),
                     Err(e) => Err(failed(format!("{name}: key derivation failed: {e}"))),
                 }
             }
@@ -233,6 +233,8 @@ pub(super) async fn rar_set(
             job.unreadable(set, error, &m.name, m.size)?;
             continue;
         }
+        // RAR5 stores an encrypted file's CRC keyed by the password.
+        let crc32 = m.crc32.filter(|_| !m.encrypted);
         if !m.chunks.is_empty() {
             match sliced(&m) {
                 Ok(()) => {
@@ -244,14 +246,13 @@ pub(super) async fn rar_set(
                     let path = path_of(&m.name);
                     if !path.is_empty() {
                         out.push(Output {
+                            crc32,
                             path,
                             meta,
                             origin: Origin {
                                 source: NameSource::ArchiveHeader,
                                 set,
                             },
-                            // RAR5 stores an encrypted file's CRC keyed by the password.
-                            crc32: m.crc32.filter(|_| !m.encrypted),
                         });
                     }
                 }
@@ -296,14 +297,13 @@ pub(super) async fn rar_set(
         let path = path_of(&m.name);
         if !path.is_empty() {
             out.push(Output {
+                crc32,
                 path,
                 meta: FileMeta::Multipart(meta),
                 origin: Origin {
                     source: NameSource::ArchiveHeader,
                     set,
                 },
-                // RAR5 stores an encrypted file's CRC keyed by the password.
-                crc32: m.crc32.filter(|_| !m.encrypted),
             });
         }
     }
@@ -375,7 +375,7 @@ async fn scan_rar(
     loop {
         match scanner
             .next(at, &buf)
-            .map_err(|e| archive_error(&vol.name, &e))?
+            .map_err(|e| archive_error(job, &vol.name, &e))?
         {
             rar::Step::Need { offset, len } => {
                 // Volumes may end without an end-of-archive header.
@@ -392,7 +392,15 @@ async fn scan_rar(
                 buf = vol.read(job, offset, len).await?;
                 at = offset;
             }
-            rar::Step::Entry(entry) => entries.push(entry),
+            rar::Step::Entry(entry) => {
+                // In RAR5, `volume.number` comes from the main header and no file header
+                // can follow a `split_after` entry in the same volume.
+                let stop = scanner.format() == Some(Format::Rar5) && entry.split_after;
+                entries.push(entry);
+                if stop {
+                    break;
+                }
+            }
             rar::Step::Key(kdf) => {
                 job.note_set(set, |s| {
                     s.rar(scanner.format());
@@ -409,10 +417,22 @@ async fn scan_rar(
     Ok((vol, header, entries))
 }
 
-fn archive_error(name: &str, error: &crate::vendor::archive::Error) -> Error {
+fn archive_error(job: &Job, name: &str, error: &crate::vendor::archive::Error) -> Error {
     match error {
         crate::vendor::archive::Error::WrongPassword => {
             Error::Password(format!("{name}: wrong archive password."))
+        }
+        // Only PAR2 can tell a damaged header from a wrong password, so let a repair check
+        // the posted bytes when one may follow. An inner NZB has no queued source of its own:
+        // its repair would replace the wrapper, and an ambiguous failure cannot justify that.
+        crate::vendor::archive::Error::EncryptedHeader => {
+            let reason =
+                format!("{name}: wrong archive password, or the encrypted header is damaged.");
+            if job.repair && job.source.is_some() {
+                failed(reason)
+            } else {
+                Error::Password(reason)
+            }
         }
         other => failed(format!("{name}: {other}")),
     }
@@ -447,7 +467,7 @@ pub(super) async fn sevenzip_set(
         // A wrong password fails the header decode; 7z keys take any password.
         match reader
             .next(at, &buf)
-            .map_err(|e| archive_error(&name, &e))
+            .map_err(|e| archive_error(job, &name, &e))
             .inspect_err(|error| job.lock(set, error))?
         {
             sevenzip::Step::Need { offset, len } => {
@@ -525,13 +545,13 @@ pub(super) async fn sevenzip_set(
         let path = path_of(&e.name);
         if !path.is_empty() {
             out.push(Output {
+                crc32: e.crc32,
                 path,
                 meta: FileMeta::Multipart(MultipartFile { parts, crypt }),
                 origin: Origin {
                     source: NameSource::ArchiveHeader,
                     set,
                 },
-                crc32: e.crc32,
             });
         }
     }

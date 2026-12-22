@@ -15,23 +15,10 @@ pub enum Workload {
     Stream,
     Queue,
     Health,
-    Warm,
-    /// Stream-side background work: a client caching a stream ahead of playback, and
-    /// Below playback, above downloads; while one is active nothing below it starts.
-    Cache,
-    /// Imports for streams: ranked with [`Self::Cache`], but downloads run beside them.
-    Import,
 }
 
 impl Workload {
-    pub const ALL: [Self; 6] = [
-        Self::Stream,
-        Self::Queue,
-        Self::Health,
-        Self::Warm,
-        Self::Cache,
-        Self::Import,
-    ];
+    pub const ALL: [Self; 3] = [Self::Stream, Self::Queue, Self::Health];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -39,27 +26,9 @@ impl Workload {
             Self::Stream => "stream",
             Self::Queue => "queue",
             Self::Health => "health",
-            Self::Warm => "warm",
-            Self::Cache => "cache",
-            Self::Import => "import",
-        }
-    }
-
-    /// Order among background workloads, first served first; `None` for playback.
-    #[must_use]
-    pub const fn rank(self) -> Option<usize> {
-        match self {
-            Self::Stream => None,
-            Self::Cache | Self::Import => Some(0),
-            Self::Queue => Some(1),
-            Self::Warm => Some(2),
-            Self::Health => Some(3),
         }
     }
 }
-
-/// Background ranks; see [`Workload::rank`].
-pub(crate) const RANKS: usize = 4;
 
 /// Latency buckets: bucket `i` counts requests under `2^i` microseconds; the last also
 /// takes everything slower (about 8.4 s and up).
@@ -72,14 +41,12 @@ const LOG_UNEXPECTED_EVERY: Duration = Duration::from_hours(1);
 
 #[derive(Default)]
 pub(crate) struct Stats {
-    keep_warm: AtomicU64,
     attempts: [[AtomicU64; OUTCOMES]; WORKLOADS],
     failed: [AtomicU64; WORKLOADS],
     bytes: [AtomicU64; WORKLOADS],
     latency: [[AtomicU64; LATENCY_BUCKETS]; WORKLOADS],
     connect_failures: AtomicU64,
     trips: AtomicU64,
-    hedges: AtomicU64,
     /// Last warning and warnings held back since, by reply code (`None`: malformed).
     unexpected: Mutex<HashMap<Option<u16>, (Instant, u64)>>,
 }
@@ -109,22 +76,6 @@ impl Stats {
 
     pub(crate) fn tripped(&self) {
         self.trips.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn hedged(&self) {
-        self.hedges.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn keep_warm(&self) {
-        self.keep_warm.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn keep_warm_sent(&self) -> u64 {
-        self.keep_warm.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn hedges(&self) -> u64 {
-        self.hedges.load(Ordering::Relaxed)
     }
 
     /// `Some(held back)` when an unexpected reply with this code should be logged now.
@@ -220,12 +171,6 @@ pub struct ProviderStats {
     pub connect_failures: u64,
     /// Times the circuit breaker opened.
     pub trips: u64,
-    /// Duplicate requests raced against a slow playback read.
-    pub hedges: u64,
-    /// STATs sent only to keep an idle connection's congestion window open.
-    pub keep_warm_stats: u64,
-    /// Open connections that moved body data or a keep-warm STAT within the last second.
-    pub warm_connections: usize,
     /// Cooldown left while the circuit is open.
     pub open_for: Option<Duration>,
     /// A connection opened since the provider was (re)configured.
@@ -270,9 +215,12 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
             Reason::Corrupt
         }
         Error::Unavailable
+        | Error::QuotaExhausted
+        | Error::BudgetSpent
         | Error::InvalidArgument(_)
         | Error::Repair(_)
-        | Error::DamagedRepair(_) => Reason::Other,
+        | Error::DamagedRepair(_)
+        | Error::RepairUnavailable => Reason::Other,
     };
     Outcome::NotRetrieved(reason)
 }

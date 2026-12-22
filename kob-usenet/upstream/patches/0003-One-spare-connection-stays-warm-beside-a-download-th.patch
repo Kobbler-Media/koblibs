@@ -1,0 +1,273 @@
+From 055c2ab8fa31457fcb94b5c7fb8b82ca1f770704 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 12:14:29 +1100
+Subject: [PATCH 3/9] One spare connection stays warm beside a download that
+ fills the pool
+
+---
+ crates/nntp/src/pool.rs        | 29 ++++++++++++------
+ crates/nntp/src/warm.rs        | 40 ++++++++++++++++++------
+ crates/nntp/tests/keep_warm.rs | 56 ++++++++++++++++++++++++++++------
+ 3 files changed, 97 insertions(+), 28 deletions(-)
+
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index 6380c649..91f66705 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -2868,26 +2868,33 @@ impl Pool {
+                 // spend shared download bandwidth draining abandoned diagnostic replies.
+                 let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
+                 let playing = self.warm.playing();
+-                // Downloads add nothing to the least busy sockets while someone watches, so
+-                // those drain and stand idle for the next seek.
+-                let kept = self.warm.target();
+-                let left_alone = if stream || !playing || kept == 0 {
++                if hold_headroom {
++                    self.warm.filled();
++                }
++                // Downloads add nothing to a few sockets, which drain and stand idle for the
++                // next seek. A cold idle one is no use to it: they take that instead.
++                let kept = if stream { 0 } else { self.warm.wanted() };
++                let left_alone: Vec<u32> = if kept == 0 {
+                     Vec::new()
+                 } else {
+                     let mut idlest: Vec<_> = state
+                         .workers
+                         .iter()
+-                        .map(|w| (w.load.load(Ordering::Relaxed), !is_warm(&w.link), w.link.id))
++                        .map(|w| {
++                            let load = w.load.load(Ordering::Relaxed);
++                            (load == 0 && !is_warm(&w.link), load, w.link.id)
++                        })
+                         .collect();
+                     idlest.sort_unstable();
+                     idlest.truncate(kept.saturating_sub(room));
+                     idlest.into_iter().map(|(_, _, id)| id).collect()
+                 };
++                let holds_idle = hold_headroom && left_alone.is_empty();
+                 let best = state
+                     .workers
+                     .iter()
+                     .enumerate()
+-                    .filter(|(_, worker)| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
++                    .filter(|(_, worker)| !holds_idle || worker.load.load(Ordering::Relaxed) > 0)
+                     .filter(|(_, worker)| !left_alone.contains(&worker.link.id))
+                     .min_by_key(|&(i, w)| {
+                         let load = w.load.load(Ordering::Relaxed);
+@@ -2927,7 +2934,7 @@ impl Pool {
+                     // Spread before pipelining: providers cap bandwidth per connection,
+                     // and a slot still connecting is idle soon (a cold start's prewarm).
+                     Some((index, w))
+-                        if (!hold_headroom
++                        if (!holds_idle
+                             && w.load.load(Ordering::Relaxed) == 0
+                             && avoid_connection != Some(w.link.id))
+                             || (!is_fresh && (impatient || (!spare && state.connecting == 0)))
+@@ -4595,6 +4602,8 @@ async fn run_loop(mut state: WorkerRun) {
+     let mut kept: Option<Kept> = None;
+     // Held only so that the STAT does not count as abandoned.
+     let mut _keep_reply = None;
++    // Counted from the last STAT sent, or the last reply.
++    let mut keep_at = tokio::time::Instant::now();
+     let mut last_id: Option<String> = None;
+     loop {
+         if state.in_flight.is_empty() {
+@@ -4624,7 +4633,7 @@ async fn run_loop(mut state: WorkerRun) {
+                         Idle::Placed
+                     }
+                     () = state.conn.hung_up() => Idle::HungUp,
+-                    () = tokio::time::sleep(KEEP_EVERY), if keeps => Idle::Keep,
++                    () = tokio::time::sleep_until(keep_at), if keeps => Idle::Keep,
+                     () = tokio::time::sleep(state.config.idle_timeout) => Idle::TimedOut,
+                 };
+                 match idle {
+@@ -4633,11 +4642,12 @@ async fn run_loop(mut state: WorkerRun) {
+                         continue;
+                     }
+                     Idle::Keep => {
+-                        if !warm.playing() {
++                        if kept.is_some() && warm.too_many() {
+                             kept = None;
+                         } else if kept.is_none() {
+                             kept = warm.keep();
+                         }
++                        keep_at = tokio::time::Instant::now() + KEEP_EVERY;
+                         let (Some(_), Some(id)) = (&kept, &last_id) else {
+                             continue;
+                         };
+@@ -4840,6 +4850,7 @@ async fn run_loop(mut state: WorkerRun) {
+         };
+         if request.ticket.is_some() && request.diag.is_none() {
+             last_id = Some(request.message_id.clone());
++            keep_at = tokio::time::Instant::now() + KEEP_EVERY;
+         }
+         if let Some(late) = sent_late {
+             kept = None;
+diff --git a/crates/nntp/src/warm.rs b/crates/nntp/src/warm.rs
+index ca5d5421..52f306d2 100644
+--- a/crates/nntp/src/warm.rs
++++ b/crates/nntp/src/warm.rs
+@@ -19,8 +19,8 @@ const WARM_FOR: Duration = Duration::from_secs(1);
+ /// Since its last byte a connection can still join: later, the window has collapsed and a
+ /// STAT would keep nothing.
+ const JOIN_WITHIN: Duration = Duration::from_millis(500);
+-/// A viewer counts as present this long after their last request.
+-const PLAYING_FOR: Duration = Duration::from_secs(10);
++/// A viewer or a full pool counts this long after it was last seen.
++const ACTIVE_FOR: Duration = Duration::from_secs(10);
+ 
+ pub(crate) fn is_warm(link: &Link) -> bool {
+     link.since_byte().is_some_and(|age| age <= WARM_FOR)
+@@ -29,14 +29,21 @@ pub(crate) fn is_warm(link: &Link) -> bool {
+ #[derive(Debug)]
+ pub(crate) struct Warm {
+     last_play: AtomicU64,
++    last_filled: AtomicU64,
+     kept: AtomicUsize,
+     target: usize,
+ }
+ 
++fn lately(stamp: &AtomicU64) -> bool {
++    let last = stamp.load(Ordering::Relaxed);
++    last > 0 && Duration::from_nanos(now_ns().saturating_sub(last)) < ACTIVE_FOR
++}
++
+ impl Warm {
+     pub(crate) fn new(connections: usize) -> Arc<Self> {
+         Arc::new(Self {
+             last_play: AtomicU64::new(0),
++            last_filled: AtomicU64::new(0),
+             kept: AtomicUsize::new(0),
+             target: KEPT.min(connections / 4),
+         })
+@@ -46,9 +53,13 @@ impl Warm {
+         self.last_play.store(now_ns(), Ordering::Relaxed);
+     }
+ 
++    /// A download has filled the pool but for the slot it leaves free.
++    pub(crate) fn filled(&self) {
++        self.last_filled.store(now_ns(), Ordering::Relaxed);
++    }
++
+     pub(crate) fn playing(&self) -> bool {
+-        let last = self.last_play.load(Ordering::Relaxed);
+-        last > 0 && Duration::from_nanos(now_ns().saturating_sub(last)) < PLAYING_FOR
++        lately(&self.last_play)
+     }
+ 
+     /// Idle or unopened connections downloads leave free.
+@@ -60,19 +71,30 @@ impl Warm {
+         }
+     }
+ 
+-    /// Connections kept for playback while someone watches; none on a small pool.
+-    pub(crate) const fn target(&self) -> usize {
+-        self.target
++    /// Connections to keep now: a few for someone watching, and one beside a download
++    /// that fills the pool, for whoever starts to. None on a small pool.
++    pub(crate) fn wanted(&self) -> usize {
++        if self.playing() {
++            self.target
++        } else if lately(&self.last_filled) {
++            self.target.min(1)
++        } else {
++            0
++        }
++    }
++
++    pub(crate) fn too_many(&self) -> bool {
++        self.kept.load(Ordering::Relaxed) > self.wanted()
+     }
+ 
+     pub(crate) fn may_keep(&self, link: &Link) -> bool {
+-        self.target > 0 && self.playing() && link.since_byte().is_some_and(|age| age <= JOIN_WITHIN)
++        self.wanted() > 0 && link.since_byte().is_some_and(|age| age <= JOIN_WITHIN)
+     }
+ 
+     pub(crate) fn keep(self: &Arc<Self>) -> Option<Kept> {
+         self.kept
+             .try_update(Ordering::Relaxed, Ordering::Relaxed, |kept| {
+-                (kept < self.target).then_some(kept + 1)
++                (kept < self.wanted()).then_some(kept + 1)
+             })
+             .ok()?;
+         Some(Kept(Arc::clone(self)))
+diff --git a/crates/nntp/tests/keep_warm.rs b/crates/nntp/tests/keep_warm.rs
+index 2c689818..44d93b8d 100644
+--- a/crates/nntp/tests/keep_warm.rs
++++ b/crates/nntp/tests/keep_warm.rs
+@@ -66,18 +66,18 @@ async fn stats_over(server: &LoopbackServer, span: Duration) -> usize {
+ }
+ 
+ #[tokio::test]
+-async fn connections_are_kept_warm_for_a_viewer_and_not_for_a_download() {
++async fn a_viewer_has_a_few_connections_kept_warm_whatever_the_round_trip() {
+     let corpus = corpus();
+-    let server = LoopbackServer::start(corpus.articles.clone())
+-        .await
+-        .unwrap();
++    let server = LoopbackServer::start_impaired(
++        corpus.articles.clone(),
++        Impairment {
++            response_delay: Duration::from_millis(150),
++            ..Impairment::default()
++        },
++    )
++    .await
++    .unwrap();
+     let client = client_on(&server, 16);
+-    read(&client, &corpus.articles[20].message_id, Workload::Queue)
+-        .await
+-        .unwrap()
+-        .unwrap();
+-    assert_eq!(stats_over(&server, Duration::from_millis(700)).await, 0);
+-
+     warm(&client, &corpus.articles[..8]).await;
+     let open = server.open_connections();
+     sleep(Duration::from_millis(300)).await;
+@@ -137,6 +137,42 @@ fn download(client: &Arc<Client>, articles: &[Article], requests: usize) -> Join
+     tasks
+ }
+ 
++/// A viewer who starts beside a download gets a connection that is already moving data.
++#[tokio::test]
++async fn a_download_keeps_its_one_spare_connection_warm() {
++    let corpus = corpus();
++    let server = LoopbackServer::start_impaired(
++        corpus.articles.clone(),
++        Impairment {
++            response_delay: Duration::from_millis(50),
++            ..Impairment::default()
++        },
++    )
++    .await
++    .unwrap();
++    let client = client_on(&server, 16);
++    client.prewarm(16).await;
++    // Every connection has gone cold.
++    sleep(Duration::from_millis(1200)).await;
++    let _tasks = download(&client, &corpus.articles, 16 * 8);
++    sleep(Duration::from_secs(1)).await;
++    for _ in 0..20 {
++        let stats = client.stats().remove(0);
++        let idle: Vec<_> = stats
++            .connections
++            .iter()
++            .filter(|c| c.requests == 0)
++            .map(|c| c.since_byte)
++            .collect();
++        assert!(
++            idle.iter()
++                .any(|age| age.is_some_and(|age| age < Duration::from_millis(500))),
++            "{idle:?}"
++        );
++        sleep(Duration::from_millis(100)).await;
++    }
++}
++
+ #[tokio::test]
+ async fn a_download_leaves_a_viewer_connections_and_takes_them_back() {
+     const CONNECTIONS: usize = 16;
+-- 
+2.56.1
+

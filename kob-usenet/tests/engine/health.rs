@@ -117,8 +117,7 @@ async fn a_quick_check_stats_a_fixed_spread_including_both_ends() {
         let attempts = |w: kob_usenet::vendor::nntp::Workload| {
             stats.workloads[w as usize].attempts.iter().sum::<u64>()
         };
-        assert!(attempts(kob_usenet::vendor::nntp::Workload::Warm) > 0);
-        assert_eq!(attempts(kob_usenet::vendor::nntp::Workload::Health), 0);
+        assert!(attempts(kob_usenet::vendor::nntp::Workload::Stream) > 0);
     }
 }
 

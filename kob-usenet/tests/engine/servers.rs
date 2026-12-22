@@ -91,24 +91,6 @@ async fn a_release_older_than_every_retention_fails_without_requests() {
 }
 
 #[tokio::test]
-async fn a_server_whose_retention_the_post_outlived_is_never_asked() {
-    let fixture = Fixture::season();
-    let short = LoopbackServer::start(fixture.articles()).await.unwrap();
-    let long = LoopbackServer::start(fixture.articles()).await.unwrap();
-    let mut recent = server("short", &short, 0);
-    recent.retention_days = Some(30);
-    let mut deep = server("long", &long, 99);
-    deep.retention_days = Some(4000);
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine(dir.path(), vec![recent, deep]).await;
-
-    let release = import(&engine, &fixture.standard_nzb(), None).await;
-    read_all(&engine, &release, &fixture).await;
-    assert_eq!(short.body_commands(), 0);
-    assert!(long.body_commands() > 0);
-}
-
-#[tokio::test]
 async fn credentials_no_server_could_accept_are_refused_when_providers_are_built() {
     let fixture = Fixture::season();
     let nntp = LoopbackServer::start(fixture.articles()).await.unwrap();

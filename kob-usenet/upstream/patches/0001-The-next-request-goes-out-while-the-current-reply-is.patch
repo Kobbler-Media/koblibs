@@ -1,0 +1,377 @@
+From 4d10a6ee6143e8d9c00bea19c456e1707e9ca51e Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 11:36:21 +1100
+Subject: [PATCH 1/9] The next request goes out while the current reply is
+ being read
+
+---
+ crates/nntp/src/connection.rs      |  20 +++--
+ crates/nntp/src/framing.rs         |   9 +++
+ crates/nntp/src/pool.rs            |  49 ++++++++++++
+ crates/nntp/src/transport.rs       |  39 ++++++++-
+ crates/nntp/tests/send_mid_read.rs | 122 +++++++++++++++++++++++++++++
+ 5 files changed, 230 insertions(+), 9 deletions(-)
+ create mode 100644 crates/nntp/tests/send_mid_read.rs
+
+diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
+index a5d542a9..947a5352 100644
+--- a/crates/nntp/src/connection.rs
++++ b/crates/nntp/src/connection.rs
+@@ -23,11 +23,11 @@ use crate::framing::DECODE_SLACK;
+ pub(crate) use crate::framing::validate_message_id;
+ use crate::framing::{
+     BodyFramer, FrameStep, MAX_LINE_LEN, Refusal, WaitKind, check_reply_id, clean_reply,
+-    greeting_reply, login_reply, parse_status,
++    greeting_reply, login_reply, parse_status, write_command,
+ };
+ use crate::sim::{Instant, TcpStream};
+ use crate::socks::{self, Proxy};
+-use crate::transport::{DrainOutcome, Metered};
++use crate::transport::{DrainOutcome, Metered, Outbox};
+ use crate::{Bandwidth, Credentials, Error, Usage, Workload, resolve, tls};
+ 
+ /// Socket read buffer; large enough that one TLS record batch fits per fill.
+@@ -959,14 +959,22 @@ impl Connection {
+     }
+ 
+     fn queue(&mut self, command: &[u8], message_id: &str) -> Result<(), Error> {
+-        validate_message_id(message_id)?;
+-        self.write_buf.extend_from_slice(command);
+-        self.write_buf.extend_from_slice(message_id.as_bytes());
+-        self.write_buf.extend_from_slice(b">\r\n");
++        write_command(&mut self.write_buf, command, message_id)?;
+         self.pending.push_back(message_id.to_owned());
+         Ok(())
+     }
+ 
++    pub(crate) fn outbox(&self) -> Outbox {
++        Arc::clone(&self.stream.outbox)
++    }
++
++    /// Records a command sent through the [`Outbox`] as awaiting its reply. What the read
++    /// ended too soon to send goes out ahead of anything queued next.
++    pub(crate) fn adopt_late(&mut self, message_id: &str) {
++        self.pending.push_back(message_id.to_owned());
++        self.write_buf.extend_from_slice(&self.stream.take_outbox());
++    }
++
+     /// Reads the reply to the oldest pending STAT request: `Ok` when the article exists.
+     pub async fn read_stat(&mut self) -> Result<(), Error> {
+         let requested = self.take_pending()?;
+diff --git a/crates/nntp/src/framing.rs b/crates/nntp/src/framing.rs
+index 21c4c6dd..11795032 100644
+--- a/crates/nntp/src/framing.rs
++++ b/crates/nntp/src/framing.rs
+@@ -909,6 +909,15 @@ pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// Appends `verb`, such as `BODY <`, and its article to `buf`.
++pub(crate) fn write_command(buf: &mut Vec<u8>, verb: &[u8], message_id: &str) -> Result<(), Error> {
++    validate_message_id(message_id)?;
++    buf.extend_from_slice(verb);
++    buf.extend_from_slice(message_id.as_bytes());
++    buf.extend_from_slice(b">\r\n");
++    Ok(())
++}
++
+ /// A message-id without its angle brackets that we would send.
+ fn is_message_id(id: &[u8]) -> bool {
+     !id.is_empty()
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index b3bba446..e0ce8f69 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -15,6 +15,7 @@ use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
+ use crate::client::{BodySink, HedgeHint};
+ use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
+ use crate::downloads::{self, Demand, Downloads, Lane, Permit};
++use crate::framing::write_command;
+ use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
+ use crate::sim::Instant;
+ use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
+@@ -4664,6 +4665,10 @@ async fn run_loop(mut state: WorkerRun) {
+         let before = state.conn.consumed();
+         let head = diag.then(Instant::now);
+         let mut reply_wait = None;
++        let outbox = state.conn.outbox();
++        // Another owner's request waits for the switch between replies.
++        let sends_late = !diag && state.owner.is_none() && state.config.pipeline_depth > 1;
++        let mut sent_late = None;
+         let (result, cut) = {
+             let (command, tag) = (&request.command, &request.tag);
+             let read = async {
+@@ -4680,6 +4685,24 @@ async fn run_loop(mut state: WorkerRun) {
+                 }
+             };
+             let mut read = pin!(read);
++            // The next request goes out during this read, so its first byte does not wait
++            // for this reply plus a round trip. Only one: a sent command cannot be
++            // recalled, and one still queued is dropped unsent if its reader seeks away.
++            let mut read = poll_fn(|cx| {
++                while sends_late
++                    && sent_late.is_none()
++                    && state.in_flight.is_empty()
++                    && state.parked.is_none()
++                    && let Poll::Ready(Some(next)) = state.rx.poll_recv(cx)
++                {
++                    if next.owner().is_some() {
++                        state.parked = Some(next);
++                    } else {
++                        sent_late = send_late(&outbox, next);
++                    }
++                }
++                read.as_mut().poll(cx)
++            });
+             // A caller that leaves mid-read shortens the wait for a silent provider.
+             // Abandoned diagnostic replies on a detached pool close immediately so they
+             // never hold account slots or bandwidth; on an enabled pool they drain up to
+@@ -4732,6 +4755,10 @@ async fn run_loop(mut state: WorkerRun) {
+                 (None, None) => (read.await, false),
+             }
+         };
++        if let Some(late) = sent_late {
++            state.conn.adopt_late(&late.message_id);
++            state.in_flight.push_back(late);
++        }
+         let drain_cut = state.conn.served();
+         let timing = match request.command {
+             Command::Body => state.conn.timing(),
+@@ -4806,6 +4833,28 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, mut request
+     }
+ }
+ 
++/// Hands `request` to a connection that is inside a read. `None` when its caller has left
++/// or it cannot be sent.
++fn send_late(outbox: &Mutex<Vec<u8>>, request: Request) -> Option<Request> {
++    if request.left() {
++        return None;
++    }
++    let verb: &[u8] = match request.command {
++        Command::Body => b"BODY <",
++        Command::Stat => b"STAT <",
++    };
++    let sent = write_command(
++        &mut outbox.lock().unwrap_or_else(PoisonError::into_inner),
++        verb,
++        &request.message_id,
++    );
++    if let Err(error) = sent {
++        request.answer(Err(error), Duration::ZERO, None, false);
++        return None;
++    }
++    Some(request)
++}
++
+ async fn wait_until_skipped(breaker: &Breaker) {
+     loop {
+         let mut notified = pin!(breaker.notified());
+diff --git a/crates/nntp/src/transport.rs b/crates/nntp/src/transport.rs
+index a1bcd4e2..8af268da 100644
+--- a/crates/nntp/src/transport.rs
++++ b/crates/nntp/src/transport.rs
+@@ -12,8 +12,8 @@
+ 
+ use std::io;
+ use std::pin::Pin;
+-use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
+ use std::task::{Context, Poll};
+ 
+ use infinidysk_core::wait::{Wait, now_ns};
+@@ -252,8 +252,12 @@ pub(crate) struct Metered {
+     /// `None` for production traffic.
+     pub(crate) diag_progress: Option<Arc<AtomicU64>>,
+     pub(crate) diag_base: u64,
++    pub(crate) outbox: Outbox,
+ }
+ 
++/// Commands to send while the connection's task is inside a read.
++pub(crate) type Outbox = Arc<Mutex<Vec<u8>>>;
++
+ impl Metered {
+     pub(crate) fn new(
+         tcp: TcpStream,
+@@ -285,6 +289,7 @@ impl Metered {
+             tls_needs_poll: false,
+             rx_has_unprocessed: false,
+             tls_error: None,
++            outbox: Outbox::default(),
+             usage,
+             unpaid: 0,
+             link,
+@@ -573,12 +578,40 @@ impl Metered {
+         Ok(DrainOutcome::NeedRead)
+     }
+ 
++    pub(crate) fn take_outbox(&self) -> Vec<u8> {
++        std::mem::take(&mut *self.outbox.lock().unwrap_or_else(PoisonError::into_inner))
++    }
++
+     /// Reads more bytes from TCP into `rx_buf`, compacting any leftover partial TLS
+     /// record to the front first so every `recv()` uses the full buffer width. On plain
+     /// TCP, immediately accounts received bytes.
++    ///
++    /// Commands left in the [`Outbox`] go out here, before and during the wait.
+     pub(crate) async fn read_tcp_more(&mut self) -> io::Result<usize> {
+-        self.prepare_rx_space()?;
+-        let n = self.tcp.read(&mut self.rx_buf[self.rx_end..]).await?;
++        let n = loop {
++            let commands = self.take_outbox();
++            if !commands.is_empty() {
++                self.write_all_flushed(&commands).await?;
++            }
++            self.prepare_rx_space()?;
++            let mut buf = ReadBuf::new(&mut self.rx_buf[self.rx_end..]);
++            let (tcp, outbox) = (&mut self.tcp, &self.outbox);
++            let read = std::future::poll_fn(|cx| {
++                if !outbox
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .is_empty()
++                {
++                    return Poll::Ready(None);
++                }
++                Pin::new(&mut *tcp).poll_read(cx, &mut buf).map(Some)
++            })
++            .await;
++            if let Some(read) = read {
++                read?;
++                break buf.filled().len();
++            }
++        };
+         if n == 0 {
+             self.tcp_eof = true;
+             return Ok(0);
+diff --git a/crates/nntp/tests/send_mid_read.rs b/crates/nntp/tests/send_mid_read.rs
+new file mode 100644
+index 00000000..d6074f18
+--- /dev/null
++++ b/crates/nntp/tests/send_mid_read.rs
+@@ -0,0 +1,122 @@
++#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use infinidysk_nntp::{
++    Client, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, TlsMode, Workload,
++};
++use infinidysk_testkit::{Corpus, LoopbackServer};
++use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++use tokio::net::TcpListener;
++use tokio::task::JoinHandle;
++use tokio::time::{sleep, timeout};
++
++const ARTICLE: usize = 16 * 1024;
++
++fn corpus() -> Corpus {
++    Corpus::generate(93, 32, ARTICLE)
++}
++
++fn endpoint(port: u16, tls: TlsMode) -> Endpoint {
++    Endpoint::new("127.0.0.1", port, tls, None, Duration::from_secs(5)).unwrap()
++}
++
++fn provider(endpoint: Endpoint, connections: usize, depth: usize, priority: u32) -> Provider {
++    let config = PoolConfig {
++        max_connections: connections,
++        pipeline_depth: depth,
++        idle_timeout: Duration::from_secs(60),
++        min_connections: 0,
++    };
++    Provider {
++        pool: Pool::new(endpoint, config, Downloads::new(connections * depth)).unwrap(),
++        key: format!("p{priority}"),
++        name: format!("p{priority}"),
++        priority,
++        backbone: None,
++    }
++}
++
++fn read(client: &Arc<Client>, id: &str, workload: Workload) -> JoinHandle<Result<(), Error>> {
++    let (client, id) = (Arc::clone(client), id.to_owned());
++    tokio::spawn(async move { client.body(&id, workload, None).await.map(drop) })
++}
++
++#[tokio::test]
++async fn a_second_command_goes_out_while_the_first_body_is_being_read() {
++    let corpus = corpus();
++    let (first, second) = (corpus.articles[0].clone(), corpus.articles[1].clone());
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let port = listener.local_addr().unwrap().port();
++    let (a, b) = (first.clone(), second.clone());
++    let provider_side = tokio::spawn(async move {
++        let (stream, _) = listener.accept().await.unwrap();
++        let (read, mut write) = stream.into_split();
++        let mut lines = BufReader::new(read).lines();
++        write.write_all(b"200 ready\r\n").await.unwrap();
++        assert!(
++            lines
++                .next_line()
++                .await
++                .unwrap()
++                .unwrap()
++                .contains(&a.message_id)
++        );
++        let (head, tail) = a.wire.split_at(a.wire.len() / 2);
++        let reply = format!("222 0 <{}> body\r\n", a.message_id);
++        write.write_all(reply.as_bytes()).await.unwrap();
++        write.write_all(head).await.unwrap();
++        let next = timeout(Duration::from_secs(1), lines.next_line())
++            .await
++            .expect("the second command waited for the first body to finish")
++            .unwrap()
++            .unwrap();
++        assert!(next.contains(&b.message_id));
++        write.write_all(tail).await.unwrap();
++        let reply = format!("222 0 <{}> body\r\n", b.message_id);
++        write.write_all(reply.as_bytes()).await.unwrap();
++        write.write_all(&b.wire).await.unwrap();
++        let _ = lines.next_line().await;
++    });
++    let client = Arc::new(Client::new([provider(
++        endpoint(port, TlsMode::Plain),
++        1,
++        4,
++        0,
++    )]));
++    let head = read(&client, &first.message_id, Workload::Stream);
++    sleep(Duration::from_millis(60)).await;
++    let behind = client.body(&second.message_id, Workload::Stream, None);
++    let body = timeout(Duration::from_secs(3), behind)
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(body.data.len(), ARTICLE);
++    head.await.unwrap().unwrap();
++    drop(client);
++    provider_side.await.unwrap();
++}
++
++#[tokio::test]
++async fn pipelined_requests_over_tls_stay_in_order_when_written_mid_body() {
++    let corpus = corpus();
++    let server = LoopbackServer::start_tls(corpus.articles.clone())
++        .await
++        .unwrap();
++    let endpoint = endpoint(server.addr().port(), TlsMode::Unverified);
++    let client = Arc::new(Client::new([provider(endpoint, 1, 4, 0)]));
++    let reads: Vec<_> = corpus.articles[..24]
++        .iter()
++        .map(|article| {
++            let (client, id) = (Arc::clone(&client), article.message_id.clone());
++            tokio::spawn(async move {
++                let body = client.body(&id, Workload::Stream, None).await.unwrap();
++                assert_eq!(body.data.len(), ARTICLE);
++            })
++        })
++        .collect();
++    for read in reads {
++        read.await.unwrap();
++    }
++}
+-- 
+2.56.1
+

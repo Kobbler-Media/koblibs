@@ -135,9 +135,12 @@ async fn a_reader_that_stops_without_closing_never_holds_the_queue() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_warm_reader_stays_below_the_queue() {
+async fn a_warm_reader_leaves_the_queue_most_of_the_line() {
     let _serial = serial().await;
-    let watching = Watching::new(|_| {}).await;
+    let watching = Watching::new(|config| {
+        config.read_ahead_bytes = 8 * ARTICLE as u64;
+    })
+    .await;
     watching.rig.start_download(&watching.engine).await;
     let warm = tokio::spawn(read_all(watching.open(Purpose::Warm)));
     tokio::time::sleep(DRAINED).await;

@@ -8,7 +8,7 @@ use crate::post::{ARTICLE, Posted, articles, video};
 use crate::rar::{self, Member};
 
 #[tokio::test]
-async fn warming_an_archive_member_fetches_on_the_warm_workload() {
+async fn warming_an_archive_member_fetches_as_background_work() {
     let film = video(7 * ARTICLE + 99, 71);
     let set = rar::stored(
         &[Member {
@@ -52,6 +52,6 @@ async fn warming_an_archive_member_fetches_on_the_warm_workload() {
         after[w as usize].attempts.iter().sum::<u64>()
             - before[w as usize].attempts.iter().sum::<u64>()
     };
-    assert!(asked(Workload::Warm) > 0);
-    assert_eq!(asked(Workload::Health), 0);
+    assert!(asked(Workload::Health) > 0);
+    assert_eq!(asked(Workload::Stream), 0);
 }

@@ -45,6 +45,7 @@ pub async fn direct(
             None,
             None,
             false,
+            &[],
         )
         .await;
         tried += 1;

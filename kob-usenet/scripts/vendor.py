@@ -74,6 +74,7 @@ for f in ["nzb.rs", "names.rs", "import.rs", *sorted(f"import/{p.name}" for p in
     t = (src_root / "queue/src" / f).read_text()
     if f == "import/tests.rs":
         t = replaced(t, '"{}/../archive/tests/fixtures/{name}"', '"{}/tests/vendor/fixtures/archive/{name}"')
+        t = replaced(t, '"../../../par2/tests/fixtures/', '"../../../../tests/vendor/fixtures/par2/')
     out.write_text(rewrite(t, "queue", CRATE_MAP))
 (q / "mod.rs").write_text("pub mod import;\npub mod names;\npub mod nzb;\n")
 (vendor / "stubs.rs").write_text("#[derive(Clone, Debug, PartialEq, Eq)]\npub struct FirstCheck;\n")
@@ -82,6 +83,9 @@ v = vendor / "vfs"
 v.mkdir()
 v_reader = (src_root / "vfs/src/reader.rs").read_text()
 v_reader = replaced(v_reader, '"reader::tests::win_floor', '"vendor::vfs::reader::tests::win_floor')
+# Disk pins of upstream's library, which is not vendored.
+pins = v_reader.index("/// Articles and revision captured together under the playback read lease.")
+v_reader = v_reader[:pins] + v_reader[v_reader.index("#[cfg(test)]\nmod tests {", pins):]
 (v / "reader.rs").write_text(replaced(rewrite(v_reader, "vfs", CRATE_MAP), "    pub(crate) fn new(", "    pub fn new(", 1))
 (v / "mod.rs").write_text("""pub mod reader;
 

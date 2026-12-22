@@ -10,7 +10,7 @@ use crate::jobs::store::{Plan, Planned};
 use crate::repair::recovery::Par2s;
 use crate::repair::{self, Spool};
 use crate::vendor::core::{FileMeta, NzbFile, Segment, Segments};
-use crate::vendor::nntp::{Body, BodyExpectation};
+use crate::vendor::nntp::Body;
 use crate::vendor::par2::{self, hash_16k};
 use crate::vendor::queue::names::{self, Kind};
 use crate::vendor::queue::nzb::{self, File, Nzb};
@@ -42,12 +42,8 @@ pub async fn raw(fetcher: &Fetcher, nzb: &Nzb, par2: &Par2s) -> Result<Plan, Fai
     let firsts = bodies(
         fetcher,
         data.iter().map(|f| {
-            let expected = BodyExpectation {
-                part: Some(1),
-                total: u32::try_from(f.segments.len()).ok(),
-                ..BodyExpectation::at(Some(0))
-            };
-            (f.segments[0].id.clone(), expected)
+            let parts = u32::try_from(f.segments.len()).ok();
+            (f.segments[0].id.clone(), parts)
         }),
         &described,
     )
@@ -172,13 +168,13 @@ fn claim<'a>(
 
 async fn bodies(
     fetcher: &Fetcher,
-    ids: impl Iterator<Item = (String, BodyExpectation)>,
+    ids: impl Iterator<Item = (String, Option<u32>)>,
     described: &[&par2::File],
 ) -> Result<Vec<Option<Body>>, Failure> {
     let requests: Vec<_> = ids
-        .map(|(id, expected)| {
+        .map(|(id, parts)| {
             let fetcher = fetcher.clone();
-            async move { fetcher.first(&id, expected).await }
+            async move { fetcher.first(&id, parts).await }
         })
         .collect();
     let answers: Vec<_> = stream::iter(requests).buffered(FIRSTS).collect().await;
@@ -330,7 +326,6 @@ mod tests {
             part: Some(1),
             total: Some(total),
             announced: 4,
-            name_crc: None,
         }
     }
 

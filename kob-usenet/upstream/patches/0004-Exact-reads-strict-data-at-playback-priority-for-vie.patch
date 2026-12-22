@@ -1,0 +1,437 @@
+From 5db0d11aece4647088db5e17ede2a81d6ea7c3f3 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 12:50:15 +1100
+Subject: [PATCH 4/9] Exact reads: strict data at playback priority, for
+ viewers and copies made ahead of them
+
+---
+ crates/stream/src/early.rs   |   2 +-
+ crates/stream/src/lib.rs     |  59 +++++++++---
+ crates/stream/tests/exact.rs | 171 +++++++++++++++++++++++++++++++++++
+ crates/vfs/src/reader.rs     |  19 +++-
+ 4 files changed, 237 insertions(+), 14 deletions(-)
+ create mode 100644 crates/stream/tests/exact.rs
+
+diff --git a/crates/stream/src/early.rs b/crates/stream/src/early.rs
+index 2f520f6f..5c809138 100644
+--- a/crates/stream/src/early.rs
++++ b/crates/stream/src/early.rs
+@@ -224,7 +224,7 @@ impl SegmentReader {
+         if self.early.mode == ReadAheadHedge::Off {
+             return;
+         }
+-        if self.strict {
++        if self.analysis() || !self.blocks() {
+             return;
+         }
+         let last = self.early.last.replace(index);
+diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
+index 25ac8fe7..8d082ab7 100644
+--- a/crates/stream/src/lib.rs
++++ b/crates/stream/src/lib.rs
+@@ -541,6 +541,14 @@ enum WindowState {
+     Steady,
+ }
+ 
++/// Who waits for an exact read; see [`SegmentReader::with_exact`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Rank {
++    Playback,
++    /// Copying ahead of a viewer: after what anyone waits for, before background work.
++    Ahead,
++}
++
+ /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
+ /// flight ahead of the read position; a seek inside that window keeps them.
+ pub struct SegmentReader {
+@@ -550,6 +558,8 @@ pub struct SegmentReader {
+     prewarm: bool,
+     /// Background-priority reads that fail instead of filling, padding or cutting.
+     strict: bool,
++    /// Strict reads fetched as playback instead of analysis.
++    rank: Option<Rank>,
+     /// Whether segments wait for decoding to finish and any posted CRC to validate before
+     /// any bytes are served.
+     delivery: ArticleDelivery,
+@@ -624,6 +634,7 @@ impl SegmentReader {
+             prefetch,
+             prewarm: true,
+             strict: false,
++            rank: None,
+             delivery: ArticleDelivery::Streamed,
+             budget: None,
+             cache: None,
+@@ -678,6 +689,24 @@ impl SegmentReader {
+         self
+     }
+ 
++    /// Reads that fail like [`Self::with_strict`] ones but are fetched like playback, with
++    /// its connections, prewarm and hedges.
++    #[must_use]
++    pub const fn with_exact(mut self, rank: Rank) -> Self {
++        self.strict = true;
++        self.rank = Some(rank);
++        self
++    }
++
++    const fn analysis(&self) -> bool {
++        self.strict && self.rank.is_none()
++    }
++
++    /// Whether the segment a caller waits for outranks read-ahead.
++    const fn blocks(&self) -> bool {
++        !matches!(self.rank, Some(Rank::Ahead))
++    }
++
+     /// Waits for each article to finish decoding and validate any posted CRC before
+     /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
+     /// gap handling. Stops any in-flight partial streams while keeping served ranges for
+@@ -795,6 +824,7 @@ impl SegmentReader {
+             report: self.report.clone(),
+             access: self.access.clone(),
+             gaps: self.gaps.clone(),
++            exact: self.strict,
+             omitted: self.layout.omitted.get(&index).copied(),
+             item: self.item.clone(),
+             speculative: false,
+@@ -1024,28 +1054,29 @@ impl SegmentReader {
+         // The segment being read is always fetched, even past the range end.
+         let end = self.end.max(read_index + 1).min(self.layout.segments.len());
+         while self.next < end && self.next - self.head < ahead {
+-            let (client, layout, cache, hole, index, strict) = (
++            let (client, layout, cache, hole, index, strict, analysis) = (
+                 Arc::clone(&self.client),
+                 Arc::clone(&self.layout),
+                 self.cache.clone(),
+                 self.hole(self.next, self.gap_epoch()),
+                 self.next,
+                 self.strict,
++                self.analysis(),
+             );
+             let is_head = index == read_index;
+             let ramping = !self.bounded && !is_head && self.window == WindowState::Ramping;
+             // What tokio-console calls the task: the segment a read waits for now, one ahead
+             // of it, or a segment of a strict read, which checks data instead of playing it.
+-            let name = if strict {
++            let name = if analysis {
+                 "analysis-fetch"
+             } else if is_head {
+                 "playback-fetch"
+             } else {
+                 "prefetch"
+             };
+-            let (mode, demand, blocker) = if strict {
++            let (mode, demand, blocker) = if analysis {
+                 (Mode::Strict, None, None)
+-            } else if is_head {
++            } else if is_head && self.blocks() {
+                 let demand = Demand::read_ahead();
+                 let blocker = demand.block();
+                 (
+@@ -1140,7 +1171,7 @@ impl SegmentReader {
+                         watch: self.watch.clone(),
+                     }
+                 });
+-            let wait = (!strict || self.watch.is_some()).then(|| Arc::new(Wait::default()));
++            let wait = (!analysis || self.watch.is_some()).then(|| Arc::new(Wait::default()));
+             let probe = self.probe(index, wait.clone(), false);
+             probe.step(Step::Queued);
+             // Bodies stream in once armed below, so a segment is readable before it
+@@ -1295,7 +1326,7 @@ impl SegmentReader {
+         armed: bool,
+         previous: Option<Partial>,
+     ) -> (Option<Progress>, Option<Partial>) {
+-        if self.strict {
++        if self.analysis() {
+             return (None, None);
+         }
+         if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
+@@ -1339,7 +1370,7 @@ impl SegmentReader {
+             ..hole
+         };
+         let demand = Demand::read_ahead();
+-        let blocker = demand.block();
++        let blocker = self.blocks().then(|| demand.block());
+         let task = infinidysk_nntp::spawn_named("playback-fetch", {
+             let demand = demand.clone();
+             async move {
+@@ -1386,7 +1417,7 @@ impl SegmentReader {
+             partial,
+             urgent: None,
+             demand: Some(demand),
+-            blocker: Some(blocker),
++            blocker,
+             wait,
+         });
+         cx.waker().wake_by_ref();
+@@ -1401,6 +1432,7 @@ impl SegmentReader {
+         }
+         let racing = self.early_target() == Some(self.head);
+         let now = Instant::now();
++        let blocks = self.blocks();
+         let head = self
+             .pending
+             .front_mut()
+@@ -1408,7 +1440,8 @@ impl SegmentReader {
+         if let Some(urgent) = head.urgent.take() {
+             urgent.notify_one();
+         }
+-        if head.blocker.is_none()
++        if blocks
++            && head.blocker.is_none()
+             && let Some(demand) = &head.demand
+             && !head.task.is_finished()
+         {
+@@ -1522,7 +1555,7 @@ impl SegmentReader {
+                 }
+             }
+         }
+-        if self.strict || self.hedge.is_some() || racing {
++        if self.analysis() || self.hedge.is_some() || racing {
+             return Poll::Pending;
+         }
+         // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
+@@ -1712,7 +1745,7 @@ impl SegmentReader {
+             .expect("poll_head completed the queued head");
+         self.head += 1;
+         if let Err(error) = &result
+-            && !self.strict
++            && !self.analysis()
+             && is_transient(error)
+         {
+             // No later completion can expose a trickle at the range end. Retry a
+@@ -2146,6 +2179,8 @@ struct Hole {
+     report: Option<Report>,
+     access: Option<Access>,
+     gaps: Option<Arc<Gaps>>,
++    /// Fail instead of filling, padding or cutting.
++    exact: bool,
+     omitted: Option<Omitted>,
+     item: Option<Arc<str>>,
+     /// A hedge racing a live fetch: a copy posted somewhere else fails the hedge instead
+@@ -2174,7 +2209,7 @@ async fn fetch(
+     hole: &Hole,
+     mode: Mode,
+ ) -> io::Result<(Bytes, bool, bool)> {
+-    let strict = matches!(mode, Mode::Strict);
++    let strict = hole.exact;
+     let priority = match mode {
+         Mode::Strict => Priority::Background(Workload::Health),
+         Mode::Stream { demand, ramping } => Priority::Stream { demand, ramping },
+diff --git a/crates/stream/tests/exact.rs b/crates/stream/tests/exact.rs
+new file mode 100644
+index 00000000..22f114d2
+--- /dev/null
++++ b/crates/stream/tests/exact.rs
+@@ -0,0 +1,171 @@
++#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
++
++//! Exact reads fail on a damaged file like analysis reads, but are fetched like playback.
++
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use infinidysk_nntp::{
++    Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode, Workload,
++};
++use infinidysk_stream::{Layout, Rank, Segment, SegmentReader};
++use infinidysk_testkit::{Corpus, LoopbackServer};
++use tokio::io::AsyncReadExt;
++
++const SIZE: usize = 64 * 1024;
++/// Far above every limit under test, so waiting it out shows as a failure.
++const TIMEOUT: Duration = Duration::from_secs(15);
++
++fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
++    let endpoint = Endpoint::new(
++        "127.0.0.1",
++        server.addr().port(),
++        TlsMode::Plain,
++        None,
++        TIMEOUT,
++    )
++    .unwrap();
++    let config = PoolConfig {
++        max_connections: connections,
++        pipeline_depth: 1,
++        idle_timeout: Duration::from_secs(30),
++        min_connections: 0,
++    };
++    Arc::new(Client::new([Provider {
++        pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
++        key: "main".into(),
++        name: String::new(),
++        priority: 0,
++        backbone: None,
++    }]))
++}
++
++fn reader(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
++    streaming(client, corpus, rank).with_whole_articles()
++}
++
++fn streaming(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
++    let size = u32::try_from(SIZE).unwrap();
++    let segments = corpus
++        .articles
++        .iter()
++        .enumerate()
++        .map(|(i, article)| Segment {
++            message_id: article.message_id.clone(),
++            size: SIZE as u64,
++            expect: Some(Expect::exact((i * SIZE) as u64, size)),
++            trusted: true,
++        })
++        .collect();
++    SegmentReader::new(Arc::clone(client), Arc::new(Layout::new(segments)), 6).with_exact(rank)
++}
++
++#[tokio::test]
++async fn a_missing_article_fails_the_read_after_the_bytes_before_it() {
++    let corpus = Corpus::generate(1025, 3, SIZE);
++    let server = LoopbackServer::start(corpus.articles[..2].to_vec())
++        .await
++        .unwrap();
++    for rank in [Rank::Playback, Rank::Ahead] {
++        let mut read = Vec::new();
++        let mut reader = reader(&client(&server, 4), &corpus, rank);
++        assert!(reader.read_to_end(&mut read).await.is_err(), "{rank:?}");
++        assert_eq!(read, corpus.data[..2 * SIZE], "{rank:?}");
++    }
++}
++
++#[tokio::test]
++async fn exact_reads_are_playback_and_race_a_silent_connection() {
++    let corpus = Corpus::generate(1025, 6, SIZE);
++    for rank in [Rank::Playback, Rank::Ahead] {
++        let server = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        server.stall_article(&corpus.articles[1].message_id, 1, TIMEOUT);
++        let client = client(&server, 8);
++        let started = Instant::now();
++        let mut all = Vec::new();
++        reader(&client, &corpus, rank)
++            .read_to_end(&mut all)
++            .await
++            .unwrap();
++        assert_eq!(all, corpus.data, "{rank:?}");
++        assert!(started.elapsed() < TIMEOUT / 3, "{rank:?}");
++        let stats = &client.stats()[0];
++        assert_eq!(stats.workloads[Workload::Health as usize].bytes, 0);
++        assert!(stats.workloads[Workload::Stream as usize].bytes >= corpus.data.len() as u64);
++    }
++}
++
++#[tokio::test]
++async fn playback_goes_before_a_read_ahead_of_it() {
++    let corpus = Corpus::generate(1025, 12, SIZE);
++    let server = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    let client = client(&server, 1);
++    let (_, held) = server.hold_article(&corpus.articles[0].message_id);
++    let ahead = tokio::spawn({
++        let mut reader = reader(&client, &corpus, Rank::Ahead);
++        async move {
++            reader
++                .read_to_end(&mut Vec::new())
++                .await
++                .map(|_| Instant::now())
++        }
++    });
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    let playing = tokio::spawn({
++        let id = corpus.articles[11].message_id.clone();
++        let client = Arc::clone(&client);
++        async move {
++            client.body(&id, Workload::Stream, None).await.unwrap();
++            Instant::now()
++        }
++    });
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    drop(held);
++    let (played, cached) = (playing.await.unwrap(), ahead.await.unwrap().unwrap());
++    assert!(played < cached);
++}
++
++#[tokio::test]
++async fn an_exact_read_streams_an_article_unless_it_must_be_whole() {
++    let corpus = Corpus::generate(1025, 1, SIZE);
++    for whole in [false, true] {
++        let server = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        let (_, held) = server.hold_trailer(&corpus.articles[0].message_id);
++        let mut reader = streaming(&client(&server, 1), &corpus, Rank::Playback);
++        if whole {
++            reader = reader.with_whole_articles();
++        }
++        let mut head = vec![0; 1000];
++        let early =
++            tokio::time::timeout(Duration::from_millis(300), reader.read_exact(&mut head)).await;
++        assert_eq!(early.is_err(), whole);
++        drop(held);
++        let mut rest = Vec::new();
++        reader.read_to_end(&mut rest).await.unwrap();
++        assert!(corpus.data.ends_with(&rest));
++    }
++}
++
++#[tokio::test]
++async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
++    let corpus = Corpus::generate(1025, 2, SIZE);
++    let mut articles = corpus.articles.clone();
++    let wire = &mut articles[0].wire;
++    let trailer = wire.windows(6).rposition(|w| w == b"pcrc32").unwrap() + 7;
++    wire[trailer] = if wire[trailer] == b'0' { b'1' } else { b'0' };
++    let server = LoopbackServer::start(articles).await.unwrap();
++    let (_, held) = server.hold_trailer(&corpus.articles[0].message_id);
++    let mut reader = streaming(&client(&server, 1), &corpus, Rank::Playback);
++    let mut head = vec![0; 1000];
++    reader.read_exact(&mut head).await.unwrap();
++    drop(held);
++    let mut rest = Vec::new();
++    assert!(reader.read_to_end(&mut rest).await.is_err());
++    assert!(rest.len() < SIZE);
++}
+diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
+index 7a79074f..e8690f4a 100644
+--- a/crates/vfs/src/reader.rs
++++ b/crates/vfs/src/reader.rs
+@@ -13,7 +13,7 @@ use infinidysk_core::wait::Watch;
+ use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segments, repair::Omitted};
+ use infinidysk_nntp::{Client, Expect};
+ use infinidysk_stream::{
+-    Access, Budget, Cache, Filler, Gaps, Layout, Report, Segment, SegmentReader,
++    Access, Budget, Cache, Filler, Gaps, Layout, Rank, Report, Segment, SegmentReader,
+ };
+ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+ 
+@@ -305,6 +305,23 @@ impl Reader {
+         }
+     }
+ 
++    /// [`Self::into_strict`], but fetched as playback of the given rank.
++    #[must_use]
++    pub(crate) fn with_exact(self, rank: Rank) -> Self {
++        match self {
++            Self::Memory(_) | Self::Live(_) => self,
++            Self::Segments(r) => Self::Segments(r.with_exact(rank)),
++            Self::Parts(mut r) => {
++                r.inner = r.inner.with_exact(rank);
++                Self::Parts(r)
++            }
++            Self::Crypt(mut r) => {
++                r.inner.inner = r.inner.inner.with_exact(rank);
++                Self::Crypt(r)
++            }
++        }
++    }
++
+     /// Waits for each article to finish decoding and validate any posted CRC before serving
+     /// any bytes.
+     #[must_use]
+-- 
+2.56.1
+

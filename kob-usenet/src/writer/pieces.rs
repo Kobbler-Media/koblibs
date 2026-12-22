@@ -1,14 +1,13 @@
 use std::ops::Range;
 
 use crate::vendor::core::{FileMeta, Segments};
-use crate::vendor::nntp::BodyExpectation;
+use crate::vendor::nntp::Expect;
 
 #[derive(Clone, Debug)]
 pub struct Piece {
     pub id: String,
     pub volume_offset: u64,
     pub size: u32,
-    pub part: Option<u32>,
     pub total: Option<u32>,
     pub trusted: bool,
     pub src: Range<usize>,
@@ -16,17 +15,11 @@ pub struct Piece {
 }
 
 impl Piece {
-    pub fn expectation(&self) -> BodyExpectation {
-        if !self.trusted {
-            return BodyExpectation::NONE;
-        }
-        BodyExpectation {
-            part: self.part,
-            total: self.total,
-            offset: Some(self.volume_offset),
-            decoded_len: Some(u64::from(self.size)),
-            ..BodyExpectation::NONE
-        }
+    pub fn expectation(&self) -> Option<Expect> {
+        let expect = self
+            .trusted
+            .then(|| Expect::exact(self.volume_offset, self.size))?;
+        Some(self.total.map_or(expect, |total| expect.of_parts(total)))
     }
 
     pub fn fits(&self, offset: u64, len: usize) -> bool {
@@ -62,7 +55,7 @@ fn span(segments: &Segments, start: u64, data: Range<u64>, dest: u64, whole: boo
     let mut pieces = Vec::new();
     let mut at = start;
     let total = u32::try_from(segments.items.len()).ok().filter(|_| whole);
-    for (segment, part) in segments.items.iter().zip(1..) {
+    for segment in &segments.items {
         let end = at + u64::from(segment.size);
         let (from, to) = (at.max(data.start), end.min(data.end));
         if from < to {
@@ -70,7 +63,6 @@ fn span(segments: &Segments, start: u64, data: Range<u64>, dest: u64, whole: boo
                 id: segment.id.clone(),
                 volume_offset: at,
                 size: segment.size,
-                part: total.map(|_| part),
                 total,
                 trusted: segments.sizes_trusted,
                 src: usize::try_from(from - at).unwrap_or(usize::MAX)

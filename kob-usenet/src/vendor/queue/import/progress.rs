@@ -2,8 +2,10 @@
 //! snapshot the queue shows.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::vendor::core::trace::SlotTracker;
 
 /// Time left is not guessed before this share is done and this much time has passed.
 const ETA_MIN_PERCENT: u8 = 3;
@@ -54,10 +56,11 @@ impl Step {
 #[derive(Debug)]
 pub struct Progress {
     started: Instant,
+    waiting_for_check: AtomicBool,
     answered: AtomicU64,
     pub(super) issued: AtomicU64,
-    /// Global download slots this attempt's requests hold right now.
-    pub(super) held: Arc<AtomicUsize>,
+    /// Download slots held and admission waits in flight, per provider id.
+    pub(super) held: Arc<SlotTracker>,
     expected: AtomicU64,
     step: AtomicU8,
     /// Highest percent reported, so the shown value never goes back.
@@ -68,6 +71,7 @@ impl Default for Progress {
     fn default() -> Self {
         Self {
             started: Instant::now(),
+            waiting_for_check: AtomicBool::new(false),
             answered: AtomicU64::new(0),
             issued: AtomicU64::new(0),
             held: Arc::default(),
@@ -88,16 +92,47 @@ pub struct Snapshot {
     pub eta: Option<Duration>,
 }
 
+/// At most one slot acquisition is pending per import.
+struct CheckWait<'a>(&'a AtomicBool);
+
+impl Drop for CheckWait<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Progress {
+    pub(super) fn wait_for_check(&self) -> impl Drop + '_ {
+        self.waiting_for_check.store(true, Ordering::Release);
+        CheckWait(&self.waiting_for_check)
+    }
+
+    /// A refill wait must not mask a stalled probe, including a local repair read.
+    pub(crate) fn only_waiting_for_check(&self) -> bool {
+        self.waiting_for_check.load(Ordering::Acquire)
+            && self.issued.load(Ordering::Relaxed) == self.answered()
+    }
+
     /// Provider requests answered so far.
     pub fn answered(&self) -> u64 {
         self.answered.load(Ordering::Relaxed)
     }
 
-    /// Global download slots held by requests in flight; a request still waiting for a
-    /// slot holds none.
+    /// Download slots held by requests in flight across every provider; a request still
+    /// waiting for a slot holds none.
     pub fn held(&self) -> usize {
-        self.held.load(Ordering::Relaxed)
+        self.held.total_held()
+    }
+
+    /// Download slots held across `providers` on either their per-pool admission
+    /// (`shared == false`) or their shared download budget (`shared == true`).
+    pub fn held_on(&self, providers: &[u16], shared: bool) -> usize {
+        self.held.held_on(providers, shared)
+    }
+
+    /// Provider ids where this attempt is currently waiting for admission or holding slots.
+    pub fn active_providers(&self) -> Vec<u16> {
+        self.held.active_providers()
     }
 
     pub(super) fn request(&self) {

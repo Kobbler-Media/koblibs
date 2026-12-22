@@ -86,7 +86,7 @@ async fn execute(
     let mut nested = 0;
     let (nzb, mut plan, par2) = loop {
         let nzb = stored_nzb(shared, spec)?;
-        let fetcher = fetcher(shared, &nzb);
+        let fetcher = Fetcher::new(&shared.client);
         let par2 = if phase == Phase::Downloading {
             shared.set_state(&spec.id, |s| s.state = JobState::Downloading);
             Par2s::discover(&fetcher, &nzb)
@@ -130,7 +130,7 @@ async fn execute(
         break (nzb, plan, par2);
     };
     let passwords = passwords(spec, &nzb);
-    let fetcher = fetcher(shared, &nzb);
+    let fetcher = Fetcher::new(&shared.client);
     let job = Job {
         shared,
         spec,
@@ -213,13 +213,6 @@ fn passwords(spec: &StoredSpec, nzb: &Nzb) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     all.retain(|p| seen.insert(p.clone()));
     all
-}
-
-fn fetcher(shared: &Shared, nzb: &Nzb) -> Fetcher {
-    Fetcher::new(
-        &shared.client,
-        nzb.files.iter().filter_map(|f| f.date).max(),
-    )
 }
 
 async fn go_raw(job: &Job<'_>) -> Result<Plan, Failure> {

@@ -1,21 +1,34 @@
 use std::io::{self, SeekFrom};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
+use crate::Purpose;
+use crate::distrust::Distrust;
+use crate::release::ReleaseKey;
+use crate::stages::StreamWaits;
+use crate::vendor::core::trace::Trace;
 use crate::vendor::vfs::Reader;
 
 pub struct OutputReader {
-    inner: Reader,
-    len: u64,
+    pub(crate) inner: Reader,
+    pub(crate) len: u64,
+    pub(crate) key: ReleaseKey,
+    pub(crate) purpose: Purpose,
+    pub(crate) trace: Arc<Trace>,
+    pub(crate) waits: Arc<StreamWaits>,
+    pub(crate) distrust: Arc<Distrust>,
+}
+
+impl Drop for OutputReader {
+    fn drop(&mut self) {
+        self.waits.record(self.purpose, &self.trace);
+    }
 }
 
 impl OutputReader {
-    pub(crate) const fn new(inner: Reader, len: u64) -> Self {
-        Self { inner, len }
-    }
-
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.len
@@ -37,7 +50,12 @@ impl AsyncRead for OutputReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        let read = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(read, Poll::Ready(Err(_))) {
+            this.distrust.add(&this.key);
+        }
+        read
     }
 }
 

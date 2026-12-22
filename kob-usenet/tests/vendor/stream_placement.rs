@@ -38,6 +38,7 @@ fn id(index: usize) -> String {
 /// posted bytes `data` are read.
 fn layout(sizes: &[u32], trusted: bool, data: std::ops::Range<u64>) -> Arc<Layout> {
     let segments = Segments {
+        total: None,
         items: sizes
             .iter()
             .enumerate()
@@ -61,7 +62,6 @@ fn layout(sizes: &[u32], trusted: bool, data: std::ops::Range<u64>) -> Arc<Layou
                 size: u64::from(s.size),
                 expect,
                 trusted,
-                expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
             })
             .collect(),
     ))
@@ -327,7 +327,6 @@ async fn a_reader_joining_a_fetch_takes_its_body_only_if_it_fits() {
         size: 1000,
         expect: None,
         trusted: false,
-        expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
     }]));
     let (arrived, release) = wrong.hold_article(&id(0));
     let leader = tokio::spawn({
@@ -424,7 +423,6 @@ async fn a_cached_copy_with_the_expected_decoded_length_is_reused() {
         size: 1000,
         expect: None,
         trusted: false,
-        expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
     }]));
     assert_eq!(read_cached(&client, &loose, &cache).await, [0xAB; 1000]);
     assert_eq!(b.body_commands(), 0);
@@ -440,7 +438,6 @@ async fn a_cached_copy_with_the_expected_decoded_length_is_reused() {
 fn kept(offset: u64, data: bytes::Bytes) -> kob_usenet::vendor::nntp::Body {
     kob_usenet::vendor::nntp::Body {
         announced: data.len() as u64,
-        name_crc: None,
         data,
         offset,
         file_size: 0,
@@ -499,7 +496,6 @@ async fn a_repair_that_misses_an_untrusted_guess_plays_when_no_provider_has_the_
                     part: Some(1),
                     total: Some(9),
                     announced: 900,
-                    name_crc: None,
                 }))
             }) as _
         })
@@ -530,7 +526,6 @@ async fn a_reader_with_another_expectation_is_not_failed_by_a_shared_fetch() {
             size: SIZE as u64,
             expect: Some(Expect::exact(offset, 1000)),
             trusted: true,
-            expected: kob_usenet::vendor::nntp::BodyExpectation::NONE,
         }]))
     };
     let read = |layout: Arc<Layout>| {

@@ -1,0 +1,162 @@
+From a48c2525c5fa18076b5b6b70222dfd806e8b488b Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Tue, 22 Dec 2026 12:51:45 +1100
+Subject: [PATCH 6/9] An endpoint can prefer or require IPv4 or IPv6
+
+---
+ crates/nntp/src/connection.rs | 92 ++++++++++++++++++++++++++++++++++-
+ crates/nntp/src/lib.rs        |  4 +-
+ 2 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
+index edcd7d4a..e23941a0 100644
+--- a/crates/nntp/src/connection.rs
++++ b/crates/nntp/src/connection.rs
+@@ -541,9 +541,40 @@ pub struct Endpoint {
+     timeout: Duration,
+     usage: Option<Arc<Usage>>,
+     bandwidth: Option<Arc<Bandwidth>>,
++    family: Family,
+     pub(crate) route: ProviderRoute,
+ }
+ 
++/// Which resolved addresses a connect tries, and in what order.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum Family {
++    /// In the resolver's order.
++    #[default]
++    Any,
++    /// IPv4 first, then IPv6.
++    PreferV4,
++    /// IPv6 first, then IPv4.
++    PreferV6,
++    V4Only,
++    V6Only,
++}
++
++impl Family {
++    /// `addrs` filtered and ordered for this family; the resolver's order is kept
++    /// within each family.
++    #[must_use]
++    pub fn order(self, mut addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
++        match self {
++            Self::Any => {}
++            Self::PreferV4 => addrs.sort_by_key(std::net::SocketAddr::is_ipv6),
++            Self::PreferV6 => addrs.sort_by_key(std::net::SocketAddr::is_ipv4),
++            Self::V4Only => addrs.retain(std::net::SocketAddr::is_ipv4),
++            Self::V6Only => addrs.retain(std::net::SocketAddr::is_ipv6),
++        }
++        addrs
++    }
++}
++
+ /// The route used to dial providers. Clones share its lifetime across provider edits.
+ #[derive(Clone, Debug, Default)]
+ pub struct ProviderRoute {
+@@ -630,6 +661,13 @@ impl Endpoint {
+         self
+     }
+ 
++    /// Which of the provider's addresses to connect to. A proxy resolves the name itself.
++    #[must_use]
++    pub const fn with_family(mut self, family: Family) -> Self {
++        self.family = family;
++        self
++    }
++
+     /// Holds reads on connections from this endpoint to `bandwidth`'s limit.
+     #[must_use]
+     pub fn with_bandwidth(mut self, bandwidth: Arc<Bandwidth>) -> Self {
+@@ -669,6 +707,7 @@ impl Endpoint {
+             timeout,
+             usage: None,
+             bandwidth: None,
++            family: Family::Any,
+             route: ProviderRoute::default(),
+         })
+     }
+@@ -918,7 +957,10 @@ impl Connection {
+             (endpoint.host.as_str(), endpoint.port, &resolve::PROVIDERS),
+             |proxy| (proxy.host(), proxy.port(), &resolve::PROXIES),
+         );
+-        let addrs = lookups.resolve(hop, hop_port, resolve::system).await?;
++        let mut addrs = lookups.resolve(hop, hop_port, resolve::system).await?;
++        if endpoint.proxy().is_none() {
++            addrs = endpoint.family.order(addrs);
++        }
+         let resolved = Instant::now();
+         *stage = Stage::Tcp;
+         let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
+@@ -1730,6 +1772,54 @@ mod tests {
+         assert_eq!(tcp.peer_addr().unwrap(), good);
+     }
+ 
++    #[test]
++    fn address_families_order_or_filter_the_resolved_addresses() {
++        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
++        let resolved = vec![addr("[::1]:119"), addr("10.0.0.1:119"), addr("[::2]:119")];
++        let order = |family: Family| family.order(resolved.clone());
++        assert_eq!(order(Family::Any), resolved);
++        assert_eq!(
++            order(Family::PreferV4),
++            [addr("10.0.0.1:119"), addr("[::1]:119"), addr("[::2]:119")]
++        );
++        assert_eq!(
++            order(Family::PreferV6),
++            [addr("[::1]:119"), addr("[::2]:119"), addr("10.0.0.1:119")]
++        );
++        assert_eq!(order(Family::V4Only), [addr("10.0.0.1:119")]);
++        assert_eq!(
++            order(Family::V6Only),
++            [addr("[::1]:119"), addr("[::2]:119")]
++        );
++    }
++
++    #[tokio::test]
++    async fn a_required_family_without_an_address_fails_the_connect() {
++        let server = LoopbackServer::start(Vec::new()).await.unwrap();
++        let endpoint = |family| {
++            Endpoint::new(
++                "127.0.0.1",
++                server.addr().port(),
++                TlsMode::Plain,
++                None,
++                Duration::from_secs(5),
++            )
++            .unwrap()
++            .with_family(family)
++        };
++        for family in [Family::Any, Family::PreferV6, Family::V4Only] {
++            assert!(
++                Connection::connect(&endpoint(family)).await.is_ok(),
++                "{family:?}"
++            );
++        }
++        assert!(
++            Connection::connect(&endpoint(Family::V6Only))
++                .await
++                .is_err()
++        );
++    }
++
+     #[tokio::test]
+     async fn login_preserves_bandwidth_debt_until_the_limiter_is_attached() {
+         let server = LoopbackServer::start(Vec::new()).await.unwrap();
+diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
+index 166d642d..f074e91f 100644
+--- a/crates/nntp/src/lib.rs
++++ b/crates/nntp/src/lib.rs
+@@ -41,8 +41,8 @@ pub use client::{
+     SETUP_ATTEMPT_MAX_BYTES, Sibling,
+ };
+ pub use connection::{
+-    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Silence, Streamed,
+-    Timing, TlsMode,
++    Connection, ConnectionStats, Endpoint, Family, Phase, Progress, ProviderRoute, Silence,
++    Streamed, Timing, TlsMode,
+ };
+ pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
+ pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
+-- 
+2.56.1
+

@@ -63,10 +63,8 @@ impl Film {
         reader
     }
 
-    fn hold(&self, provider: usize, after: usize) -> tokio::sync::oneshot::Sender<()> {
-        self.rig.servers[provider]
-            .hold_article_after(self.post.id(TARGET), after)
-            .1
+    fn hold(&self) -> tokio::sync::oneshot::Sender<()> {
+        self.rig.servers[0].hold_trailer(self.post.id(TARGET)).1
     }
 
     fn truth(&self, at: usize, len: usize) -> &[u8] {
@@ -144,70 +142,36 @@ fn flipped(wire: &[u8], at: usize) -> Vec<u8> {
 #[tokio::test]
 async fn a_large_article_reaches_playback_before_it_is_whole() {
     let film = Film::new(BIG, |post| vec![post.articles.clone()]).await;
-    let wire = film.post.articles[TARGET].wire.len();
-    let release = film.hold(0, wire / 2);
-    let mut reader = film.open(Purpose::Play, film.start()).await;
+    let release = film.hold();
+    let at = film.start() + BIG / 2 + 12_345;
+    let mut reader = film.open(Purpose::Play, at).await;
 
     let mut head = vec![0; HEAD];
     timeout(PROMPT, reader.read_exact(&mut head))
         .await
-        .expect("the first bytes arrive while the rest of the article is held")
+        .expect("the first bytes arrive while the end of the article is held")
         .unwrap();
-    assert!(head == film.truth(film.start(), HEAD));
+    assert!(head == film.truth(at, HEAD));
 
     release.send(()).unwrap();
-    let mut rest = vec![0; film.end() - film.start() - HEAD];
+    let mut rest = vec![0; film.end() - at - HEAD];
     timeout(PROMPT, reader.read_exact(&mut rest))
         .await
         .unwrap()
         .unwrap();
-    assert!(rest == film.truth(film.start() + HEAD, rest.len()));
+    assert!(rest == film.truth(at + HEAD, rest.len()));
 }
 
 #[tokio::test]
-async fn a_seek_into_a_large_article_starts_at_the_offset() {
-    let film = Film::new(BIG, |post| vec![post.articles.clone()]).await;
-    let wire = film.post.articles[TARGET].wire.len();
-    let _release = film.hold(0, wire * 3 / 4);
-    let at = film.start() + BIG / 2 + 12_345;
-    let mut reader = film.open(Purpose::Play, at).await;
-
-    let mut head = vec![0; 64 * 1024];
-    timeout(PROMPT, reader.read_exact(&mut head))
-        .await
-        .expect("bytes past the offset arrive before the article is whole")
-        .unwrap();
-    assert!(head == film.truth(at, head.len()));
-}
-
-#[tokio::test]
-async fn a_small_article_reaches_playback_only_once_verified() {
-    let film = Film::new(SMALL, |post| vec![post.articles.clone()]).await;
-    let wire = film.post.articles[TARGET].wire.len();
-    let release = film.hold(0, wire / 2);
-    let mut reader = film.open(Purpose::Play, film.start()).await;
-
-    let mut head = vec![0; 1024];
-    assert!(
-        timeout(QUIET, reader.read_exact(&mut head)).await.is_err(),
-        "nothing is served while the article is incomplete"
-    );
-    release.send(()).unwrap();
-    timeout(PROMPT, reader.read_exact(&mut head))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(head == film.truth(film.start(), head.len()));
-}
-
-#[tokio::test]
-async fn cache_and_warming_reads_never_see_an_unverified_article() {
-    for purpose in [Purpose::Cache, Purpose::Warm] {
-        let film = Film::new(BIG, |post| vec![post.articles.clone()]).await;
-        let wire = film.post.articles[TARGET].wire.len();
-        let release = film.hold(0, wire / 2);
+async fn only_playback_of_large_articles_sees_an_unverified_one() {
+    for (article, purpose) in [
+        (SMALL, Purpose::Play),
+        (BIG, Purpose::Cache),
+        (BIG, Purpose::Warm),
+    ] {
+        let film = Film::new(article, |post| vec![post.articles.clone()]).await;
+        let release = film.hold();
         let mut reader = film.open(purpose, film.start()).await;
-
         let mut head = vec![0; 1024];
         assert!(
             timeout(QUIET, reader.read_exact(&mut head)).await.is_err(),
@@ -223,92 +187,57 @@ async fn cache_and_warming_reads_never_see_an_unverified_article() {
 }
 
 #[tokio::test]
-async fn an_article_that_fails_its_crc_after_streaming_never_reaches_the_cache() {
-    let film = Film::new(BIG, |post| {
-        let wire = &post.articles[TARGET].wire;
-        vec![with_target(post, flipped(wire, wire.len() * 3 / 4))]
-    })
-    .await;
-    let wire = film.post.articles[TARGET].wire.len();
-    let release = film.hold(0, wire / 2);
-    let mut reader = film.open(Purpose::Play, film.start()).await;
+async fn a_streamed_copy_that_proves_corrupt_ends_in_an_error_and_the_re_request_is_verified() {
+    for backup in [true, false] {
+        let film = Film::new(BIG, |post| {
+            let wire = &post.articles[TARGET].wire;
+            let damaged = with_target(post, flipped(wire, wire.len() * 3 / 4));
+            if backup {
+                vec![damaged, post.articles.clone()]
+            } else {
+                vec![damaged]
+            }
+        })
+        .await;
+        let release = film.hold();
+        let mut reader = film.open(Purpose::Play, film.start()).await;
 
-    let mut got = Vec::new();
-    let early = timeout(QUIET, read_until_error(&mut reader, &mut got)).await;
-    assert!(early.is_err(), "the read waits on the held article");
-    assert!(got.len() >= HEAD, "playback streamed {} bytes", got.len());
-    release.send(()).unwrap();
-    let ended = timeout(PROMPT, read_until_error(&mut reader, &mut got))
-        .await
-        .unwrap();
-    assert!(ended.is_err(), "the read ends in an error");
-    assert!(got.len() < BIG, "the article's last byte waits for its CRC");
-    drop(reader);
-    missed(&film.rig.engine, "p0").await;
+        let mut got = Vec::new();
+        let early = timeout(QUIET, read_until_error(&mut reader, &mut got)).await;
+        assert!(early.is_err(), "the read waits on the held article");
+        assert!(got.len() >= HEAD, "playback streamed {} bytes", got.len());
+        assert!(got.len() < BIG, "the article's last byte waits for its CRC");
+        release.send(()).unwrap();
+        let ended = timeout(PROMPT, read_until_error(&mut reader, &mut got))
+            .await
+            .unwrap();
+        assert!(ended.is_err(), "the read ends in an error, not a clean end");
+        drop(reader);
+        missed(&film.rig.engine, "p0").await;
 
-    for purpose in [Purpose::Cache, Purpose::Play] {
-        let mut reader = film.open(purpose, film.start()).await;
-        let read = timeout(PROMPT, reader.read(&mut [0; 1])).await.unwrap();
-        assert!(
-            read.is_err(),
-            "{purpose:?} finds no copy of the failed article"
-        );
+        if backup {
+            film.served_whole(film.start() + got.len()).await;
+            film.served_whole(film.start()).await;
+            continue;
+        }
+        for purpose in [Purpose::Cache, Purpose::Play] {
+            let mut reader = film.open(purpose, film.start()).await;
+            let read = timeout(PROMPT, reader.read(&mut [0; 1])).await.unwrap();
+            assert!(read.is_err(), "{purpose:?} finds no intact copy");
+        }
     }
-}
-
-#[tokio::test]
-async fn a_crc_failure_ends_playback_in_an_error_and_the_re_request_is_verified() {
-    let film = Film::new(BIG, |post| {
-        let wire = &post.articles[TARGET].wire;
-        vec![
-            with_target(post, flipped(wire, wire.len() * 3 / 4)),
-            post.articles.clone(),
-        ]
-    })
-    .await;
-    let wire = film.post.articles[TARGET].wire.len();
-    let release = film.hold(0, wire / 2);
-    let mut reader = film.open(Purpose::Play, film.start()).await;
-
-    let mut got = Vec::new();
-    let early = timeout(QUIET, read_until_error(&mut reader, &mut got)).await;
-    assert!(early.is_err(), "the read waits on the held article");
-    assert!(got.len() >= HEAD, "playback streamed {} bytes", got.len());
-    assert!(got[..HEAD] == *film.truth(film.start(), HEAD));
-    release.send(()).unwrap();
-    let ended = timeout(PROMPT, read_until_error(&mut reader, &mut got))
-        .await
-        .unwrap();
-    assert!(ended.is_err(), "the read ends in an error, not a clean end");
-    drop(reader);
-    missed(&film.rig.engine, "p0").await;
-
-    film.served_whole(film.start() + got.len()).await;
-    film.served_whole(film.start()).await;
 }
 
 #[tokio::test]
 async fn a_wrong_header_serves_nothing_and_fails_over() {
     type Wrong = fn(Header<'_>) -> Header<'_>;
-    let cases: [(&str, Wrong); 5] = [
-        ("part number", |h| Header {
-            part: h.part + 2,
-            ..h
-        }),
+    let cases: [(&str, Wrong); 2] = [
         ("offsets", |h| Header {
             range: (h.range.0 + 128, h.range.1 + 128),
             ..h
         }),
         ("end offset", |h| Header {
             range: (h.range.0, h.range.1 - 128),
-            ..h
-        }),
-        ("file size", |h| Header {
-            size: h.size + 1,
-            ..h
-        }),
-        ("file name", |h| Header {
-            name: "Other.2026.mkv",
             ..h
         }),
     ];
@@ -331,83 +260,5 @@ async fn a_wrong_header_serves_nothing_and_fails_over() {
             "{case}: only the next provider's bytes are served"
         );
         assert!(corrupt(&film.rig.engine, "p0") > 0, "{case}: a miss on p0");
-    }
-}
-
-#[tokio::test]
-async fn a_structural_fault_mid_article_ends_playback_at_once_and_the_re_request_is_verified() {
-    type Fault = fn(&mut Vec<u8>, usize) -> usize;
-    let cases: [(&str, Fault); 6] = [
-        ("raw NUL", |w, at| {
-            let (start, _) = line_after(w, at);
-            w[start + 10] = 0;
-            start + 200
-        }),
-        ("bare CR", |w, at| {
-            let (start, _) = line_after(w, at);
-            w[start + 10] = b'\r';
-            start + 200
-        }),
-        ("short line", |w, at| {
-            let (_, end) = line_after(w, at);
-            let cut = if w[end - 6] == b'=' { 6 } else { 5 };
-            w.drain(end - cut..end);
-            end + 200
-        }),
-        ("long line", |w, at| {
-            let (_, end) = line_after(w, at);
-            w.splice(end..end, *b"aaaaa");
-            end + 200
-        }),
-        ("early =yend", |w, at| {
-            let (start, _) = line_after(w, at);
-            w.splice(start..start, *b"=yend size=1 part=2 pcrc32=00000000\r\n");
-            start + 200
-        }),
-        ("data past the part's end", |w, _| {
-            let end = w.windows(7).rposition(|s| s == b"\r\n=yend").unwrap();
-            let extra = [&b"\r\n"[..], &[b'a'; 128], b"\r\n", &[b'a'; 128]].concat();
-            w.splice(end..end, extra);
-            end + 400
-        }),
-    ];
-    for (case, fault) in cases {
-        let mut hold = 0;
-        let film = Film::new(BIG, |post| {
-            let mut wire = post.articles[TARGET].wire.clone();
-            let at = wire.len() * 3 / 4;
-            hold = fault(&mut wire, at);
-            vec![with_target(post, wire), post.articles.clone()]
-        })
-        .await;
-        let wire = film.post.articles[TARGET].wire.len();
-        let first = film.hold(0, wire / 2);
-        let release = film.hold(0, hold);
-        let mut reader = film.open(Purpose::Play, film.start()).await;
-
-        let mut got = vec![0; HEAD];
-        timeout(PROMPT, reader.read_exact(&mut got))
-            .await
-            .unwrap_or_else(|_| panic!("{case}: the head streams"))
-            .unwrap();
-        first.send(()).unwrap();
-        let ended = timeout(PROMPT, read_until_error(&mut reader, &mut got))
-            .await
-            .unwrap_or_else(|_| panic!("{case}: the read stops while the rest is held"));
-        assert!(ended.is_err(), "{case}: the read ends in an error");
-        assert!(
-            got.len() >= HEAD,
-            "{case}: {} bytes streamed first",
-            got.len()
-        );
-        assert!(
-            got == film.truth(film.start(), got.len()),
-            "{case}: nothing from the faulty part was served"
-        );
-        drop(reader);
-        release.send(()).unwrap();
-        missed(&film.rig.engine, "p0").await;
-
-        film.served_whole(film.start() + got.len()).await;
     }
 }

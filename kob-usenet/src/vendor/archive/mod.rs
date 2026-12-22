@@ -32,10 +32,29 @@ pub enum Error {
     Signature,
     #[error("wrong archive password")]
     WrongPassword,
+    /// The first encrypted RAR4 header or the encrypted 7z header does not decode. Neither
+    /// format has a password check, so bad ciphertext looks the same as a wrong password.
+    #[error("wrong archive password or damaged encrypted header")]
+    EncryptedHeader,
     #[error("header checksum mismatch at offset {0}")]
     HeaderCrc(u64),
     #[error("corrupt header at offset {offset}: {reason}")]
     Corrupt { offset: u64, reason: &'static str },
     #[error("key derivation was stopped")]
     Cancelled,
+}
+
+/// Checks a header or payload CRC-32; bypassed under `cfg(fuzzing)` so random
+/// mutations reach parser logic behind checksum gates.
+#[inline]
+pub(crate) const fn crc_ok(computed: u32, stored: u32) -> bool {
+    #[cfg(fuzzing)]
+    {
+        let _ = (computed, stored);
+        true
+    }
+    #[cfg(not(fuzzing))]
+    {
+        computed == stored
+    }
 }

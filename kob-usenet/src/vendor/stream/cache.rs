@@ -7,26 +7,30 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::RandomState;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use crate::vendor::core::trace::{Event, Probe, Step, Tier};
 use crate::vendor::core::wait::Wait;
-use crate::vendor::nntp::{Body, BodyExpectation, Client, Error, Expect, Progress, Workload};
+use crate::vendor::nntp::{
+    Body, Client, Demand, Error, Expect, FollowGuard, HedgeHint, Progress, Workload,
+};
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, Either, FutureExt, Shared, WeakShared, ready, select};
+use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
-use tokio::sync::oneshot;
 
-use crate::vendor::stream::disk::{Disk, DiskStats, Posted};
+use crate::vendor::stream::disk::{
+    Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted,
+};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
 
-type Served = Result<Bytes, Arc<Error>>;
+/// Body bytes and whether this call fetched them directly from a provider (not memory,
+/// disk or a joined flight).
+type Served = Result<(Bytes, bool), Arc<Error>>;
 type Fetched = Result<Entry, Arc<Error>>;
 /// A body, and whether it came from the disk tier.
 type Landed = Result<(Entry, bool), Arc<Error>>;
@@ -85,6 +89,9 @@ pub struct Cache {
     disk: RwLock<Option<Arc<Disk>>>,
     /// The directory and reason the configured disk tier did not start.
     disk_failure: Mutex<Option<(PathBuf, String)>>,
+    /// A failed startup open must keep eviction gated even if a settings
+    /// apply reopens the directory before the pin worker retries.
+    retry_restore: AtomicBool,
     inflight: Mutex<Inflight>,
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
@@ -94,24 +101,69 @@ pub struct Cache {
     bytes_served: AtomicU64,
 }
 
+/// Permit and flight priority for a body fetch.
+#[derive(Clone, Debug)]
+pub(crate) enum Priority {
+    Stream { demand: Demand, ramping: bool },
+    Background(Workload),
+}
+
+impl Priority {
+    pub(crate) const fn workload(&self) -> Workload {
+        match self {
+            Self::Stream { .. } => Workload::Stream,
+            Self::Background(workload) => *workload,
+        }
+    }
+
+    const fn demand(&self) -> Option<&Demand> {
+        match self {
+            Self::Stream { demand, .. } => Some(demand),
+            Self::Background(_) => None,
+        }
+    }
+
+    pub(crate) async fn provider_body(
+        &self,
+        client: &Client,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        match self {
+            Self::Stream { demand, ramping } => {
+                client
+                    .provider_stream_body_ramping(
+                        message_id, probe, progress, expect, demand, *ramping,
+                    )
+                    .await
+            }
+            Self::Background(workload) => {
+                client
+                    .provider_body_with(message_id, *workload, probe, progress, expect)
+                    .await
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inflight {
     generation: u64,
     /// Weak, so a fetch every reader abandoned is dropped (and its request cancelled).
-    flights: HashMap<Arc<str>, WeakFlight>,
+    flights: HashMap<Arc<str>, FlightEntry>,
 }
 
-struct WeakFlight {
+/// A flight's generation, future, leader wait, leader demand, starting workload and the
+/// expectation it fetches with.
+struct FlightEntry {
     generation: u64,
-    flight: WeakShared<BoxFuture<'static, Landed>>,
+    future: WeakShared<BoxFuture<'static, Landed>>,
     leader: Option<Arc<Wait>>,
-    /// The workload that started it.
+    demand: Option<Demand>,
     workload: Workload,
-    /// The expectation it fetches with.
     expect: Option<Expect>,
-    /// Hands a background flight the playback flight replacing it, so a request it has
-    /// not sent yet is dropped and it waits for that one instead.
-    replaced: Option<oneshot::Sender<Flight>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,12 +207,105 @@ pub struct CacheStats {
 }
 
 impl Cache {
+    pub async fn reserve_pin(
+        &self,
+        articles: &[PinArticle],
+        mode: PinMode,
+    ) -> Result<PinLease, PinError> {
+        let Some(disk) = self.disk() else {
+            return Err(if self.retrying_restore() {
+                PinError::Unavailable
+            } else {
+                PinError::Disabled
+            });
+        };
+        disk.reserve(articles, mode).await
+    }
+
+    #[must_use]
+    pub fn retrying_restore(&self) -> bool {
+        self.retry_restore.load(Ordering::Acquire)
+    }
+
+    pub fn finish_restoring_pins(&self) {
+        self.retry_restore.store(false, Ordering::Release);
+        if let Some(disk) = self.disk() {
+            disk.restoring.store(false, Ordering::Release);
+        }
+    }
+
+    #[must_use]
+    pub fn damage_epoch(&self) -> u64 {
+        self.disk().map_or(0, |d| d.damage.load(Ordering::Acquire))
+    }
+
+    /// Foreground readers never wait for a pin. A pin may reuse an existing
+    /// flight or memory hit but must still wait for the disk acknowledgment.
+    pub async fn fill_pin(&self, client: &Client, article: &PinArticle) -> Result<(), PinError> {
+        let disk = self.disk().ok_or(PinError::Disabled)?;
+        if disk.verify(article).await? {
+            return Ok(());
+        }
+        let fits = |entry: &Entry| entry.fits(Some(article.expect));
+        let mut local = self.memory.get(&article.id).filter(fits);
+        if local.is_none() {
+            let flight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .flights
+                .get(&article.id)
+                .and_then(|f| f.future.upgrade());
+            if let Some(flight) = flight
+                && let Ok((entry, _)) = flight.await
+                && fits(&entry)
+            {
+                local = Some(entry);
+            }
+        }
+        let entry = if let Some(entry) = local {
+            entry
+        } else {
+            let body = client
+                .provider_body_with(
+                    &article.id,
+                    Workload::Health,
+                    None,
+                    None,
+                    Some(article.expect),
+                )
+                .await
+                .map_err(|e| {
+                    if matches!(e, Error::NotFound) || e.is_bad_copy() {
+                        PinError::Missing
+                    } else {
+                        PinError::Provider
+                    }
+                })?;
+            Entry::new(&body)
+        };
+        disk.write_pin(article, entry.posted, entry.data).await
+    }
+}
+
+impl Cache {
     pub fn new(memory_enabled: bool, memory_bytes: u64) -> Self {
-        let options = OptionsBuilder::new()
-            .shards(4)
-            .estimated_items_capacity(
-                usize::try_from(memory_bytes / TYPICAL_SEGMENT).unwrap_or(usize::MAX) + 16,
-            )
+        let items = usize::try_from(memory_bytes / TYPICAL_SEGMENT)
+            .unwrap_or(usize::MAX)
+            .saturating_add(16);
+        let mut options = OptionsBuilder::new();
+        // quick_cache reduces the shard count below 32 estimated items per
+        // shard. Keep the old hot target then. The hot budget per
+        // shard also caps article size, and resizing keeps the shard count.
+        if items.div_ceil(4) < 32 {
+            options.shards(4);
+        } else {
+            // A scan can fill the hot list with one-off reads. Leave half
+            // for recent imports and halve the shards to preserve admission.
+            options.shards(2).hot_allocation(0.5);
+        }
+        let options = options
+            .estimated_items_capacity(items)
             .weight_capacity(memory_bytes)
             .build()
             .expect("both required options are set");
@@ -177,6 +322,7 @@ impl Cache {
             pause: Mutex::default(),
             disk: RwLock::default(),
             disk_failure: Mutex::default(),
+            retry_restore: AtomicBool::new(false),
             inflight: Mutex::default(),
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -191,6 +337,12 @@ impl Cache {
     /// in memory. A new disk directory starts empty; one that cannot be written leaves
     /// the disk tier off with a warning.
     pub async fn configure(&self, config: &CacheConfig) {
+        self.configure_for_start(config, self.retrying_restore())
+            .await;
+    }
+
+    /// Keep startup eviction behind the restoration of persisted reservations.
+    pub async fn configure_for_start(&self, config: &CacheConfig, restoring: bool) {
         self.set_memory(config.memory_enabled, config.memory_bytes);
         let current = self.disk();
         let mut failure = None;
@@ -201,7 +353,14 @@ impl Cache {
                 Some(disk)
             }
             (Some(want), current) => {
-                match Disk::open(want.dir.clone(), want.max_bytes, want.max_age.as_secs()).await {
+                match Disk::open_for_cache(
+                    want.dir.clone(),
+                    want.max_bytes,
+                    want.max_age.as_secs(),
+                    restoring,
+                )
+                .await
+                {
                     Ok(disk) => {
                         // A symlinked or relative path reopens the same instance.
                         if current.is_some_and(|current| !Arc::ptr_eq(&current, &disk)) {
@@ -214,11 +373,14 @@ impl Cache {
                         Some(disk)
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            dir = %want.dir.display(),
-                            reason = %error,
-                            "disk cache disabled: directory is not writable"
-                        );
+                        if !self.retrying_restore() {
+                            tracing::warn!(
+                                dir = %want.dir.display(),
+                                reason = %error,
+                                "disk cache disabled: directory is not writable"
+                            );
+                        }
+                        self.retry_restore.store(restoring, Ordering::Release);
                         failure = Some((want.dir.clone(), error.to_string()));
                         None
                     }
@@ -246,6 +408,13 @@ impl Cache {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// After the benchmark's readers stop, check for detached timestamp updates.
+    #[cfg(feature = "bench")]
+    pub fn disk_touches_pending(&self) -> bool {
+        self.disk()
+            .is_some_and(|disk| Arc::strong_count(&disk.touches) > 1)
     }
 
     /// Keeps a decoded body for later readers, unless one is held: a body no layout
@@ -337,15 +506,23 @@ impl Cache {
         }
     }
 
+    /// Side-effect-free check for whether a fitting copy sits in the memory tier right now.
+    pub(crate) fn has_memory_hit(&self, message_id: &str, expect: Option<Expect>) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+            && self
+                .memory
+                .peek(message_id)
+                .is_some_and(|entry| entry.fits(expect))
+    }
+
     /// The article's body from memory, another reader's fetch in flight, or providers.
     /// Only a fetch this call starts sends to `progress`.
     pub(crate) async fn body(
         self: &Arc<Self>,
         client: &Arc<Client>,
         message_id: &str,
-        workload: Workload,
+        priority: &Priority,
         expect: Option<Expect>,
-        expected: BodyExpectation,
         probe: Option<&Probe>,
         progress: Option<Progress>,
     ) -> Served {
@@ -357,64 +534,68 @@ impl Cache {
         if let Some(entry) = cached {
             if entry.fits(expect) {
                 self.served(&self.memory_hits, &entry.data, Tier::Memory, probe);
-                return Ok(entry.data);
+                return Ok((entry.data, false));
             }
             self.bypass(message_id, &entry, expect, Tier::Memory);
         }
         let (flight, joined) = self.flight(
             client,
             message_id,
-            workload,
+            priority,
             expect,
-            expected,
             probe,
             progress.clone(),
         );
         let landed = flight.await;
-        let Some(Joined { expect: theirs }) = joined else {
+        let Some(Joined {
+            expect: theirs,
+            follow,
+        }) = joined
+        else {
             let (entry, from_disk) = landed?;
             if from_disk {
                 self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
             }
-            return Ok(entry.data);
+            return Ok((entry.data, !from_disk));
         };
+        drop(follow);
         // Another reader's fetch checked its own layout, not this one.
         match landed {
             Ok((entry, _)) if entry.fits(expect) => {
                 self.served(&self.joined, &entry.data, Tier::Shared, probe);
-                Ok(entry.data)
+                Ok((entry.data, false))
             }
             Ok((entry, _)) => {
                 self.bypass(message_id, &entry, expect, Tier::Shared);
+                leave(probe);
                 let fetched = self
                     .direct(
                         client,
                         message_id,
-                        workload,
+                        priority,
                         expect,
-                        expected,
                         probe,
                         progress.as_ref(),
                     )
                     .await;
-                fetched.map(|entry| entry.data)
+                fetched.map(|entry| (entry.data, true))
             }
             // A fetch with another expectation may have rejected a copy that fits this
             // one, as misplaced or behind a provider that failed after it. Only a miss
             // everywhere holds for every expectation.
             Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
+                leave(probe);
                 let fetched = self
                     .direct(
                         client,
                         message_id,
-                        workload,
+                        priority,
                         expect,
-                        expected,
                         probe,
                         progress.as_ref(),
                     )
                     .await;
-                fetched.map(|entry| entry.data)
+                fetched.map(|entry| (entry.data, true))
             }
             Err(error) => Err(error),
         }
@@ -425,18 +606,23 @@ impl Cache {
         &self,
         client: &Client,
         message_id: &str,
-        workload: Workload,
+        priority: &Priority,
         expect: Option<Expect>,
-        expected: BodyExpectation,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
     ) -> Fetched {
         self.provided(message_id, expect, false, async {
-            client
-                .provider_body_expecting(message_id, workload, probe, progress, expect, expected)
+            priority
+                .provider_body(client, message_id, probe, progress, expect)
                 .await
         })
         .await
+    }
+
+    /// Keep only an accepted early winner, without replacing the shared flight.
+    pub(super) fn early_winner(&self, message_id: &str, body: &Body, checked: bool) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.keep(message_id, &Entry::new(body), checked, false);
     }
 
     /// Races a slow fetch from providers outside any shared flight, keeping the result.
@@ -445,17 +631,17 @@ impl Cache {
         client: &Client,
         message_id: &str,
         expect: Option<Expect>,
-        expected: BodyExpectation,
         probe: Option<&Probe>,
+        hint: HedgeHint,
     ) -> Served {
         let fetched = self
             .provided(message_id, expect, false, async {
                 client
-                    .provider_hedge(message_id, probe, expect, expected)
+                    .provider_hedge_with(message_id, probe, None, expect, hint)
                     .await
             })
             .await;
-        fetched.map(|entry| entry.data)
+        fetched.map(|entry| (entry.data, true))
     }
 
     /// The body `request` gets from providers, kept for later readers.
@@ -491,59 +677,49 @@ impl Cache {
         self: &Arc<Self>,
         client: &Arc<Client>,
         message_id: &str,
-        workload: Workload,
+        priority: &Priority,
         expect: Option<Expect>,
-        expected: BodyExpectation,
         probe: Option<&Probe>,
         progress: Option<Progress>,
     ) -> (Flight, Option<Joined>) {
+        let workload = priority.workload();
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((generation, flight, leader, theirs)) = inflight
+        if let Some((generation, flight, leader, leader_demand, theirs)) = inflight
             .flights
             .get(message_id)
-            .filter(|current| {
-                workload != Workload::Stream
-                    || current.workload == Workload::Stream
-                    || current.leader.as_ref().is_some_and(|wait| !wait.withdraw())
-            })
-            .and_then(|current| {
+            .filter(|entry| workload != Workload::Stream || entry.workload == Workload::Stream)
+            .and_then(|entry| {
                 Some((
-                    current.generation,
-                    current.flight.upgrade()?,
-                    current.leader.clone(),
-                    current.expect,
+                    entry.generation,
+                    entry.future.upgrade()?,
+                    entry.leader.clone(),
+                    entry.demand.clone(),
+                    entry.expect,
                 ))
             })
         {
             drop(inflight);
+            let follow = match (priority.demand(), leader_demand) {
+                (Some(demand), Some(leader_demand)) => Some(demand.follow(&leader_demand)),
+                _ => None,
+            };
             if let Some(probe) = probe {
                 probe.step(Step::Joined { flight: generation });
                 if let (Some(wait), Some(leader)) = (&probe.wait, leader) {
                     wait.follow(leader);
                 }
             }
-            return (flight, Some(Joined { expect: theirs }));
-        }
-        // A fetch inserts before it leaves the map, so one that landed since the caller's
-        // memory check is found here.
-        if self.enabled.load(Ordering::Relaxed)
-            && let Some(entry) = self.memory.get(message_id)
-            && entry.fits(expect)
-        {
             return (
-                ready(Ok((entry, false))).boxed().shared(),
-                Some(Joined { expect }),
+                flight,
+                Some(Joined {
+                    expect: theirs,
+                    follow,
+                }),
             );
         }
         inflight.generation += 1;
         let generation = inflight.generation;
-        // Every traced flight gets a wait, so playback can tell whether a background
-        // leader's request has left the queue.
-        let probe = probe.cloned().map(|mut probe| {
-            probe.wait.get_or_insert_with(Arc::default);
-            probe
-        });
-        let leader = probe.as_ref().and_then(|p| p.wait.clone());
+        let leader = probe.and_then(|p| p.wait.clone());
         if let Some(wait) = &leader {
             wait.lead(generation);
         }
@@ -552,10 +728,12 @@ impl Cache {
             key: message_id.into(),
             generation,
         };
-        let (cache, client) = (Arc::clone(self), Arc::clone(client));
-        let own = leader.clone();
-        let withdrawn = move || own.as_ref().is_some_and(|wait| wait.withdrawn());
-        let (replaced, replacement) = oneshot::channel::<Flight>();
+        let (cache, client, probe, owned_priority) = (
+            Arc::clone(self),
+            Arc::clone(client),
+            probe.cloned(),
+            priority.clone(),
+        );
         let flight = async move {
             let mut passed_over = false;
             if let Some(disk) = cache.disk()
@@ -570,58 +748,55 @@ impl Cache {
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
                 passed_over = true;
             }
-            let direct = cache.provided(&landing.key, expect, passed_over, async {
-                client
-                    .provider_body_expecting(
-                        &landing.key,
-                        workload,
-                        probe.as_ref(),
-                        progress.as_ref(),
-                        expect,
-                        expected,
-                    )
-                    .await
-            });
-            // Polled first, so a woken flight that was replaced never sends its request.
-            let body = match select(replacement, pin!(direct)).await {
-                Either::Left((Ok(playback), _)) => return playback.await,
-                Either::Left((Err(_), direct)) => direct.await,
-                // Withdrawn just before the replacement was handed over.
-                Either::Right((Err(_), replacement)) if withdrawn() => match replacement.await {
-                    Ok(playback) => return playback.await,
-                    Err(_) => Err(Arc::new(Error::Unavailable)),
-                },
-                Either::Right((body, _)) => body,
-            };
+            let body = cache
+                .provided(&landing.key, expect, passed_over, async {
+                    owned_priority
+                        .provider_body(
+                            &client,
+                            &landing.key,
+                            probe.as_ref(),
+                            progress.as_ref(),
+                            expect,
+                        )
+                        .await
+                })
+                .await;
             drop(landing);
             Ok((body?, false))
         }
         .boxed()
         .shared();
         if let Some(weak) = flight.downgrade() {
-            let previous = inflight.flights.insert(
+            inflight.flights.insert(
                 message_id.into(),
-                WeakFlight {
+                FlightEntry {
                     generation,
-                    flight: weak,
+                    future: weak,
                     leader,
+                    demand: priority.demand().cloned(),
                     workload,
                     expect,
-                    replaced: (workload != Workload::Stream).then_some(replaced),
                 },
             );
-            if let Some(tx) = previous.and_then(|p| p.replaced) {
-                let _ = tx.send(flight.clone());
-            }
         }
         drop(inflight);
         (flight, None)
     }
 }
 
-/// A fetch another reader had already started, and the expectation it fetches with.
+/// A fetch another reader had already started, the expectation it fetches with, and
+/// the follow guard that releases our blocking claim on it when this wait ends.
 struct Joined {
     expect: Option<Expect>,
+    follow: Option<FollowGuard>,
+}
+
+/// A reader that joined a flight and now fetches on its own waits on its own fetch, so
+/// its hedging sees that fetch's stage instead of the finished leader's.
+fn leave(probe: Option<&Probe>) {
+    if let Some(wait) = probe.and_then(|probe| probe.wait.as_ref()) {
+        wait.leave();
+    }
 }
 
 /// Removes its flight from the in-flight map when the fetch ends or every reader
@@ -644,7 +819,7 @@ impl Drop for Landing {
         if inflight
             .flights
             .get(&self.key)
-            .is_some_and(|current| current.generation == self.generation)
+            .is_some_and(|entry| entry.generation == self.generation)
         {
             inflight.flights.remove(&self.key);
         }
@@ -663,47 +838,47 @@ mod tests {
 
     use super::*;
 
-    fn entry(data: &'static [u8]) -> Entry {
+    fn entry(data: Bytes) -> Entry {
         Entry {
-            data: Bytes::from_static(data),
             posted: Posted {
                 offset: 0,
                 announced: data.len() as u64,
             },
+            data,
         }
     }
 
     #[test]
-    fn a_body_landing_after_the_memory_check_is_not_fetched_again() {
-        let client = Arc::new(Client::new([]));
-        let cache = Arc::new(Cache::new(true, 1 << 20));
-        cache.remember("landed@test", entry(b"body"), false);
-        for workload in [Workload::Stream, Workload::Cache, Workload::Queue] {
-            let (flight, joined) = cache.flight(
-                &client,
-                "landed@test",
-                workload,
-                Some(Expect::at(0)),
-                BodyExpectation::NONE,
-                None,
-                None,
+    fn small_caches_still_admit_large_articles_after_resize() {
+        // The shard count is fixed at creation, even when the budget shrinks.
+        for (initial_mb, article_mb) in [(64, 6), (16, 12)] {
+            let cache = Cache::new(true, initial_mb * 1_000_000);
+            if initial_mb > 16 {
+                cache.set_memory(true, 16_000_000);
+            }
+            let body = entry(vec![0; article_mb * 1_000_000].into());
+            cache.remember("large", body, false);
+            assert!(
+                cache.has_memory_hit("large", None),
+                "initial {initial_mb} MB"
             );
-            assert!(joined.is_some(), "{workload:?}");
-            let (entry, from_disk) = flight.now_or_never().unwrap().unwrap();
-            assert_eq!((&entry.data[..], from_disk), (&b"body"[..], false));
         }
-        assert_eq!(cache.stats().misses, 0);
-        // A copy placed elsewhere in the file is not what this caller asked for.
-        let (_, joined) = cache.flight(
-            &client,
-            "landed@test",
-            Workload::Stream,
-            Some(Expect::at(4)),
-            BodyExpectation::NONE,
-            None,
-            None,
-        );
-        assert!(joined.is_none());
+    }
+
+    #[test]
+    fn a_scan_leaves_room_for_the_next_import() {
+        let cache = Cache::new(true, 128_000_000);
+        let body = entry(vec![0; 1_000_000].into());
+        for i in 0..512 {
+            cache.remember(&format!("scan-{i}"), body.clone(), true);
+        }
+        // Even if they all land in the same shard, the recent articles must fit.
+        for i in 0..32 {
+            cache.remember(&format!("import-{i}"), body.clone(), false);
+        }
+        for i in 0..32 {
+            assert!(cache.has_memory_hit(&format!("import-{i}"), None));
+        }
     }
 
     #[test]
@@ -711,81 +886,29 @@ mod tests {
         for background in [Workload::Health, Workload::Queue] {
             let client = Arc::new(Client::new([]));
             let cache = Arc::new(Cache::new(true, 1 << 20));
-            let flight = |workload| {
-                cache.flight(
-                    &client,
-                    "priority@test",
-                    workload,
-                    None,
-                    BodyExpectation::NONE,
-                    None,
-                    None,
-                )
+            let flight = |priority: &Priority| {
+                cache.flight(&client, "priority@test", priority, None, None, None)
             };
-            let (original, joined) = flight(background);
+            let bg = Priority::Background(background);
+            let stream = Priority::Stream {
+                demand: Demand::read_ahead(),
+                ramping: false,
+            };
+            let (original, joined) = flight(&bg);
             assert!(joined.is_none());
-            let (follower, joined) = flight(background);
+            let (follower, joined) = flight(&bg);
             assert!(joined.is_some(), "background readers still share");
-            let (playback, joined) = flight(Workload::Stream);
+            let (playback, joined) = flight(&stream);
             assert!(joined.is_none(), "playback replaces the background flight");
             drop((original, follower));
             assert!(
-                flight(Workload::Stream).1.is_some(),
+                flight(&stream).1.is_some(),
                 "old cleanup preserves playback"
             );
-            assert!(
-                flight(background).1.is_some(),
-                "background can join playback"
-            );
+            assert!(flight(&bg).1.is_some(), "background can join playback");
             drop(playback);
             assert!(cache.inflight.lock().unwrap().flights.is_empty());
         }
-    }
-
-    #[test]
-    fn playback_joins_a_background_flight_only_once_its_request_is_sent() {
-        let client = Arc::new(Client::new([]));
-        let cache = Arc::new(Cache::new(true, 1 << 20));
-        let probe = Probe {
-            trace: None,
-            wait: None,
-            watch: None,
-            segment: 0,
-            hedge: false,
-            size: 0,
-            held: None,
-            reader: 0,
-        };
-        let flight = |workload| {
-            cache.flight(
-                &client,
-                "wire@test",
-                workload,
-                None,
-                BodyExpectation::NONE,
-                Some(&probe),
-                None,
-            )
-        };
-        let leader = || {
-            cache.inflight.lock().unwrap().flights["wire@test"]
-                .leader
-                .clone()
-                .expect("a traced flight has a wait")
-        };
-        let (warm, _) = flight(Workload::Warm);
-        let queued = leader();
-        let (replacement, joined) = flight(Workload::Stream);
-        assert!(joined.is_none(), "a queued background request is replaced");
-        assert!(!queued.send(), "and may no longer be sent");
-        drop((warm, replacement));
-
-        let (warm, _) = flight(Workload::Warm);
-        assert!(leader().send());
-        let (_shared, joined) = flight(Workload::Stream);
-        assert!(joined.is_some(), "a sent background request is joined");
-        assert!(leader().send(), "a retry may still be sent");
-        drop(warm);
     }
 
     #[test]
@@ -799,7 +922,7 @@ mod tests {
         });
         let inserting = std::thread::spawn({
             let cache = Arc::clone(&cache);
-            move || cache.remember("<old@test>", entry(b"old"), false)
+            move || cache.remember("<old@test>", entry("old".into()), false)
         });
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -815,7 +938,7 @@ mod tests {
 
         cache.set_memory(true, 1 << 20);
         assert!(cache.memory.get("<old@test>").is_none());
-        cache.remember("<new@test>", entry(b"new"), false);
+        cache.remember("<new@test>", entry("new".into()), false);
         assert!(cache.memory.get("<new@test>").is_some());
     }
 

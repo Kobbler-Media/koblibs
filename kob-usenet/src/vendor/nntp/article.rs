@@ -1,9 +1,137 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 
+use crate::vendor::nntp::Workload;
+
 /// Upper bound on one decoded article; real articles are around 1 MiB.
 pub const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
+/// Shrink a finished decode buffer before handoff whenever unused capacity reaches this
+/// threshold (16x larger than `DECODE_SLACK`, so normal articles never reallocate), ensuring
+/// mis-announced or dynamically grown buffers do not pin megabytes of slack in readers,
+/// memory cache, or disk write-behind queues.
+const SHRINK_SLACK_BYTES: usize = 64 * 1024;
+
+/// Decode buffers of stream and queue requests.
+static DECODING_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Decode buffers of routine health checks, kept apart so they do not count as
+/// foreground work.
+static DECODING_HEALTH_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Backing heap bytes currently held by in-flight yEnc decode buffers before completion.
+#[must_use]
+pub fn decoding_article_bytes() -> u64 {
+    DECODING_ARTICLE_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(DECODING_HEALTH_ARTICLE_BYTES.load(Ordering::Relaxed))
+}
+
+/// [`decoding_article_bytes`] without routine health check requests.
+#[must_use]
+pub fn decoding_foreground_article_bytes() -> u64 {
+    DECODING_ARTICLE_BYTES.load(Ordering::Relaxed)
+}
+
+const fn decoding_counter(workload: Workload) -> &'static AtomicU64 {
+    match workload {
+        Workload::Health => &DECODING_HEALTH_ARTICLE_BYTES,
+        Workload::Stream | Workload::Queue => &DECODING_ARTICLE_BYTES,
+    }
+}
+
+/// In-flight decode buffer whose heap capacity is tracked in `decoding` until dropped or
+/// handed off as a standard `Vec`-backed [`Bytes`] via [`Self::take_bytes`].
+///
+/// Handing off a plain `Vec`-backed [`Bytes`] (instead of `Bytes::from_owner`) preserves
+/// [`Bytes::is_unique`] and [`Bytes::try_into_mut`], which archive import trimming relies on.
+pub(crate) struct DecodingBuffer {
+    data: Vec<u8>,
+    tracked: u64,
+    decoding: &'static AtomicU64,
+}
+
+impl Default for DecodingBuffer {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            tracked: 0,
+            decoding: &DECODING_ARTICLE_BYTES,
+        }
+    }
+}
+
+impl DecodingBuffer {
+    pub(crate) fn with_capacity(capacity: usize, workload: Workload) -> Self {
+        Self::with_counter(capacity, decoding_counter(workload))
+    }
+
+    fn with_counter(capacity: usize, decoding: &'static AtomicU64) -> Self {
+        let mut buf = Self {
+            data: Vec::with_capacity(capacity),
+            tracked: 0,
+            decoding,
+        };
+        buf.sync();
+        buf
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Runs `f` on the backing `Vec`, keeping the counter synchronized even on unwind.
+    pub(crate) fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        struct SyncOnDrop<'a>(&'a mut DecodingBuffer);
+        impl Drop for SyncOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.sync();
+            }
+        }
+        let guard = SyncOnDrop(self);
+        f(&mut guard.0.data)
+    }
+
+    /// Releases the in-flight count and returns the backing buffer as a standard [`Bytes`].
+    ///
+    /// Shrinks over-allocated buffers with at least [`SHRINK_SLACK_BYTES`] of unused capacity
+    /// so short or mis-announced bodies do not pin excess backing heap in readers, memory
+    /// cache, or disk write-behind queues.
+    pub(crate) fn take_bytes(&mut self) -> Bytes {
+        let mut data = std::mem::take(&mut self.data);
+        let tracked = std::mem::replace(&mut self.tracked, 0);
+        if tracked != 0 {
+            self.decoding.fetch_sub(tracked, Ordering::Relaxed);
+        }
+        if data.capacity().saturating_sub(data.len()) >= SHRINK_SLACK_BYTES {
+            data.shrink_to_fit();
+        }
+        Bytes::from(data)
+    }
+
+    fn sync(&mut self) {
+        let now = self.data.capacity() as u64;
+        if now == self.tracked {
+            return;
+        }
+        if now > self.tracked {
+            self.decoding
+                .fetch_add(now - self.tracked, Ordering::Relaxed);
+        } else {
+            self.decoding
+                .fetch_sub(self.tracked - now, Ordering::Relaxed);
+        }
+        self.tracked = now;
+    }
+}
+
+impl Drop for DecodingBuffer {
+    fn drop(&mut self) {
+        if self.tracked != 0 {
+            self.decoding.fetch_sub(self.tracked, Ordering::Relaxed);
+        }
+    }
+}
 
 /// A decoded yEnc article body.
 #[derive(Debug, Clone)]
@@ -20,8 +148,6 @@ pub struct Body {
     /// Bytes the yEnc headers announce: the `=ypart` span, or `=ybegin size=` for a
     /// single-part article. It can differ from `data`'s length on posts SABnzbd keeps.
     pub announced: u64,
-    /// CRC-32 of the file name from `=ybegin name=`.
-    pub name_crc: Option<u32>,
 }
 
 /// What the caller's layout says about an article, checked against its yEnc headers.
@@ -33,6 +159,19 @@ pub struct Expect {
     pub min_len: u32,
     /// Most bytes the article may hold.
     pub max_len: u32,
+    /// Parts of the post it belongs to; an article that does not say passes.
+    pub total: Option<u32>,
+}
+
+impl Expect {
+    /// One of a post's `total` parts.
+    #[must_use]
+    pub const fn of_parts(self, total: u32) -> Self {
+        Self {
+            total: Some(total),
+            ..self
+        }
+    }
 }
 
 impl Expect {
@@ -43,6 +182,7 @@ impl Expect {
             offset,
             min_len: 0,
             max_len: u32::MAX,
+            total: None,
         }
     }
 
@@ -53,6 +193,7 @@ impl Expect {
             offset,
             min_len: len,
             max_len: len,
+            total: None,
         }
     }
 
@@ -64,6 +205,7 @@ impl Expect {
             offset,
             min_len: len,
             max_len: u32::MAX,
+            total: None,
         }
     }
 
@@ -100,17 +242,21 @@ impl Expect {
             .map(|segment| {
                 let (start, size) = (at, segment.size);
                 at = at.saturating_add(u64::from(size));
+                let within = |expect: Self| Self {
+                    total: segments.total,
+                    ..expect
+                };
                 if segments.sizes_trusted {
-                    return Some(Self::exact(start, size));
+                    return Some(within(Self::exact(start, size)));
                 }
                 if segment.id.is_empty() || at <= data.start || start >= data.end {
                     return None;
                 }
                 Some(if at >= data.end {
                     let need = u32::try_from(data.end - start).unwrap_or(size);
-                    Self::at_least(start, need)
+                    within(Self::at_least(start, need))
                 } else {
-                    Self::exact(start, size)
+                    within(Self::exact(start, size))
                 })
             })
             .collect()
@@ -140,132 +286,6 @@ pub struct Placement {
     pub agree: bool,
 }
 
-pub(crate) const MISMATCH: crate::vendor::nntp::Error =
-    crate::vendor::nntp::Error::Yenc("article does not match imported geometry");
-
-/// Geometry independently known from the imported source. Checked before a body
-/// can reach a caller or the abandoned-body cache sink.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BodyExpectation {
-    pub part: Option<u32>,
-    pub total: Option<u32>,
-    pub file_size: Option<u64>,
-    pub offset: Option<u64>,
-    pub decoded_len: Option<u64>,
-    /// When the article was posted, in Unix seconds. Not checked against the body:
-    /// providers whose retention it is past are not asked.
-    pub posted: Option<i64>,
-    /// CRC-32 of the `=ybegin name=`; checked only before a body streams.
-    pub name_crc: Option<u32>,
-    /// Part number the layout's equal-sized parts imply; checked only before a body
-    /// streams, since a poster's numbering may disagree with a layout that sums right.
-    pub layout_part: Option<u32>,
-}
-impl BodyExpectation {
-    /// Nothing known: every body passes.
-    pub const NONE: Self = Self {
-        part: None,
-        total: None,
-        file_size: None,
-        offset: None,
-        decoded_len: None,
-        posted: None,
-        name_crc: None,
-        layout_part: None,
-    };
-
-    /// Only the expected `=ypart` offset, when known.
-    #[must_use]
-    pub const fn at(offset: Option<u64>) -> Self {
-        Self {
-            offset,
-            ..Self::NONE
-        }
-    }
-
-    /// Whether a `=ybegin` header already shows another file or part, before any data.
-    pub(crate) fn rejects_header(self, file_size: u64, part: Option<u32>) -> bool {
-        self.file_size.is_some_and(|v| v != file_size)
-            || self
-                .part
-                .is_some_and(|v| part.is_some_and(|actual| actual != v))
-    }
-
-    /// Whether the `=ybegin` and `=ypart` (`range`, as offset and length) headers name
-    /// exactly the article the layout places here, so its bytes may stream before the
-    /// CRC is checked. Needs `expect` to be the layout's exact offset and length.
-    pub(crate) fn admits_stream(
-        self,
-        expect: Option<Expect>,
-        file_size: u64,
-        part: Option<u32>,
-        name_crc: Option<u32>,
-        range: Option<(u64, usize)>,
-    ) -> bool {
-        let (begin, len) = match (part, range) {
-            (_, Some(range)) => range,
-            (None, None) => (0, usize::try_from(file_size).unwrap_or(usize::MAX)),
-            (Some(_), None) => return false,
-        };
-        u32::try_from(len).is_ok_and(|len| expect == Some(Expect::exact(begin, len)))
-            && self.file_size.is_none_or(|v| v == file_size)
-            && self.part.is_none_or(|v| part == Some(v))
-            && self.layout_part.is_none_or(|v| part == Some(v))
-            && self.name_crc.is_none_or(|v| name_crc == Some(v))
-    }
-
-    pub(crate) fn validate(self, body: &Body) -> Result<(), crate::vendor::nntp::Error> {
-        let regular = match body.part {
-            Some(1) if body.offset == 0 => Some(body.data.len() as u64),
-            Some(part)
-                if part > 1
-                    && body.offset > 0
-                    && body.offset.is_multiple_of(u64::from(part - 1)) =>
-            {
-                Some(body.offset / u64::from(part - 1))
-            }
-            _ => None,
-        };
-        let obfuscated_total = self.part == body.part
-            && regular.is_some_and(|size| {
-                size > 0
-                    && body.data.len() as u64 <= size
-                    && body
-                        .total
-                        .is_some_and(|total| body.file_size.div_ceil(size) != u64::from(total))
-            });
-        let impossible_range = self.part.is_some()
-            && body.part.is_some()
-            && self.offset.is_none()
-            && match self.part {
-                Some(1) => body.offset != 0,
-                Some(_) => {
-                    body.offset == 0
-                        || (body.file_size > 0
-                            && body.offset.saturating_add(body.data.len() as u64) > body.file_size)
-                }
-                None => false,
-            };
-        if self
-            .part
-            .is_some_and(|v| body.part.is_some_and(|actual| actual != v))
-            || impossible_range
-            || (!obfuscated_total
-                && self
-                    .total
-                    .is_some_and(|v| body.total.is_some_and(|actual| actual != v)))
-            || self.file_size.is_some_and(|v| body.file_size != v)
-            || self.offset.is_some_and(|v| body.offset != v)
-            || self
-                .decoded_len
-                .is_some_and(|v| body.data.len() as u64 != v)
-        {
-            return Err(MISMATCH);
-        }
-        Ok(())
-    }
-}
-
 /// Value of `key=` in a `=y…` header line. Stops at `name=`, which is always last and
 /// may contain spaces.
 fn raw_field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a str> {
@@ -275,12 +295,6 @@ fn raw_field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a str> {
         .take_while(|token| !token.starts_with(b"name="))
         .find_map(|token| token.strip_prefix(key)?.strip_prefix(b"="))?;
     std::str::from_utf8(value).ok()
-}
-
-/// CRC-32 of the `name=` value that ends a `=ybegin` line, trailing whitespace excluded.
-pub fn name_crc(line: &[u8]) -> Option<u32> {
-    let at = line.windows(6).position(|w| w == b" name=")? + 6;
-    Some(simd_yenc::crc32(0, line[at..].trim_ascii_end()))
 }
 
 pub fn field<T: FromStr>(line: &[u8], key: &[u8]) -> Option<T> {
@@ -296,6 +310,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn health_decodes_are_not_foreground_decodes() {
+        let health = decoding_counter(Workload::Health);
+        assert!(std::ptr::eq(
+            health,
+            &raw const DECODING_HEALTH_ARTICLE_BYTES
+        ));
+        for workload in [Workload::Stream, Workload::Queue] {
+            assert!(std::ptr::eq(
+                decoding_counter(workload),
+                &raw const DECODING_ARTICLE_BYTES
+            ));
+        }
+    }
+
+    #[test]
     fn a_run_expects_exact_articles_except_the_end_of_untrusted_data() {
         let segment = |id: &str, size| crate::vendor::core::Segment {
             id: id.into(),
@@ -303,6 +332,7 @@ mod tests {
             fallbacks: Vec::new(),
         };
         let mut run = crate::vendor::core::Segments {
+            total: None,
             items: vec![
                 segment("a", 10),
                 segment("", 10),
@@ -339,7 +369,74 @@ mod tests {
             Some(0xabc)
         );
         assert_eq!(crc_field(b"end size=5 pcrc32=0aBc\r\n", b"crc32"), None);
-        assert_eq!(name_crc(line), Some(simd_yenc::crc32(0, b"a size=9 b.bin")));
-        assert_eq!(name_crc(b"=ybegin line=128 size=15\r\n"), None);
+    }
+
+    #[test]
+    fn decoding_buffer_tracks_growth_handoff_and_abandonment() {
+        static DECODING: AtomicU64 = AtomicU64::new(0);
+
+        let mut buf = DecodingBuffer::with_counter(1024, &DECODING);
+        let initial = DECODING.load(Ordering::Relaxed);
+        assert!(initial >= 1024);
+
+        buf.with(|v| v.resize(8192, 7));
+        let grown = DECODING.load(Ordering::Relaxed);
+        assert!(grown >= 8192);
+
+        let bytes = buf.take_bytes();
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+        assert!(bytes.is_unique(), "handoff must preserve Bytes::is_unique");
+        assert_eq!(bytes.try_into_mut().unwrap().capacity() as u64, grown);
+        drop(buf);
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+
+        // Abandoned decode buffer releases its tracked capacity on drop.
+        {
+            let mut abandoned = DecodingBuffer::with_counter(2048, &DECODING);
+            abandoned.with(|v| v.extend_from_slice(&[1_u8; 4096]));
+            assert!(DECODING.load(Ordering::Relaxed) >= 4096);
+        }
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn decoding_buffer_shrinks_oversized_short_body_without_reallocating_normal_parts() {
+        static DECODING: AtomicU64 = AtomicU64::new(0);
+        const PART_LEN: usize = 786_432;
+        const SLACK: usize = 4096;
+
+        // Short body inside a 1 MiB pre-allocation shrinks before handoff.
+        let mut short = DecodingBuffer::with_counter(1024 * 1024, &DECODING);
+        short.with(|v| v.extend_from_slice(&[5_u8; 1024]));
+        let bytes = short.take_bytes();
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+        assert_eq!(bytes.len(), 1024);
+        assert!(bytes.is_unique(), "shrunk handoff must preserve is_unique");
+        let shrunk_cap = bytes.try_into_mut().unwrap().capacity();
+        assert!(
+            shrunk_cap < 64 * 1024,
+            "expected short body to release 1 MiB preallocation, got capacity {shrunk_cap}"
+        );
+
+        // Half-full (51%) buffer inside a 4 MiB pre-allocation also shrinks instead of
+        // retaining ~2x backing capacity in memory cache or disk write queues.
+        let half_len = 2 * 1024 * 1024 + 4096;
+        let mut half = DecodingBuffer::with_counter(4 * 1024 * 1024, &DECODING);
+        half.with(|v| v.resize(half_len, 6));
+        let half_bytes = half.take_bytes();
+        let half_cap = half_bytes.try_into_mut().unwrap().capacity();
+        assert!(
+            half_cap - half_len < SHRINK_SLACK_BYTES,
+            "expected >50%-full buffer to release ~2 MiB slack, got capacity {half_cap}"
+        );
+
+        // Normal full-sized part with small slack keeps its exact allocation (no copy).
+        let mut normal = DecodingBuffer::with_counter(PART_LEN + SLACK, &DECODING);
+        normal.with(|v| v.resize(PART_LEN, 9));
+        let normal_bytes = normal.take_bytes();
+        assert_eq!(
+            normal_bytes.try_into_mut().unwrap().capacity(),
+            PART_LEN + SLACK
+        );
     }
 }

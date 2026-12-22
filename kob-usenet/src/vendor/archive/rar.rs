@@ -229,7 +229,16 @@ impl Scanner {
         if self.decrypted {
             self.corrupt(reason)
         } else {
-            Error::WrongPassword
+            self.undecodable()
+        }
+    }
+
+    /// The first encrypted header did not decode. RAR4 cannot tell a wrong key from
+    /// damaged ciphertext.
+    const fn undecodable(&self) -> Error {
+        match self.format {
+            Some(Format::Rar4) => Error::EncryptedHeader,
+            _ => Error::WrongPassword,
         }
     }
 
@@ -241,7 +250,7 @@ impl Scanner {
                 Ok(parsed)
             }
             Err(Error::HeaderCrc(_) | Error::Corrupt { .. }) if !self.decrypted => {
-                Err(Error::WrongPassword)
+                Err(self.undecodable())
             }
             Err(error) => Err(error),
         }
@@ -324,7 +333,10 @@ impl Scanner {
     fn rar5_block(&mut self, block: &[u8], disk: u64) -> Result<Parsed, Error> {
         let (_, size_len) = peek_vint(&block[4..]).ok_or_else(|| self.corrupt("header size"))?;
         let header = &block[4..];
-        if crc32(0, header) != u32::from_le_bytes([block[0], block[1], block[2], block[3]]) {
+        if !crate::vendor::archive::crc_ok(
+            crc32(0, header),
+            u32::from_le_bytes([block[0], block[1], block[2], block[3]]),
+        ) {
             return Err(Error::HeaderCrc(self.pos));
         }
         let mut c = Cur::new(&header[size_len..], self);
@@ -446,8 +458,10 @@ impl Scanner {
     fn rar4_block(&mut self, header: &[u8], size: u64) -> Result<Parsed, Error> {
         let kind = header[2];
         let flags = u16::from_le_bytes([header[3], header[4]]);
-        if crc32(0, &header[2..]) & 0xffff != u32::from(u16::from_le_bytes([header[0], header[1]]))
-        {
+        if !crate::vendor::archive::crc_ok(
+            crc32(0, &header[2..]) & 0xffff,
+            u32::from(u16::from_le_bytes([header[0], header[1]])),
+        ) {
             return Err(Error::HeaderCrc(self.pos));
         }
         let mut c = Cur::new(&header[7..], self);

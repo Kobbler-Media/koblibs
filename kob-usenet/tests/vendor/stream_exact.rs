@@ -1,0 +1,171 @@
+#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
+
+//! Exact reads fail on a damaged file like analysis reads, but are fetched like playback.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kob_usenet::vendor::nntp::{
+    Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode, Workload,
+};
+use kob_usenet::vendor::stream::{Layout, Rank, Segment, SegmentReader};
+use kob_usenet::vendor::testkit::{Corpus, LoopbackServer};
+use tokio::io::AsyncReadExt;
+
+const SIZE: usize = 64 * 1024;
+/// Far above every limit under test, so waiting it out shows as a failure.
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: connections,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(30),
+        min_connections: 0,
+    };
+    Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+        key: "main".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]))
+}
+
+fn reader(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
+    streaming(client, corpus, rank).with_whole_articles()
+}
+
+fn streaming(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
+    let size = u32::try_from(SIZE).unwrap();
+    let segments = corpus
+        .articles
+        .iter()
+        .enumerate()
+        .map(|(i, article)| Segment {
+            message_id: article.message_id.clone(),
+            size: SIZE as u64,
+            expect: Some(Expect::exact((i * SIZE) as u64, size)),
+            trusted: true,
+        })
+        .collect();
+    SegmentReader::new(Arc::clone(client), Arc::new(Layout::new(segments)), 6).with_exact(rank)
+}
+
+#[tokio::test]
+async fn a_missing_article_fails_the_read_after_the_bytes_before_it() {
+    let corpus = Corpus::generate(1025, 3, SIZE);
+    let server = LoopbackServer::start(corpus.articles[..2].to_vec())
+        .await
+        .unwrap();
+    for rank in [Rank::Playback, Rank::Ahead] {
+        let mut read = Vec::new();
+        let mut reader = reader(&client(&server, 4), &corpus, rank);
+        assert!(reader.read_to_end(&mut read).await.is_err(), "{rank:?}");
+        assert_eq!(read, corpus.data[..2 * SIZE], "{rank:?}");
+    }
+}
+
+#[tokio::test]
+async fn exact_reads_are_playback_and_race_a_silent_connection() {
+    let corpus = Corpus::generate(1025, 6, SIZE);
+    for rank in [Rank::Playback, Rank::Ahead] {
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        server.stall_article(&corpus.articles[1].message_id, 1, TIMEOUT);
+        let client = client(&server, 8);
+        let started = Instant::now();
+        let mut all = Vec::new();
+        reader(&client, &corpus, rank)
+            .read_to_end(&mut all)
+            .await
+            .unwrap();
+        assert_eq!(all, corpus.data, "{rank:?}");
+        assert!(started.elapsed() < TIMEOUT / 3, "{rank:?}");
+        let stats = &client.stats()[0];
+        assert_eq!(stats.workloads[Workload::Health as usize].bytes, 0);
+        assert!(stats.workloads[Workload::Stream as usize].bytes >= corpus.data.len() as u64);
+    }
+}
+
+#[tokio::test]
+async fn playback_goes_before_a_read_ahead_of_it() {
+    let corpus = Corpus::generate(1025, 12, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let client = client(&server, 1);
+    let (_, held) = server.hold_article(&corpus.articles[0].message_id);
+    let ahead = tokio::spawn({
+        let mut reader = reader(&client, &corpus, Rank::Ahead);
+        async move {
+            reader
+                .read_to_end(&mut Vec::new())
+                .await
+                .map(|_| Instant::now())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let playing = tokio::spawn({
+        let id = corpus.articles[11].message_id.clone();
+        let client = Arc::clone(&client);
+        async move {
+            client.body(&id, Workload::Stream, None).await.unwrap();
+            Instant::now()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    let (played, cached) = (playing.await.unwrap(), ahead.await.unwrap().unwrap());
+    assert!(played < cached);
+}
+
+#[tokio::test]
+async fn an_exact_read_streams_an_article_unless_it_must_be_whole() {
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    for whole in [false, true] {
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let (_, held) = server.hold_trailer(&corpus.articles[0].message_id);
+        let mut reader = streaming(&client(&server, 1), &corpus, Rank::Playback);
+        if whole {
+            reader = reader.with_whole_articles();
+        }
+        let mut head = vec![0; 1000];
+        let early =
+            tokio::time::timeout(Duration::from_millis(300), reader.read_exact(&mut head)).await;
+        assert_eq!(early.is_err(), whole);
+        drop(held);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(corpus.data.ends_with(&rest));
+    }
+}
+
+#[tokio::test]
+async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
+    let corpus = Corpus::generate(1025, 2, SIZE);
+    let mut articles = corpus.articles.clone();
+    let wire = &mut articles[0].wire;
+    let trailer = wire.windows(6).rposition(|w| w == b"pcrc32").unwrap() + 7;
+    wire[trailer] = if wire[trailer] == b'0' { b'1' } else { b'0' };
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let (_, held) = server.hold_trailer(&corpus.articles[0].message_id);
+    let mut reader = streaming(&client(&server, 1), &corpus, Rank::Playback);
+    let mut head = vec![0; 1000];
+    reader.read_exact(&mut head).await.unwrap();
+    drop(held);
+    let mut rest = Vec::new();
+    assert!(reader.read_to_end(&mut rest).await.is_err());
+    assert!(rest.len() < SIZE);
+}

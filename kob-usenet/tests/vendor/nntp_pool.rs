@@ -74,20 +74,30 @@ async fn pool_stays_within_limits_and_survives_cancellation() {
 
 #[tokio::test]
 async fn pool_retries_requests_lost_to_dropped_connections() {
+    // Two connections can serve only 20 of 24 requests without a drop. A third
+    // drop would need 30 replies, so two retries suffice even if both drops
+    // hit the same request.
     let corpus = Arc::new(Corpus::generate(1025, 24, ARTICLE_SIZE));
-    let server = LoopbackServer::start_dropping(corpus.articles.clone(), 5)
+    let server = LoopbackServer::start_dropping(corpus.articles.clone(), 10)
         .await
         .unwrap();
     let downloads = Downloads::new(DOWNLOADS);
     let config = PoolConfig {
-        max_connections: 4,
+        max_connections: 2,
         pipeline_depth: 4,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
     };
     let pool = pool(&server, config, &downloads);
 
-    fetch_all(&pool, &corpus).await;
+    timeout(Duration::from_secs(10), fetch_all(&pool, &corpus))
+        .await
+        .expect("all requests should finish after the drops");
+    let drops = server.body_drops();
+    assert!(
+        (1..=2).contains(&drops),
+        "expected one or two drops, got {drops}"
+    );
     assert_eq!(downloads.available_permits(), DOWNLOADS);
 }
 
@@ -442,41 +452,4 @@ async fn cold_start_requests_wait_for_their_own_connection_rather_than_queue() {
         "one request queued behind the other: {:?}",
         started.elapsed()
     );
-}
-
-#[tokio::test]
-async fn a_refusing_loopback_server_keeps_its_port_until_it_resumes() {
-    let server = LoopbackServer::start(Vec::new()).await.unwrap();
-    server.refuse().await;
-    assert!(tokio::net::TcpListener::bind(server.addr()).await.is_err());
-    assert!(tokio::net::TcpStream::connect(server.addr()).await.is_err());
-    server.resume().await.unwrap();
-    assert!(tokio::net::TcpStream::connect(server.addr()).await.is_ok());
-}
-
-#[tokio::test]
-async fn a_resuming_loopback_server_never_lets_go_of_its_port() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let server = LoopbackServer::start(Vec::new()).await.unwrap();
-    let addr = server.addr();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stolen = Arc::new(AtomicUsize::new(0));
-    let thief = {
-        let (stop, stolen) = (Arc::clone(&stop), Arc::clone(&stolen));
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if std::net::TcpListener::bind(addr).is_ok() {
-                    stolen.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        })
-    };
-    let mut failed = 0;
-    for _ in 0..300 {
-        server.refuse().await;
-        failed += usize::from(server.resume().await.is_err());
-    }
-    stop.store(true, Ordering::Relaxed);
-    thief.join().unwrap();
-    assert_eq!((failed, stolen.load(Ordering::Relaxed)), (0, 0));
 }

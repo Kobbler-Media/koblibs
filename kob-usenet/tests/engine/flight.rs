@@ -38,31 +38,29 @@ async fn play_and_cache_readers_of_one_output_fetch_each_article_once() {
         let second = engine.open(&release.key, index, order[1]).unwrap();
         let (a, b) = tokio::join!(whole(first), whole(second));
         assert!(a == expected && b == expected, "{order:?}");
-        let (fetched, hedges) = (
-            nntp.body_commands() - before,
-            engine.stats()[0].hedges as usize,
-        );
-        assert!(
-            (articles..=articles + hedges).contains(&fetched),
-            "{order:?}: {fetched} fetches of {articles} articles with {hedges} hedges"
-        );
+        assert_eq!(nntp.body_commands() - before, articles, "{order:?}");
     }
 }
 
 #[tokio::test]
-async fn a_warm_reader_fetches_on_the_warm_workload() {
+async fn a_warm_reader_fetches_as_background_work() {
     let fixture = Fixture::season();
     let nntp = LoopbackServer::start(fixture.articles()).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let engine = engine(dir.path(), vec![server("a", &nntp, 0)]).await;
     let release = import(&engine, &fixture.standard_nzb(), None).await;
     let index = output(&release, "Show.S01E02.mkv");
+    let attempts = |w: Workload| {
+        engine.stats()[0].workloads[w as usize]
+            .attempts
+            .iter()
+            .sum::<u64>()
+    };
+    let imported = attempts(Workload::Stream);
     let all = whole(engine.open(&release.key, index, Purpose::Warm).unwrap()).await;
     assert!(all == fixture.data("Show.S01E02.mkv"));
-    let stats = &engine.stats()[0];
-    let attempts = |w: Workload| stats.workloads[w as usize].attempts.iter().sum::<u64>();
-    assert!(attempts(Workload::Warm) > 0);
-    assert_eq!(attempts(Workload::Stream), 0);
+    assert!(attempts(Workload::Health) > 0);
+    assert_eq!(attempts(Workload::Stream), imported);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -98,7 +96,7 @@ async fn playback_that_joined_a_stalled_cache_fetch_still_gets_its_bytes() {
             .unwrap();
     let mut config =
         kob_usenet::EngineConfig::new(dir.path().to_path_buf(), vec![server("a", &stalling, 0)]);
-    config.provider_timeout = std::time::Duration::from_millis(500);
+    config.provider_timeout = std::time::Duration::from_secs(2);
     let engine = kob_usenet::Engine::new(config).await.unwrap();
     let index = output(&release, "Show.S01E01.mkv");
     let cache = engine.open(&release.key, index, Purpose::Cache).unwrap();

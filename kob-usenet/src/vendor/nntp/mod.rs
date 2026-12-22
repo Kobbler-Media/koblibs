@@ -6,19 +6,21 @@ mod breaker;
 mod client;
 mod connection;
 mod downloads;
-mod keep_warm;
-mod lines;
+pub mod framing;
+mod io_runtime;
 mod missing;
-mod pace;
 pub mod patch;
 mod pool;
 mod resolve;
+mod sim;
 mod socks;
-mod stages;
+mod stall;
 mod stats;
+mod task;
 mod tls;
+mod transport;
 mod usage;
-mod viewers;
+mod warm;
 
 use std::fmt;
 use std::future::Future;
@@ -26,24 +28,32 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 
-pub use article::{Body, BodyExpectation, Expect, MAX_DECODED_LEN, Placement};
+pub use article::{
+    Body, Expect, MAX_DECODED_LEN, Placement, decoding_article_bytes,
+    decoding_foreground_article_bytes,
+};
 pub use bandwidth::Bandwidth;
-pub use client::{BodySink, Client, Lane, Lease, Provider, RepairKey, RepairLookup};
+pub use client::{
+    BodySink, Busy, CheckAdmission, Cleanup, Client, Diagnostic, DiagnosticRequest,
+    DiagnosticTarget, HedgeHint, ImportChecks, LimitEvidence, OpenPlan, Opening, Provider,
+    ProviderBudget, QUIT_MAX_BYTES, Refused, RepairKey, RepairLookup, Reserve,
+    SETUP_ATTEMPT_MAX_BYTES, Sibling,
+};
 pub use connection::{
-    Connection, ConnectionStats, Endpoint, Family, Phase, Progress, ProviderRoute, Streamed,
-    Timing, TlsMode,
+    Connection, ConnectionStats, Endpoint, Family, Phase, Progress, ProviderRoute, Silence,
+    Streamed, Timing, TlsMode,
 };
-pub use downloads::Downloads;
-pub use pool::{Pool, PoolConfig};
+pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
+pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
+pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};
 pub use socks::Proxy;
-pub use stages::{
-    AssignLoad, ConnectionPath, ConnectionRoute, HistogramSnapshot, LOAD_BUCKETS, STAGE_BUCKETS,
-    StageMetrics, StreamStage, TIMED_WORKLOADS, TRACE_TARGET, WorkloadStageSnapshot,
-};
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
-pub use usage::Usage;
+pub use task::{TASK_SPAN_TARGET, spawn_named, spawn_named_in, spawn_named_on};
+#[cfg(fuzzing)]
+pub use transport::fuzz_transport;
+pub use usage::{RunBudget, Usage};
 
 /// Provider login. `Debug` never prints the password.
 #[derive(Clone)]
@@ -76,9 +86,17 @@ pub enum Error {
     WrongArticle,
     #[error("article not found")]
     NotFound,
-    /// Some provider was skipped or unreachable, so a miss is not conclusive.
+    /// Some provider was skipped for a transient reason or unreachable, so a miss is not
+    /// conclusive.
     #[error("provider unavailable")]
     Unavailable,
+    /// Every provider that could still have the article has used up its download quota.
+    #[error("all providers have used up their download quota")]
+    QuotaExhausted,
+    /// The request's [`RunBudget`] cannot cover another transfer. The caller's limit,
+    /// never a verdict on the article or a provider fault.
+    #[error("the run's provider download budget is spent")]
+    BudgetSpent,
     #[error("unexpected server response {code} {reply}")]
     Status { code: u16, reply: Box<str> },
     /// The provider refused the login: the credentials or the account.
@@ -93,6 +111,11 @@ pub enum Error {
     Repair(&'static str),
     #[error("local repair unavailable: stored article is missing or corrupt")]
     DamagedRepair(usize),
+    /// Storage that holds a committed repair cannot be read right now. Never a verdict on
+    /// the article: callers try providers for a named article, and otherwise stay
+    /// inconclusive, fill no gap and charge no attempt. Carries no storage detail.
+    #[error("repair storage is unavailable")]
+    RepairUnavailable,
     #[error("tls setup failed")]
     Tls(#[from] rustls::Error),
     /// The SOCKS5 proxy could not be used. A fault of the shared route, never of the

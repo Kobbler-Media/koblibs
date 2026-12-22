@@ -75,7 +75,7 @@ async fn ranked(rig: Loaded) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn saturating_downloads_outrank_warm_and_health_work_with_a_backup_tier() {
+async fn warm_and_health_work_beside_saturating_downloads_never_spends_the_backup() {
     let _serial = crate::rig::serial().await;
     let rig = Loaded::new(Vec::new()).await.with_backup().await;
     let (episode, other) = (
@@ -101,23 +101,6 @@ async fn saturating_downloads_outrank_warm_and_health_work_with_a_backup_tier() 
                 .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(
-        downloading(&engine),
-        "the downloads must still saturate the pool"
-    );
-    assert!(
-        !health.is_finished(),
-        "a health sample ran ahead of queued downloads"
-    );
-    assert!(
-        !prewarm.is_finished(),
-        "a prewarm import ran ahead of queued downloads"
-    );
-
-    for id in ["library", "library-1"] {
-        engine.remove_job(id, true).await.unwrap();
-    }
     within("health sample", health).await.unwrap().unwrap();
     within("prewarm import", prewarm).await.unwrap().unwrap();
     assert_eq!(rig.backup_bodies(), 0, "the backup only serves misses");

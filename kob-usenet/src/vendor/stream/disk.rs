@@ -5,12 +5,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod pins;
+
 use crate::vendor::core::trace::{Probe, Step};
 use bytes::Bytes;
+use pins::Protected;
+pub use pins::{PinArticle, PinError, PinLease, PinMode};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -33,6 +37,12 @@ pub(crate) struct Posted {
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
+/// Maximum article bytes queued for ordinary [`Disk::offer`] writes; additional offers are
+/// skipped even when fewer than [`QUEUED_WRITES`] large articles are queued.
+///
+/// Rare [`Disk::replace`] writes still wait rather than dropping (so a wrong on-disk copy is
+/// not left behind) and charge the same counter so ordinary offers back off while they drain.
+const QUEUED_WRITE_BYTES: usize = 64_000_000;
 /// Eviction frees down to this share of the size limit, so it runs in batches.
 const EVICT_TO_PERCENT: u64 = 90;
 /// Left free on the volume no matter the size limit.
@@ -62,7 +72,13 @@ pub(crate) struct Disk {
     max_bytes: AtomicU64,
     max_age_secs: AtomicU64,
     index: Mutex<Index>,
+    // Serialize renames and unlinks. Ordinary cache hits never take this lock.
+    changes: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) restoring: AtomicBool,
+    pub(crate) damage: AtomicU64,
     writes: mpsc::Sender<Write>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
     /// Ends this run's unfinished writes, which the scan running alongside must keep.
     tmp_suffix: String,
     indexing: AtomicBool,
@@ -71,6 +87,9 @@ pub(crate) struct Disk {
     skipped: AtomicU64,
     failed: AtomicU64,
     warned: Mutex<Warned>,
+    /// One reference per queued or running timestamp update, plus the disk's own.
+    #[cfg(feature = "bench")]
+    pub(crate) touches: Arc<()>,
 }
 
 /// Limits the warning about unreadable files to one per [`WARN_EVERY`].
@@ -137,6 +156,10 @@ impl fmt::Display for Unreadable {
 #[derive(Default)]
 struct Index {
     entries: HashMap<u128, Entry>,
+    pins: HashMap<u128, Protected>,
+    committed: u64,
+    protected: u64,
+    count: u64,
     total: u64,
 }
 
@@ -148,16 +171,39 @@ struct Entry {
 }
 
 impl Index {
+    fn entry(&self, key: u128) -> Option<&Entry> {
+        self.entries
+            .get(&key)
+            .or_else(|| self.pins.get(&key)?.entry.as_ref())
+    }
+
     fn insert(&mut self, key: u128, entry: Entry) {
+        self.remove(key);
         self.total += entry.bytes;
-        if let Some(old) = self.entries.insert(key, entry) {
-            self.total -= old.bytes;
+        self.count += 1;
+        if let Some(p) = self.pins.get_mut(&key) {
+            // The startup scan can discover the actual size after reservation.
+            self.committed += entry.bytes.saturating_sub(p.bytes);
+            p.bytes = p.bytes.max(entry.bytes);
+            p.entry = Some(entry);
+            self.protected += entry.bytes;
+        } else {
+            self.entries.insert(key, entry);
         }
     }
 
     fn remove(&mut self, key: u128) {
-        if let Some(old) = self.entries.remove(&key) {
+        let old = if let Some(p) = self.pins.get_mut(&key) {
+            p.verified = false;
+            let old = p.entry.take();
+            self.protected -= old.map_or(0, |e| e.bytes);
+            old
+        } else {
+            self.entries.remove(&key)
+        };
+        if let Some(old) = old {
             self.total -= old.bytes;
+            self.count -= 1;
         }
     }
 }
@@ -170,6 +216,8 @@ pub struct DiskStats {
     pub indexing: bool,
     pub bytes: u64,
     pub items: u64,
+    pub protected_bytes: u64,
+    pub committed_bytes: u64,
     /// `limit`, lowered so the volume keeps 1 GB free.
     pub capacity: u64,
     pub limit: u64,
@@ -187,10 +235,15 @@ impl Disk {
     /// Creates `dir` and checks it is writable, then indexes what it already holds in the
     /// background. Returns the instance still open on `dir`, with the new limits, if a
     /// task or reader still holds one.
-    pub(crate) async fn open(
+    #[cfg(test)]
+    async fn open(dir: PathBuf, max_bytes: u64, max_age_secs: u64) -> io::Result<Arc<Self>> {
+        Self::open_for_cache(dir, max_bytes, max_age_secs, false).await
+    }
+    pub(crate) async fn open_for_cache(
         dir: PathBuf,
         max_bytes: u64,
         max_age_secs: u64,
+        restoring: bool,
     ) -> io::Result<Arc<Self>> {
         tokio::fs::create_dir_all(&dir).await?;
         // Resolved, so reads survive the configured symlink being removed.
@@ -220,7 +273,12 @@ impl Disk {
                 max_bytes: AtomicU64::new(max_bytes),
                 max_age_secs: AtomicU64::new(max_age_secs),
                 index: Mutex::default(),
+                changes: Arc::default(),
+                restoring: AtomicBool::new(restoring),
+                damage: AtomicU64::new(0),
                 writes,
+                queued_bytes: Arc::new(AtomicUsize::new(0)),
+                max_queued_bytes: QUEUED_WRITE_BYTES,
                 tmp_suffix,
                 indexing: AtomicBool::new(true),
                 written: AtomicU64::new(0),
@@ -228,6 +286,8 @@ impl Disk {
                 skipped: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
                 warned: Mutex::default(),
+                #[cfg(feature = "bench")]
+                touches: Arc::default(),
             });
             owners.retain(|(_, disk)| disk.strong_count() > 0);
             owners.push((dir, Arc::downgrade(&disk)));
@@ -235,14 +295,17 @@ impl Disk {
         };
         let weak = Arc::downgrade(&disk);
         let (dir, ours) = (disk.dir.clone(), disk.tmp_suffix.clone());
-        tokio::spawn(async move {
+        crate::vendor::nntp::spawn_named("disk-cache-scan", async move {
             scan(weak.clone(), dir, ours).await;
             if let Some(disk) = weak.upgrade() {
-                disk.indexing.store(false, Ordering::Relaxed);
+                disk.indexing.store(false, Ordering::Release);
             }
         });
-        tokio::spawn(write_behind(Arc::downgrade(&disk), queue));
-        tokio::spawn(sweep(Arc::downgrade(&disk)));
+        crate::vendor::nntp::spawn_named(
+            "disk-cache-writer",
+            write_behind(Arc::downgrade(&disk), queue),
+        );
+        crate::vendor::nntp::spawn_named("disk-cache-sweep", sweep(Arc::downgrade(&disk)));
         Ok(disk)
     }
 
@@ -256,9 +319,9 @@ impl Disk {
     }
 
     pub(crate) fn stats(&self) -> DiskStats {
-        let (bytes, items) = {
+        let (bytes, items, protected_bytes, committed_bytes) = {
             let index = self.lock();
-            (index.total, index.entries.len() as u64)
+            (index.total, index.count, index.protected, index.committed)
         };
         let limit = self.max_bytes.load(Ordering::Relaxed);
         let free = free_space(&self.dir);
@@ -267,6 +330,8 @@ impl Disk {
             indexing: self.indexing.load(Ordering::Relaxed),
             bytes,
             items,
+            protected_bytes,
+            committed_bytes,
             capacity: capped(limit, bytes, free),
             limit,
             free,
@@ -287,12 +352,17 @@ impl Disk {
     }
 
     /// Queues `data`, posted as `posted` says, for writing unless a file for the article
-    /// exists; dropped when the writer is behind.
+    /// exists; dropped when the writer is behind by count or queued bytes.
     pub(crate) fn offer(&self, message_id: &str, posted: Posted, data: Bytes) {
-        if self.lock().entries.contains_key(&key(message_id)) {
+        if self.lock().entry(key(message_id)).is_some() {
             return;
         }
-        if self.queue(message_id, posted, data, false).is_err() {
+        let Some(queued) = try_reserve_bytes(&self.queued_bytes, data.len(), self.max_queued_bytes)
+        else {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if self.queue(message_id, posted, data, false, queued).is_err() {
             self.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -302,9 +372,12 @@ impl Disk {
     /// The single writer orders it with offers for the same article: an offer queued
     /// before it is overwritten, and one queued after it finds the file and is dropped.
     /// When the writer is behind, the replacement waits for room instead of being
-    /// dropped. Removing the file here instead would race the writer.
+    /// dropped (bypassing [`QUEUED_WRITE_BYTES`], which gates ordinary offers only, while
+    /// charging the same counter so offers back off). Removing the file here instead would
+    /// race the writer.
     pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
-        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true) {
+        let queued = force_reserve_bytes(&self.queued_bytes, data.len());
+        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true, queued) {
             let writes = self.writes.clone();
             // ponytail: one task per replacement while the writer is behind; replacements
             // follow a passed-over copy, so they are rare.
@@ -318,32 +391,33 @@ impl Disk {
         posted: Posted,
         data: Bytes,
         replace: bool,
+        queued: QueuedBytes,
     ) -> Result<(), TrySendError<Write>> {
         let write = Write {
             message_id: message_id.into(),
             posted,
             data,
             replace,
+            done: None,
+            _queued: queued,
         };
         self.writes.try_send(write)
     }
 
     /// The article's body and where it is posted.
     pub(crate) async fn get(
-        &self,
+        self: &Arc<Self>,
         message_id: &str,
         probe: Option<&Probe>,
     ) -> Option<(Bytes, Posted)> {
         let key = key(message_id);
-        if !self.lock().entries.contains_key(&key) {
-            return None;
-        }
+        self.lock().entry(key)?;
         if let Some(probe) = probe {
             probe.step(Step::DiskRead);
         }
         let path = self.path(key);
-        let read = async { decode(tokio::fs::read(&path).await?, message_id) };
-        let data = match read.await {
+        let read = || async { decode(tokio::fs::read(&path).await?, message_id) };
+        let data = match read().await {
             Ok(data) => data,
             Err(reason) => {
                 let suppressed = if reason.expected() {
@@ -357,28 +431,99 @@ impl Disk {
                         path = %path.display(),
                         %reason,
                         suppressed,
-                        "dropping an unreadable disk cache file"
+                        "could not read a disk cache file"
                     );
                 } else {
                     tracing::debug!(
                         path = %path.display(),
                         %reason,
-                        "dropping an unreadable disk cache file"
+                        "could not read a disk cache file"
                     );
                 }
-                self.lock().remove(key);
-                let _ = tokio::fs::remove_file(&path).await;
-                return None;
+                // A writer or a pin verification can hold the lock. Playback
+                // falls back to the provider instead of waiting for them.
+                if let Ok(changes) = Arc::clone(&self.changes).try_lock_owned() {
+                    self.recheck(key, message_id, changes).await?
+                } else {
+                    let disk = Arc::clone(self);
+                    let message_id = message_id.to_owned();
+                    tokio::spawn(async move {
+                        let changes = Arc::clone(&disk.changes).lock_owned();
+                        disk.recheck(key, &message_id, changes.await).await;
+                    });
+                    return None;
+                }
             }
         };
-        if let Some(entry) = self.lock().entries.get_mut(&key) {
-            entry.used = now();
+        {
+            let mut index = self.lock();
+            if let Some(entry) = index.entries.get_mut(&key) {
+                entry.used = now();
+            } else if let Some(entry) = index.pins.get_mut(&key).and_then(|p| p.entry.as_mut()) {
+                entry.used = now();
+            }
+            drop(index);
         }
         // The next run's scan reads recency back from the file time.
+        #[cfg(feature = "bench")]
+        let touch = Arc::clone(&self.touches);
         tokio::task::spawn_blocking(move || {
-            std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::now()))
+            let result =
+                std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
+            #[cfg(feature = "bench")]
+            drop(touch);
+            result
         });
         Some(data)
+    }
+
+    // A cancelled playback or pin must not leave an unlink running after
+    // the writer was allowed to replace the entry, even across a reopen.
+    /// Reads `key` again under the change lock after a failed read. A
+    /// replacement written since then reads back intact and stays. A transient
+    /// I/O error is not evidence of a corrupt file.
+    async fn recheck(
+        self: &Arc<Self>,
+        key: u128,
+        message_id: &str,
+        changes: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Option<(Bytes, Posted)> {
+        self.lock().entry(key)?;
+        let path = self.path(key);
+        let read = async { decode(tokio::fs::read(&path).await?, message_id) };
+        match read.await {
+            Ok(data) => Some(data),
+            Err(Unreadable::Read(_)) => {
+                let mut index = self.lock();
+                if let Some(pin) = index.pins.get_mut(&key) {
+                    pin.verified = false;
+                    self.damage.fetch_add(1, Ordering::Release);
+                } else {
+                    // An ordinary copy failed twice. Forget it but keep the
+                    // file, so a provider copy can be written over it. The
+                    // next startup scan indexes the file again if none is.
+                    index.remove(key);
+                }
+                drop(index);
+                drop(changes);
+                None
+            }
+            Err(_) => {
+                self.discard(key, changes).await;
+                None
+            }
+        }
+    }
+
+    async fn discard(self: &Arc<Self>, key: u128, changes: tokio::sync::OwnedMutexGuard<()>) {
+        self.lock().remove(key);
+        self.damage.fetch_add(1, Ordering::Release);
+        let disk = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(disk.path(key));
+            drop(changes);
+        })
+        .await;
     }
 
     fn path(&self, key: u128) -> PathBuf {
@@ -400,19 +545,30 @@ impl Disk {
     /// Deletes least recently used files until under the size limit, and any older than
     /// the age limit.
     async fn evict(&self) {
+        if self.restoring.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.changes.lock().await;
+        self.trim(0).await;
+    }
+
+    /// Evicts ordinary entries by age and, over capacity with `incoming`
+    /// bytes still to write, down to the eviction target.
+    async fn trim(&self, incoming: u64) {
         let oldest = now().saturating_sub(self.max_age_secs.load(Ordering::Relaxed));
         let victims: Vec<u128> = {
             let mut index = self.lock();
-            let capacity = self.capacity(index.total);
+            let capacity = self.capacity(index.total).saturating_sub(index.committed);
+            let ordinary = index.total.saturating_sub(index.protected);
             let mut entries: Vec<(u128, Entry)> =
                 index.entries.iter().map(|(k, e)| (*k, *e)).collect();
             entries.sort_unstable_by_key(|(_, e)| e.used);
-            let target = if index.total > capacity {
-                capacity / 100 * EVICT_TO_PERCENT
+            let target = if ordinary.saturating_add(incoming) > capacity {
+                (capacity / 100 * EVICT_TO_PERCENT).min(capacity.saturating_sub(incoming))
             } else {
                 u64::MAX
             };
-            let mut total = index.total;
+            let mut total = ordinary;
             let victims: Vec<u128> = entries
                 .into_iter()
                 .take_while(|(_, e)| {
@@ -440,7 +596,9 @@ impl Disk {
 
 /// `limit`, lowered so the volume keeps [`RESERVE`] free.
 fn capped(limit: u64, held: u64, free: Option<u64>) -> u64 {
-    free.map_or(limit, |free| limit.min(held + free.saturating_sub(RESERVE)))
+    free.map_or(limit, |free| {
+        limit.min(held.saturating_add(free).saturating_sub(RESERVE))
+    })
 }
 
 /// Bytes free for unprivileged writes on the volume holding `dir`, or its nearest
@@ -493,6 +651,18 @@ fn checksum(file: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+fn posted_from_header(header: &[u8]) -> Posted {
+    let u64_at = |at: usize| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&header[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    Posted {
+        offset: u64_at(16),
+        announced: u64_at(24),
+    }
+}
+
 /// The body in `file` and where it is posted, if it is intact and belongs to
 /// `message_id`. The body shares `file`'s buffer instead of being copied out of it.
 fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable> {
@@ -516,11 +686,6 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
     };
     let id_len = usize::from(u16_at(6));
     let (id, data) = rest.split_at_checked(id_len).ok_or(Damaged("truncated"))?;
-    let u64_at = |at: usize| {
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&header[at..at + 8]);
-        u64::from_le_bytes(bytes)
-    };
     if u32::try_from(data.len()).ok() != Some(u32_at(8)) {
         return Err(Damaged("length does not match its header"));
     }
@@ -531,10 +696,7 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
     if id != message_id.as_bytes() {
         return Err(Damaged("holds another article"));
     }
-    let posted = Posted {
-        offset: u64_at(16),
-        announced: u64_at(24),
-    };
+    let posted = posted_from_header(header);
     Ok((Bytes::from(file).slice(HEADER + id_len..), posted))
 }
 
@@ -574,7 +736,7 @@ async fn scan(disk: Weak<Disk>, dir: PathBuf, ours: String) {
                 return;
             };
             let mut index = disk.lock();
-            if !index.entries.contains_key(&key) {
+            if index.entry(key).is_none() {
                 index.insert(
                     key,
                     Entry {
@@ -590,6 +752,49 @@ async fn scan(disk: Weak<Disk>, dir: PathBuf, ours: String) {
     }
 }
 
+/// Tracks article bytes queued in `Disk::writes` until the `Write` is processed or dropped.
+struct QueuedBytes {
+    bytes: usize,
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn try_reserve_bytes(
+    counter: &Arc<AtomicUsize>,
+    bytes: usize,
+    limit: usize,
+) -> Option<QueuedBytes> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(bytes)?;
+        if next > limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                return Some(QueuedBytes {
+                    bytes,
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn force_reserve_bytes(counter: &Arc<AtomicUsize>, bytes: usize) -> QueuedBytes {
+    counter.fetch_add(bytes, Ordering::Relaxed);
+    QueuedBytes {
+        bytes,
+        counter: Arc::clone(counter),
+    }
+}
+
 /// A body queued for the writer.
 struct Write {
     message_id: Arc<str>,
@@ -597,48 +802,133 @@ struct Write {
     data: Bytes,
     /// Overwrites a file the article has; an offer never does.
     replace: bool,
+    done: Option<tokio::sync::oneshot::Sender<Result<(), PinError>>>,
+    _queued: QueuedBytes,
 }
 
 async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
-    while let Some(write) = queue.recv().await {
-        let Some(disk) = disk.upgrade() else {
-            return;
-        };
-        let key = key(&write.message_id);
-        // Another write for the article landed after this offer was queued.
-        if !write.replace && disk.lock().entries.contains_key(&key) {
+    while let Some(mut write) = queue.recv().await {
+        let Some(disk) = disk.upgrade() else { return };
+        let done = write.done.take();
+        if done
+            .as_ref()
+            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+        {
             continue;
         }
-        let Some(file) = encode(&write.message_id, write.posted, &write.data) else {
-            continue;
+        let result = disk.store(&write, done.is_some()).await;
+        if let Some(done) = done {
+            let _ = done.send(result);
+        }
+    }
+}
+
+impl Disk {
+    /// The writer owns the operation through rename, even if the pin is cancelled.
+    async fn store(&self, write: &Write, pin: bool) -> Result<(), PinError> {
+        let key = key(&write.message_id);
+        let _change = self.changes.lock().await;
+        if self.restoring.load(Ordering::Acquire) {
+            return Err(PinError::Indexing);
+        }
+        let bytes = (HEADER + write.message_id.len() + write.data.len()) as u64;
+        let (held, committed, ordinary) = {
+            let mut index = self.lock();
+            if let Some(p) = index.pins.get(&key) {
+                if !pin {
+                    return Err(PinError::Conflict);
+                }
+                let required = p.required();
+                if !required.admits(write.posted.offset, write.data.len() as u64) {
+                    return Err(PinError::Placement(required));
+                }
+                if p.verified {
+                    return Ok(());
+                }
+                // Charge an inexact tail before the writer allocates its file.
+                if bytes > p.bytes {
+                    let extra = bytes - p.bytes;
+                    index.check_room(
+                        self.max_bytes.load(Ordering::Relaxed),
+                        free_space(&self.dir).ok_or(PinError::Unavailable)?,
+                        extra,
+                        extra,
+                    )?;
+                    index.committed += extra;
+                    index.pins.get_mut(&key).ok_or(PinError::Conflict)?.bytes = bytes;
+                }
+            } else if pin {
+                return Err(PinError::Conflict);
+            } else if !write.replace && index.entries.contains_key(&key) {
+                return Ok(());
+            }
+            (
+                index.total,
+                index.committed,
+                index.total.saturating_sub(index.protected),
+            )
         };
-        let bytes = file.len() as u64;
-        let path = disk.path(key);
-        let tmp = disk.tmp_path(key);
+        if committed != 0 {
+            let remaining = self.capacity(held).saturating_sub(committed);
+            if !pin && bytes > remaining {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            // Count the incoming file, so a cache exactly at its limit
+            // makes room instead of failing the free-space check below. A
+            // pin article is already in `committed`. `capacity` lowers
+            // `remaining` when the volume is short, so a pin still trims.
+            let incoming = if pin { 0 } else { bytes };
+            if ordinary.saturating_add(incoming) > remaining {
+                self.trim(incoming).await;
+            }
+            if free_space(&self.dir).is_none_or(|free| free < RESERVE + bytes) {
+                return Err(PinError::Unavailable);
+            }
+        }
+        let file =
+            encode(&write.message_id, write.posted, &write.data).ok_or(PinError::Conflict)?;
+        let path = self.path(key);
+        let tmp = self.tmp_path(key);
         let written = async {
             if let Some(shard) = path.parent() {
                 tokio::fs::create_dir_all(shard).await?;
             }
-            // Owned: tokio copies a borrowed buffer before moving it to a blocking thread.
             tokio::fs::write(&tmp, file).await?;
             tokio::fs::rename(&tmp, &path).await
         }
         .await;
         if let Err(error) = written {
             tracing::debug!(reason = %error, "segment cache write failed");
-            disk.failed.fetch_add(1, Ordering::Relaxed);
+            self.failed.fetch_add(1, Ordering::Relaxed);
             let _ = tokio::fs::remove_file(&tmp).await;
-            continue;
+            return Err(PinError::Unavailable);
         }
-        disk.written.fetch_add(bytes, Ordering::Relaxed);
-        let total = {
-            let mut index = disk.lock();
+        self.written.fetch_add(bytes, Ordering::Relaxed);
+        let (total, charged) = {
+            let mut index = self.lock();
             index.insert(key, Entry { bytes, used: now() });
-            index.total
+            if let Some(p) = index.pins.get_mut(&key) {
+                p.verified = pin
+                    && p.required()
+                        .admits(write.posted.offset, write.data.len() as u64);
+                // A shorter replacement frees space only after the rename.
+                let excess = p.bytes - bytes;
+                p.bytes = bytes;
+                index.committed -= excess;
+            }
+            (
+                index.total,
+                index
+                    .total
+                    .saturating_sub(index.protected)
+                    .saturating_add(index.committed),
+            )
         };
-        if total > disk.capacity(total) {
-            disk.evict().await;
+        if charged > self.capacity(total) {
+            self.trim(0).await;
         }
+        Ok(())
     }
 }
 
@@ -787,6 +1077,40 @@ mod tests {
         std::fs::write(&path, b"damaged").unwrap();
         assert_eq!(disk.get("c@d", None).await, None);
         assert!(!path.exists(), "the damaged file is removed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_copy_replaces_an_ordinary_file_that_stays_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-disk-denied-{}", std::process::id()));
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        until(|| !disk.stats().indexing).await;
+        disk.offer("a@b", posted(0, 5), Bytes::from_static(b"first"));
+        until(|| disk.stats().items == 1).await;
+        let path = disk.path(key("a@b"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Root reads the file anyway.
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(disk.get("a@b", None).await, None);
+        assert!(
+            path.exists(),
+            "a read error is no reason to delete the file"
+        );
+        disk.offer("a@b", posted(0, 5), Bytes::from_static(b"fresh"));
+        let fresh = Some((Bytes::from_static(b"fresh"), posted(0, 5)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while disk.get("a@b", None).await != fresh {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the provider copy replaces the unreadable file");
+        assert_eq!(disk.stats().items, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -963,6 +1287,55 @@ mod tests {
         disk.evict().await;
         let after = disk.stats();
         assert_eq!((after.items, after.evicted), (0, stats.written));
+        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_write_bytes_enforces_cap_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first = try_reserve_bytes(&counter, 40, 100).expect("fits");
+        let second = try_reserve_bytes(&counter, 60, 100).expect("fills cap");
+        assert_eq!(counter.load(Ordering::Relaxed), 100);
+        assert!(try_reserve_bytes(&counter, 1, 100).is_none());
+
+        // Replacements account for their bytes even above the offer cap so offers back off.
+        let forced = force_reserve_bytes(&counter, 25);
+        assert_eq!(counter.load(Ordering::Relaxed), 125);
+        drop(first);
+        assert_eq!(counter.load(Ordering::Relaxed), 85);
+        assert!(try_reserve_bytes(&counter, 20, 100).is_none());
+        drop(forced);
+        assert_eq!(counter.load(Ordering::Relaxed), 60);
+        let third = try_reserve_bytes(&counter, 40, 100).expect("room freed");
+        drop(second);
+        drop(third);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn offer_skips_when_queued_bytes_cap_is_reached() {
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-disk-bytecap-{}", std::process::id()));
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        // Hold the full byte budget so offers must be skipped even while channel slots are free.
+        let hold = force_reserve_bytes(&disk.queued_bytes, QUEUED_WRITE_BYTES);
+        disk.offer(
+            "over@cap",
+            posted(0, 16),
+            Bytes::from_static(b"0123456789abcdef"),
+        );
+        assert_eq!(disk.stats().skipped, 1);
+        assert_eq!(
+            disk.queued_bytes.load(Ordering::Relaxed),
+            QUEUED_WRITE_BYTES
+        );
+
+        drop(hold);
+        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
+        disk.offer("under@cap", posted(0, 4), Bytes::from_static(b"body"));
+        until(|| disk.stats().items == 1).await;
+        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
