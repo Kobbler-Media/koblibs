@@ -43,6 +43,29 @@ pub struct ImageToRigRequest {
     /// selecting whole GLBs by distance works in ordinary glTF runtimes.
     #[serde(default = "default_generate_lods")]
     pub generate_lods: bool,
+    /// What the object moves with, in a character sheet's words. The rig's bones
+    /// are matched to these and named after them; a part that is not found on the
+    /// skeleton is left out. Without them the skeleton's shape alone decides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<RigPart>,
+}
+
+/// One kind of moving part: `{"name": "wing", "motion": "flap", "count": 2}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigPart {
+    pub name: String,
+    pub motion: RigPartMotion,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigPartMotion {
+    Spin,
+    Swing,
+    Flap,
+    Bob,
+    None,
 }
 
 fn default_remove_background() -> bool {
@@ -61,6 +84,7 @@ impl Default for ImageToRigRequest {
             rig: false,
             remove_background: true,
             generate_lods: true,
+            parts: Vec::new(),
         }
     }
 }
@@ -6861,6 +6885,17 @@ pub struct WebhookPayload {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rig_parts_are_optional_and_keep_their_wire_names() {
+        let bare: ImageToRigRequest = serde_json::from_str("{}").unwrap();
+        assert!(bare.parts.is_empty());
+        assert!(serde_json::to_value(&bare).unwrap().get("parts").is_none());
+        let wing = json!({"name": "wing", "motion": "flap", "count": 2});
+        let named: ImageToRigRequest = serde_json::from_value(json!({"parts": [wing]})).unwrap();
+        assert_eq!(named.parts[0].motion, RigPartMotion::Flap);
+        assert_eq!(serde_json::to_value(&named).unwrap()["parts"][0], wing);
+    }
 
     // ── SamplingConfig ──────────────────────────────────────────────
 
