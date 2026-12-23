@@ -1,6 +1,6 @@
 # koblibs
 
-Shared libraries for the Kobbler ecosystem: nine Rust crates plus one Svelte component
+Shared libraries for the Kobbler ecosystem: ten Rust crates plus one Svelte component
 package, factored out of [kobbler](https://github.com/Kobbler-Media/kobbler),
 [kobload](https://github.com/Kobbler-Media/kobload) and
 [koblem](https://github.com/Kobbler-Media/koblem) so all three can share them.

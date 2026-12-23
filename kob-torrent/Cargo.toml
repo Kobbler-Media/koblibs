@@ -1,0 +1,85 @@
+[workspace]
+resolver = "3"
+members = [".", "vendor/torrentplayer-swarm", "vendor/torrentplayer-net"]
+exclude = ["vendor/librqbit-dht", "vendor/librqbit-tracker-comms", "vendor/tokio-wireguard"]
+
+# Inherited by the vendored crates only.
+[workspace.package]
+version = "0.3.3"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+authors = ["The TorrentPlayer Contributors"]
+repository = "https://github.com/torrentplayer/torrentplayer"
+publish = false
+
+[workspace.dependencies]
+torrentplayer-swarm = { path = "vendor/torrentplayer-swarm" }
+torrentplayer-net = { path = "vendor/torrentplayer-net" }
+base64 = "0.23"
+boringtun = { version = "0.7.1", default-features = false }
+bytes = "1.10"
+dns-parser = "0.8"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+getrandom = "0.4"
+librqbit = { version = "9.0.1", default-features = false, features = ["rust-tls"] }
+librqbit-core = { version = "9.0.1", default-features = false, features = ["sha1-ring"] }
+librqbit-dht = { path = "vendor/librqbit-dht" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
+librqbit-upnp = "9.0.1"
+proptest = "1.7"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha1 = "0.11.0"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6"
+tempfile = "3.20"
+thiserror = "2.0.17"
+tokio = { version = "1.47", features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-wireguard = { path = "vendor/tokio-wireguard" }
+tokio-util = { version = "0.7.16", features = ["io"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+ts-rs = "12.0"
+url = "2.5"
+zeroize = "1.8"
+
+[workspace.lints.rust]
+# `deny` rather than `forbid` so the FFI crate and src-tauri (two WebView2 calls in window.rs)
+# can opt in locally. Every other crate
+# additionally declares `#![forbid(unsafe_code)]` at its root.
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Panicking shortcuts are banned outside tests (see clippy.toml for the test exemptions).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Use `tracing`, never print directly.
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[package]
+name = "kob-torrent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Streaming-first BitTorrent engine with an optional in-process WireGuard tunnel"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+torrentplayer-net.workspace = true
+torrentplayer-swarm.workspace = true

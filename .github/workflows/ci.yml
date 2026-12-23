@@ -130,3 +130,26 @@ jobs:
           scripts/vendor.sh
           git diff --exit-code -- src/vendor tests/vendor
           test -z "$(git status --porcelain -- src/vendor tests/vendor)"
+
+  kob-torrent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kob-torrent
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kob-torrent -> target
+      - run: cargo fmt -p kob-torrent -- --check
+      - run: cargo clippy -p kob-torrent --no-deps --all-targets -- -D warnings
+      - run: cargo test --workspace --no-fail-fast
+      - name: vendored code matches the pin and patches
+        run: |
+          scripts/vendor.sh
+          git diff --exit-code -- vendor
+          test -z "$(git status --porcelain -- vendor)"
