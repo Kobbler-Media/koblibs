@@ -392,7 +392,7 @@ async fn a_complete_torrent_added_after_a_restart_downloads_nothing() {
 async fn a_piece_corrupted_on_disk_is_downloaded_again_after_a_restart() {
     let (f, swarm) = restart_after_downloading(fixture(None).await).await;
     let meta = f.torrent.meta().clone();
-    let cache = f.leech_dir.join(meta.info_hash_hex()).join("pieces.dat");
+    let cache = f.torrent.file_path(0).unwrap().to_owned();
     // The first piece stored, whichever it is.
     let mut bytes = std::fs::read(&cache).unwrap();
     bytes[100] ^= 0xff;
@@ -407,6 +407,19 @@ async fn a_piece_corrupted_on_disk_is_downloaded_again_after_a_restart() {
         u64::from(PIECE),
         "only the bad piece is downloaded again"
     );
+    swarm.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_download_is_an_ordinary_file() {
+    let (f, swarm) = restart_after_downloading(fixture(None).await).await;
+    let meta = f.torrent.meta();
+    let path = f
+        .leech_dir
+        .join(meta.info_hash_hex())
+        .join("files")
+        .join(&meta.files[0].path[0]);
+    assert!(std::fs::read(&path).unwrap() == f.data);
     swarm.shutdown();
 }
 

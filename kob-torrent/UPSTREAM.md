@@ -25,6 +25,7 @@ workspace depends on this one.
 | # | Change | Why upstream alone is not enough |
 |---|---|---|
 | 1 | `Metainfo::from_bytes` refuses a private torrent | Upstream ignores the flag and would announce itself, and look for peers on the DHT |
+| 2 | Pieces are written in place into the torrent's real files, and `Torrent::file_path` says where | Upstream keeps an append-only piece cache; a finished download would need a second copy to import |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 

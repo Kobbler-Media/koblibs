@@ -23,6 +23,7 @@ mod bencode;
 mod bits;
 mod dht;
 mod dht_transport;
+mod files;
 mod limit;
 mod metainfo;
 mod peer;

@@ -1,4 +1,4 @@
-From f11799edeb3112e57ae172a512a0cc359339a587 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kobbler-Media <dev@kobbler.invalid>
 Date: Wed, 23 Dec 2026 12:58:50 +1100
 Subject: [PATCH] Private torrents are refused

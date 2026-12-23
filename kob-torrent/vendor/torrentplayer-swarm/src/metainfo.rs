@@ -30,8 +30,8 @@ pub enum MetainfoError {
 /// One file inside a torrent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaFile {
-    /// Path components inside the torrent. Callers must validate them before using them as a
-    /// file system path; `torrentplayer-swarm` never does, because it stores pieces, not files.
+    /// Path components inside the torrent, as they came: use [`crate::Torrent::file_path`] for
+    /// the file system path, which is validated.
     pub path: Vec<String>,
     /// Length in bytes.
     pub len: u64,

@@ -1,25 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Append-only piece storage that survives restarts.
+//! Piece storage that survives restarts.
 //!
-//! Verified pieces are appended to one cache file in arrival order, with an index from piece to
-//! offset. Streaming downloads pieces far out of order (the end of a file for its container
-//! index, a seek target), and writing far past the end of an ordinary file makes NTFS zero-fill
-//! the gap first: about 0.9 s for a 6 GB offset on a fast SSD, and much longer on a hard drive.
-//! Appending avoids that on every file system without sparse-file APIs. See
-//! `docs/adr/0006-streaming-engine.md`.
+//! Verified pieces are written in place into the torrent's own files (see
+//! [`crate::files`]), so a finished download needs no copy. This relies on sparse files, which
+//! the file systems of Linux and macOS have; NTFS zero-fills up to a far offset first.
 //!
-//! The index is also appended to `pieces.idx` next to `pieces.dat`, one fixed-size record per
-//! stored piece after a header naming the format and the torrent, so a later session can use
-//! the pieces again. Pieces are not flushed as they are stored: after a crash or power loss
-//! either file may end early or hold garbage, so the index read back only says where a piece
-//! may be. Records that are torn, fail their checksum, or point past the end of `pieces.dat` are
-//! skipped, and every piece found is [`Check::Unverified`]: it cannot be read until
-//! [`PieceStore::verify`] has checked it against the torrent's SHA-1.
+//! `pieces.idx` next to them gets one fixed-size record per stored piece after a header naming
+//! the format and the torrent, so a later session can use the pieces again. Pieces are not
+//! flushed as they are stored: after a crash or power loss a file may end early or hold
+//! garbage, so the index read back only says which pieces may be there. Records that are torn
+//! or fail their checksum are skipped, and every piece found is [`Check::Unverified`]: it
+//! cannot be read until [`PieceStore::verify`] has checked it against the torrent's SHA-1.
 //!
-//! A session that ends cleanly flushes both files and appends a clean marker naming the cache
-//! file's length and modification time ([`CacheFile::seal`]). If the marker is still the last
-//! record and the cache file still matches it, the next session takes the pieces as
+//! A session that ends cleanly flushes everything and appends a clean marker naming the files'
+//! total length and latest modification time ([`CacheFile::seal`]). If the marker is still the
+//! last record and the files still match it, the next session takes the pieces as
 //! [`Check::Trusted`]: stored at once, and each checked when it is first read. Any later write
 //! puts records after the marker, so a session that then crashes leaves no valid marker.
 
@@ -28,30 +24,29 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
-use std::time::UNIX_EPOCH;
 
 use sha1::Digest as _;
 
+use crate::files::{Stamp, TorrentFiles, write_all_at};
 use crate::metainfo::Metainfo;
 
-/// The cache file.
-const DATA_FILE: &str = "pieces.dat";
-/// The cache file's index.
+/// The folder the torrent's files are in.
+const FILES_DIR: &str = "files";
+/// Which pieces are stored.
 const INDEX_FILE: &str = "pieces.idx";
 /// Starts `pieces.idx`.
 const INDEX_MAGIC: &[u8; 8] = b"TPPIECES";
 /// The format of `pieces.idx`. An index in another format is not read: the cache starts empty.
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 /// Magic, version, piece count, info hash.
 const HEADER_LEN: usize = 8 + 4 + 4 + 20;
-/// Piece, length, offset, checksum.
+/// Piece, length, value (used by the marker), checksum.
 const RECORD_LEN: usize = 4 + 4 + 8 + 8;
 /// An index holding more records than this per piece is not read (the cache starts empty).
-/// Each record stands for bytes appended to `pieces.dat`, and the cap on unused bytes there
-/// (see [`PieceStore::open`]) keeps an honest index at about two per piece.
+/// A piece is only stored again after its copy went bad, so an honest index has about one.
 const MAX_RECORDS_PER_PIECE: u64 = 4;
-/// The piece number of the two records of the clean marker: the cache file's length (record
-/// length 0), then its modification time in nanoseconds since 1970 (record length 1). A record
+/// The piece number of the two records of the clean marker: the files' total length
+/// (record length 0), then their latest modification time in nanoseconds since 1970 (record length 1). A record
 /// of length 2 voids a marker before it (see [`CacheFile::unseal`]).
 const MARKER: u32 = u32::MAX;
 
@@ -61,13 +56,13 @@ pub(crate) struct PieceStore {
     file: Arc<CacheFile>,
 }
 
-/// The cache file and its index, which instances of the same torrent share (see
+/// The files and their index, which instances of the same torrent share (see
 /// [`PieceStore::share`]).
 #[derive(Debug)]
 pub(crate) struct CacheFile {
-    file: File,
-    /// Where the next piece is appended.
-    next: AtomicU64,
+    files: TorrentFiles,
+    /// Where each piece starts, and its length.
+    places: Vec<(u64, u32)>,
     /// `pieces.idx`.
     index_file: File,
     /// Where the next index record is written.
@@ -75,8 +70,8 @@ pub(crate) struct CacheFile {
     info_hash: [u8; 20],
     /// Each piece's SHA-1.
     hashes: Vec<[u8; 20]>,
-    /// Where each stored piece is.
-    index: RwLock<Vec<Option<Slot>>>,
+    /// The stored pieces.
+    index: RwLock<Vec<Option<Check>>>,
     /// The clean marker on disk still holds: nothing was stored since it was written.
     sealed: AtomicBool,
 }
@@ -92,105 +87,66 @@ pub(crate) enum Check {
     Trusted,
     /// Checked in this session.
     Verified,
-    /// Failed its check, or its record points past the end of the cache file: not stored. Kept
-    /// so the session does not leave a clean marker over its record.
+    /// Failed its check: not stored. Kept so the session does not leave a clean marker over its record.
     Bad,
 }
 
-/// Where a stored piece is in the cache file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Slot {
-    at: u64,
-    len: u32,
-    check: Check,
-}
-
 impl PieceStore {
-    /// Opens the cache in `dir`, keeping the pieces an earlier session stored there for `meta`
-    /// (trusted if it ended cleanly, unverified otherwise: see [`Check`]). Starts empty,
-    /// truncating `pieces.dat`, without a usable index: none (a cache from before the index
-    /// existed), one in another format or for another torrent, or a cache file with more unused
-    /// bytes than the whole torrent (pieces stored again and again over many sessions: rare
-    /// enough not to be worth compacting). Blocking; reads only the index.
+    /// Opens the store in `dir`, keeping the pieces an earlier session stored there for `meta`
+    /// (trusted if it ended cleanly, unverified otherwise: see [`Check`]). Starts empty without
+    /// a usable index: none, or one in another format or for another torrent. Blocking; reads
+    /// only the index.
     pub(crate) fn open(dir: &Path, meta: &Metainfo) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let files = TorrentFiles::open(&dir.join(FILES_DIR), meta)?;
         let header = header(meta);
         let index_path = dir.join(INDEX_FILE);
         let parsed = std::fs::read(&index_path)
             .ok()
             .and_then(|bytes| parse_index(&bytes, &header, meta));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(DATA_FILE))?;
-        let data_len = file.metadata()?.len();
-        let kept = parsed.and_then(|index| {
-            let clean = index.clean.is_some_and(|(len, modified)| {
-                len == data_len && mtime(&file).is_ok_and(|now| now == modified)
-            });
-            let slots: Vec<Option<Slot>> = index
-                .slots
-                .into_iter()
-                .map(|slot| {
-                    slot.map(|s| Slot {
-                        check: if s.at + u64::from(s.len) > data_len {
-                            Check::Bad
-                        } else if clean {
-                            Check::Trusted
-                        } else {
-                            Check::Unverified
-                        },
-                        ..s
-                    })
-                })
-                .collect();
-            let used: u64 = slots
-                .iter()
-                .flatten()
-                .filter(|s| s.check != Check::Bad)
-                .map(|s| u64::from(s.len))
-                .sum();
-            (data_len.saturating_sub(used) <= meta.total_len).then_some((slots, index.count, clean))
-        });
-        let (slots, next, next_record, index_file, sealed) =
-            if let Some((slots, count, clean)) = kept {
-                let index_file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&index_path)?;
-                // After the last whole record: a torn one is overwritten.
-                let next_record = (HEADER_LEN + count * RECORD_LEN) as u64;
-                (slots, data_len, next_record, index_file, clean)
-            } else {
-                // The index first: a crash before the cache file is truncated leaves an empty
-                // index, never records pointing into a new cache file.
-                let index_file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&index_path)?;
-                write_all_at(&index_file, &header, 0)?;
-                file.set_len(0)?;
-                let slots = vec![None; meta.piece_count() as usize];
-                (slots, 0, HEADER_LEN as u64, index_file, false)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let (stored, next_record, index_file, sealed) = if let Some(index) = parsed {
+            let sealed = match index.clean {
+                Some(clean) => files.stamp().is_ok_and(|now| now == clean),
+                None => false,
             };
+            let check = if sealed {
+                Check::Trusted
+            } else {
+                Check::Unverified
+            };
+            let stored = index.stored.iter().map(|s| s.then_some(check)).collect();
+            // After the last whole record: a torn one is overwritten.
+            let next_record = (HEADER_LEN + index.count * RECORD_LEN) as u64;
+            (stored, next_record, options.open(&index_path)?, sealed)
+        } else {
+            let index_file = options.create(true).truncate(true).open(&index_path)?;
+            write_all_at(&index_file, &header, 0)?;
+            let stored = vec![None; meta.piece_count() as usize];
+            (stored, HEADER_LEN as u64, index_file, false)
+        };
         Ok(Self {
             file: Arc::new(CacheFile {
-                file,
-                next: AtomicU64::new(next),
+                files,
+                places: (0..meta.piece_count())
+                    .map(|p| (meta.piece_offset(p), meta.piece_size(p)))
+                    .collect(),
                 index_file,
                 next_record: AtomicU64::new(next_record),
                 info_hash: meta.info_hash,
                 hashes: (0..meta.piece_count())
                     .map(|p| meta.piece_hash(p).copied().unwrap_or_default())
                     .collect(),
-                index: RwLock::new(slots),
+                index: RwLock::new(stored),
                 sealed: AtomicBool::new(sealed),
             }),
         })
+    }
+
+    /// Where file `index` of the torrent is on disk (see [`TorrentFiles::path`]).
+    pub(crate) fn file_path(&self, index: usize) -> Option<&Path> {
+        self.file.files.path(index)
     }
 
     /// The cache file, without keeping it open: [`PieceStore::share`] can use it for as long
@@ -208,45 +164,35 @@ impl PieceStore {
 
     /// A store on `file` (see [`PieceStore::cache_file`]), if a store still uses it. For a
     /// torrent added again while an earlier instance is still in use (a reader finishing a
-    /// request): opening the cache again could truncate it under that reader. The stores share
-    /// the index too, so pieces either verifies are the other's as well.
+    /// request). The stores share the index, so pieces either verifies are the other's as well.
     pub(crate) fn share(file: &Weak<CacheFile>) -> Option<Self> {
         Some(Self {
             file: file.upgrade()?,
         })
     }
 
-    /// The stored pieces in their order in the cache file, and how far each is trusted (never
-    /// [`Check::Bad`]).
+    /// The stored pieces, and how far each is trusted (never [`Check::Bad`]).
     pub(crate) fn stored(&self) -> Vec<(u32, Check)> {
-        let index = self.file.index();
-        let mut stored: Vec<(u64, u32, Check)> = index
-            .iter()
-            .enumerate()
-            .filter_map(|(piece, slot)| {
-                let slot = slot.as_ref().filter(|s| s.check != Check::Bad)?;
-                Some((slot.at, u32::try_from(piece).ok()?, slot.check))
-            })
-            .collect();
-        drop(index);
-        stored.sort_unstable_by_key(|&(at, piece, _)| (at, piece));
-        stored.into_iter().map(|(_, p, c)| (p, c)).collect()
+        (0..)
+            .zip(self.file.index().iter())
+            .filter_map(|(piece, check)| Some((piece, check.filter(|c| *c != Check::Bad)?)))
+            .collect()
     }
 
     /// Checks a stored piece against the torrent's SHA-1, so that it can be read. Returns
     /// whether it is stored and verified; a piece that does not match (or cannot be read) is
     /// forgotten. Blocking: call from a blocking thread.
     pub(crate) fn verify(&self, piece: u32) -> bool {
-        let Some(slot) = self.file.slot(piece) else {
+        let Some((check, at, len)) = self.file.slot(piece) else {
             return false;
         };
-        match slot.check {
+        match check {
             Check::Verified => return true,
             Check::Bad => return false,
             Check::Unverified | Check::Trusted => {}
         }
-        let mut data = vec![0; slot.len as usize];
-        let ok = match read_exact_at(&self.file.file, &mut data, slot.at) {
+        let mut data = vec![0; len as usize];
+        let ok = match self.file.files.read_exact_at(&mut data, at) {
             Ok(()) => self
                 .file
                 .hashes
@@ -264,29 +210,32 @@ impl PieceStore {
         let mut index = self.file.index_mut();
         // Unless the piece was stored again meanwhile.
         if let Some(current) = index.get_mut(piece as usize)
-            && *current == Some(slot)
+            && *current == Some(check)
         {
-            let check = if ok { Check::Verified } else { Check::Bad };
-            *current = Some(Slot { check, ..slot });
+            *current = Some(if ok { Check::Verified } else { Check::Bad });
         }
         ok
     }
 
-    /// Appends a verified piece. Blocking: call from a blocking thread.
+    /// Stores a verified piece. Blocking: call from a blocking thread.
     pub(crate) fn write_piece(&self, piece: u32, data: &[u8]) -> io::Result<()> {
-        let len = u32::try_from(data.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "piece too large"))?;
+        let Some(&(at, len)) = self
+            .file
+            .places
+            .get(piece as usize)
+            .filter(|(_, len)| *len as usize == data.len())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a whole piece",
+            ));
+        };
         self.file.sealed.store(false, Ordering::Relaxed);
-        let at = self.file.next.fetch_add(u64::from(len), Ordering::Relaxed);
-        write_all_at(&self.file.file, data, at)?;
-        if let Some(slot) = self.file.index_mut().get_mut(piece as usize) {
-            *slot = Some(Slot {
-                at,
-                len,
-                check: Check::Verified,
-            });
+        self.file.files.write_all_at(data, at)?;
+        if let Some(check) = self.file.index_mut().get_mut(piece as usize) {
+            *check = Some(Check::Verified);
         }
-        let record = record(&self.file.info_hash, piece, len, at);
+        let record = record(&self.file.info_hash, piece, len, 0);
         let record_at = self
             .file
             .next_record
@@ -299,11 +248,10 @@ impl PieceStore {
     }
 
     /// Reads `buf.len()` bytes starting `offset` bytes into a stored piece. Blocking. Fails
-    /// rather than read past the end of the piece, into whichever piece was stored after it,
-    /// and for a piece kept from an earlier session that is not verified yet. A trusted piece
+    /// rather than read past the end of the piece, into one that may not be stored, and for a piece kept from an earlier session that is not verified yet. A trusted piece
     /// is verified first; if it fails, so does the read, with [`io::ErrorKind::InvalidData`].
     pub(crate) fn read(&self, piece: u32, offset: u32, buf: &mut [u8]) -> io::Result<()> {
-        let Some(Slot { at, len, check }) = self.file.slot(piece) else {
+        let Some((check, at, len)) = self.file.slot(piece) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "piece is not stored",
@@ -332,25 +280,28 @@ impl PieceStore {
                 ));
             }
         }
-        read_exact_at(&self.file.file, buf, at + u64::from(offset))
+        self.file.files.read_exact_at(buf, at + u64::from(offset))
     }
 }
 
 impl CacheFile {
-    fn index(&self) -> RwLockReadGuard<'_, Vec<Option<Slot>>> {
+    fn index(&self) -> RwLockReadGuard<'_, Vec<Option<Check>>> {
         self.index.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn index_mut(&self) -> RwLockWriteGuard<'_, Vec<Option<Slot>>> {
+    fn index_mut(&self) -> RwLockWriteGuard<'_, Vec<Option<Check>>> {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn slot(&self, piece: u32) -> Option<Slot> {
-        self.index().get(piece as usize).copied().flatten()
+    /// How far a stored piece is trusted, where it starts, and its length.
+    fn slot(&self, piece: u32) -> Option<(Check, u64, u32)> {
+        let check = self.index().get(piece as usize).copied().flatten()?;
+        let &(at, len) = self.places.get(piece as usize)?;
+        Some((check, at, len))
     }
 
-    /// Lets the next session trust the stored pieces (see [`Check::Trusted`]): flushes both
-    /// files to disk and appends the clean marker. Does nothing if the marker on disk still
+    /// Lets the next session trust the stored pieces (see [`Check::Trusted`]): flushes
+    /// everything to disk and appends the clean marker. Does nothing if the marker on disk still
     /// holds, and leaves none while a piece of the index is unchecked or failed its check
     /// (those are checked again next time). Returns whether a marker holds now. Blocking.
     pub(crate) fn seal(&self) -> io::Result<bool> {
@@ -361,13 +312,12 @@ impl CacheFile {
             .index()
             .iter()
             .flatten()
-            .any(|s| matches!(s.check, Check::Unverified | Check::Bad));
+            .any(|c| matches!(c, Check::Unverified | Check::Bad));
         if doubtful {
             return Ok(false);
         }
-        self.file.sync_all()?;
-        let len = self.file.metadata()?.len();
-        let modified = mtime(&self.file)?;
+        self.files.sync()?;
+        let Stamp { len, modified } = self.files.stamp()?;
         // The records before the marker reach the disk first.
         self.index_file.sync_data()?;
         let mut marker = [0; 2 * RECORD_LEN];
@@ -398,16 +348,6 @@ impl CacheFile {
     }
 }
 
-/// When `file` was last modified, in nanoseconds since 1970.
-fn mtime(file: &File) -> io::Result<u64> {
-    let since = file
-        .metadata()?
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    u64::try_from(since.as_nanos()).map_err(io::Error::other)
-}
-
 /// The header `pieces.idx` starts with for `meta`.
 fn header(meta: &Metainfo) -> [u8; HEADER_LEN] {
     let mut header = [0; HEADER_LEN];
@@ -418,13 +358,13 @@ fn header(meta: &Metainfo) -> [u8; HEADER_LEN] {
     header
 }
 
-/// An index record: piece, length, and offset (little-endian), then the first 8 bytes of the
+/// An index record: piece, length, and value (little-endian), then the first 8 bytes of the
 /// SHA-1 of the info hash and those fields, which catches torn and stray records.
-fn record(info_hash: &[u8; 20], piece: u32, len: u32, at: u64) -> [u8; RECORD_LEN] {
+fn record(info_hash: &[u8; 20], piece: u32, len: u32, value: u64) -> [u8; RECORD_LEN] {
     let mut record = [0; RECORD_LEN];
     record[..4].copy_from_slice(&piece.to_le_bytes());
     record[4..8].copy_from_slice(&len.to_le_bytes());
-    record[8..16].copy_from_slice(&at.to_le_bytes());
+    record[8..16].copy_from_slice(&value.to_le_bytes());
     let check = record_check(info_hash, &record);
     record[16..].copy_from_slice(&check);
     record
@@ -442,12 +382,12 @@ fn record_check(info_hash: &[u8; 20], record: &[u8; RECORD_LEN]) -> [u8; 8] {
 
 /// What `pieces.idx` says.
 struct Index {
-    /// Where each piece was stored (the latest record wins), unchecked.
-    slots: Vec<Option<Slot>>,
+    /// Which pieces were stored, unchecked.
+    stored: Vec<bool>,
     /// Whole records.
     count: usize,
-    /// The cache file's length and modification time, if the index ends with a clean marker.
-    clean: Option<(u64, u64)>,
+    /// What the files looked like, if the index ends with a clean marker.
+    clean: Option<Stamp>,
 }
 
 /// Reads `pieces.idx`. `None` if it does not start with `header` or is too large. Records that
@@ -459,7 +399,7 @@ fn parse_index(bytes: &[u8], header: &[u8; HEADER_LEN], meta: &Metainfo) -> Opti
     if (records.len() / RECORD_LEN) as u64 > max {
         return None;
     }
-    let mut slots = vec![None; meta.piece_count() as usize];
+    let mut stored = vec![false; meta.piece_count() as usize];
     let chunks = records.chunks_exact(RECORD_LEN);
     let torn = !chunks.remainder().is_empty();
     let count = chunks.len();
@@ -472,83 +412,38 @@ fn parse_index(bytes: &[u8], header: &[u8; HEADER_LEN], meta: &Metainfo) -> Opti
         };
         let piece = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
         let len = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        let at = u64::from_le_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]);
+        let value = u64::from_le_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]);
         if r[16..] != record_check(&meta.info_hash, &r) {
             continue;
         }
         match (piece, len) {
             (MARKER, 0) => {
-                (marker_len, marker_time, since) = (Some(at), None, 1);
+                (marker_len, marker_time, since) = (Some(value), None, 1);
                 continue;
             }
             (MARKER, 1) => {
-                marker_time = Some(at);
+                marker_time = Some(value);
                 continue;
             }
             _ => {}
         }
-        if len == 0
-            || piece >= meta.piece_count()
-            || len != meta.piece_size(piece)
-            || at.checked_add(u64::from(len)).is_none()
-        {
+        if len == 0 || len != meta.piece_size(piece) {
             continue;
         }
-        if let Some(slot) = slots.get_mut(piece as usize) {
-            *slot = Some(Slot {
-                at,
-                len,
-                check: Check::Unverified,
-            });
+        if let Some(stored) = stored.get_mut(piece as usize) {
+            *stored = true;
         }
     }
     // Only as the very last two records, with nothing torn after them.
-    let clean = marker_len.zip(marker_time).filter(|_| since == 2 && !torn);
+    let clean = marker_len
+        .zip(marker_time)
+        .filter(|_| since == 2 && !torn)
+        .map(|(len, modified)| Stamp { len, modified });
     Some(Index {
-        slots,
+        stored,
         count,
         clean,
     })
-}
-
-#[cfg(unix)]
-fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt as _;
-    file.write_all_at(buf, offset)
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt as _;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt as _;
-    while !buf.is_empty() {
-        let n = file.seek_write(buf, offset)?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        buf = &buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt as _;
-    while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -569,6 +464,11 @@ pub(crate) mod tests {
         }
         bytes.extend_from_slice(b"ee");
         Metainfo::from_bytes(&bytes).unwrap()
+    }
+
+    /// The file of [`meta`]'s torrent, stored in `dir`.
+    pub(crate) fn data_file(dir: &Path) -> std::path::PathBuf {
+        dir.join(FILES_DIR).join("a.mp4")
     }
 
     const PIECES: [&[u8]; 4] = [b"zeroth..", b"first...", b"second..", b"thd"];
@@ -606,7 +506,7 @@ pub(crate) mod tests {
             "reading past the piece fails"
         );
         assert!(store.read(99, 0, &mut buf).is_err());
-        assert_eq!(store.stored(), vec![(3, V), (0, V)]);
+        assert_eq!(store.stored(), vec![(0, V), (3, V)]);
     }
 
     #[test]
@@ -614,23 +514,23 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let meta = meta(&PIECES, 8);
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        store.write_piece(1, b"first").unwrap();
-        store.write_piece(2, b"second").unwrap();
+        store.write_piece(1, PIECES[1]).unwrap();
+        store.write_piece(2, PIECES[2]).unwrap();
+        assert!(store.write_piece(0, b"short").is_err());
 
-        // Piece 2 follows piece 1 in the file: these reads would return "stse" and "rst" + "s".
         let mut buf = [0u8; 4];
         assert_eq!(
-            store.read(1, 3, &mut buf).unwrap_err().kind(),
+            store.read(1, 5, &mut buf).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         assert_eq!(
-            store.read(1, 2, &mut buf).unwrap_err().kind(),
+            store.read(1, 7, &mut buf).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         assert!(store.read(1, u32::MAX, &mut buf).is_err());
         store.read(1, 1, &mut buf).unwrap();
         assert_eq!(&buf, b"irst");
-        store.read(1, 5, &mut []).unwrap();
+        store.read(1, 8, &mut []).unwrap();
     }
 
     #[test]
@@ -673,7 +573,7 @@ pub(crate) mod tests {
         drop(store);
 
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(2, U), (3, U), (0, U)]);
+        assert_eq!(store.stored(), vec![(0, U), (2, U), (3, U)]);
         let mut buf = [0u8; 3];
         assert_eq!(
             store.read(2, 0, &mut buf).unwrap_err().kind(),
@@ -684,7 +584,7 @@ pub(crate) mod tests {
         store.read(3, 0, &mut buf).unwrap();
         assert_eq!(&buf, b"thd");
 
-        // New pieces are appended after the kept ones, and kept too.
+        // New pieces are kept too.
         store.write_piece(1, PIECES[1]).unwrap();
         drop(store);
         let store = PieceStore::open(dir.path(), &meta).unwrap();
@@ -708,7 +608,7 @@ pub(crate) mod tests {
 
         // A torn third record.
         let mut bytes = std::fs::read(&index).unwrap();
-        bytes.extend_from_slice(&record(&meta.info_hash, 2, 8, 16)[..10]);
+        bytes.extend_from_slice(&record(&meta.info_hash, 2, 8, 0)[..10]);
         std::fs::write(&index, &bytes).unwrap();
         let store = PieceStore::open(dir.path(), &meta).unwrap();
         assert_eq!(store.stored(), vec![(0, U), (1, U)]);
@@ -723,24 +623,25 @@ pub(crate) mod tests {
         assert_eq!(verify_all(&store, &meta), vec![0, 1, 2]);
         drop(store);
 
-        // A record whose bytes changed fails its checksum; one past the end of the cache file
-        // (its piece never written) is skipped too.
+        // A record whose bytes changed fails its checksum; one whose piece
+        // never reached the disk does not verify.
         let mut bytes = std::fs::read(&index).unwrap();
         bytes[HEADER_LEN + RECORD_LEN + 8] ^= 1;
-        bytes.extend_from_slice(&record(&meta.info_hash, 3, 3, 24));
+        bytes.extend_from_slice(&record(&meta.info_hash, 3, 3, 0));
         std::fs::write(&index, &bytes).unwrap();
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(0, U), (2, U)]);
+        assert_eq!(store.stored(), vec![(0, U), (2, U), (3, U)]);
+        assert_eq!(verify_all(&store, &meta), vec![0, 2]);
         drop(store);
 
-        // So is a record for another torrent, a piece out of range, or the wrong length.
+        // A record for another torrent, a piece out of range, or the wrong length is skipped.
         let mut bytes = std::fs::read(&index).unwrap();
-        bytes.extend_from_slice(&record(&[7; 20], 1, 8, 8));
-        bytes.extend_from_slice(&record(&meta.info_hash, 9, 8, 8));
-        bytes.extend_from_slice(&record(&meta.info_hash, 1, 7, 8));
+        bytes.extend_from_slice(&record(&[7; 20], 1, 8, 0));
+        bytes.extend_from_slice(&record(&meta.info_hash, 9, 8, 0));
+        bytes.extend_from_slice(&record(&meta.info_hash, 1, 7, 0));
         std::fs::write(&index, &bytes).unwrap();
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(0, U), (2, U)]);
+        assert_eq!(store.stored(), vec![(0, U), (2, U), (3, U)]);
     }
 
     #[test]
@@ -751,7 +652,7 @@ pub(crate) mod tests {
         store.write_piece(0, PIECES[0]).unwrap();
         store.write_piece(1, PIECES[1]).unwrap();
         drop(store);
-        let data = dir.path().join(DATA_FILE);
+        let data = data_file(dir.path());
         let mut bytes = std::fs::read(&data).unwrap();
         bytes[9] ^= 0xff;
         std::fs::write(&data, &bytes).unwrap();
@@ -770,14 +671,13 @@ pub(crate) mod tests {
     fn a_cache_without_a_usable_index_starts_empty() {
         let dir = tempfile::tempdir().unwrap();
         let meta = meta(&PIECES, 8);
-        let data = dir.path().join(DATA_FILE);
         let index = dir.path().join(INDEX_FILE);
 
-        // A cache file from before the index existed.
-        std::fs::write(&data, b"zeroth..first...").unwrap();
+        // Files without an index.
+        std::fs::create_dir_all(dir.path().join(FILES_DIR)).unwrap();
+        std::fs::write(data_file(dir.path()), b"zeroth..first...").unwrap();
         let store = PieceStore::open(dir.path(), &meta).unwrap();
         assert!(store.stored().is_empty());
-        assert_eq!(std::fs::metadata(&data).unwrap().len(), 0, "truncated");
         store.write_piece(0, PIECES[0]).unwrap();
         drop(store);
 
@@ -788,7 +688,6 @@ pub(crate) mod tests {
             std::fs::write(&index, &bytes).unwrap();
             let store = PieceStore::open(dir.path(), &meta).unwrap();
             assert!(store.stored().is_empty());
-            assert_eq!(std::fs::metadata(&data).unwrap().len(), 0);
             store.write_piece(0, PIECES[0]).unwrap();
         }
 
@@ -796,26 +695,6 @@ pub(crate) mod tests {
         std::fs::write(&index, &header(&meta)[..10]).unwrap();
         let store = PieceStore::open(dir.path(), &meta).unwrap();
         assert!(store.stored().is_empty());
-    }
-
-    #[test]
-    fn a_cache_file_mostly_unused_starts_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let meta = meta(&PIECES, 8);
-        let data = dir.path().join(DATA_FILE);
-        let store = PieceStore::open(dir.path(), &meta).unwrap();
-        // Stored again and again: 8 more unused bytes each time.
-        for _ in 0..4 {
-            store.write_piece(0, PIECES[0]).unwrap();
-        }
-        drop(store);
-        let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(0, U)], "24 unused bytes, 27 allowed");
-        store.write_piece(0, PIECES[0]).unwrap();
-        drop(store);
-        let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert!(store.stored().is_empty(), "32 unused bytes");
-        assert_eq!(std::fs::metadata(&data).unwrap().len(), 0);
     }
 
     #[test]
@@ -831,7 +710,7 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         names.sort();
-        assert_eq!(names, [DATA_FILE, INDEX_FILE]);
+        assert_eq!(names, [FILES_DIR, INDEX_FILE]);
         std::fs::remove_dir_all(&cache).unwrap();
         let store = PieceStore::open(&cache, &meta).unwrap();
         assert!(store.stored().is_empty());
@@ -848,33 +727,33 @@ pub(crate) mod tests {
         drop(store);
 
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(1, T), (0, T)]);
+        assert_eq!(store.stored(), vec![(0, T), (1, T)]);
         let mut buf = [0u8; 8];
         store.read(1, 0, &mut buf).unwrap();
         assert_eq!(&buf, PIECES[1]);
         assert_eq!(
             store.stored(),
-            vec![(1, V), (0, T)],
+            vec![(0, T), (1, V)],
             "checked on first read"
         );
         // Nothing stored since: the marker still holds, for the session after this one too.
         assert!(seal(&store));
         drop(store);
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(1, T), (0, T)]);
+        assert_eq!(store.stored(), vec![(0, T), (1, T)]);
 
         // Storing a piece puts records after the marker: a crash now leaves none.
         store.write_piece(2, PIECES[2]).unwrap();
         drop(store);
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(1, U), (0, U), (2, U)]);
+        assert_eq!(store.stored(), vec![(0, U), (1, U), (2, U)]);
         // Unchecked pieces leave no marker either.
         assert!(!seal(&store));
         assert_eq!(verify_all(&store, &meta), vec![0, 1, 2]);
         assert!(seal(&store));
         drop(store);
         let store = PieceStore::open(dir.path(), &meta).unwrap();
-        assert_eq!(store.stored(), vec![(1, T), (0, T), (2, T)]);
+        assert_eq!(store.stored(), vec![(0, T), (1, T), (2, T)]);
     }
 
     #[test]
@@ -887,7 +766,7 @@ pub(crate) mod tests {
         assert!(seal(&store));
         drop(store);
         // Damaged in place, with the length and modification time it had (bit rot).
-        let data = dir.path().join(DATA_FILE);
+        let data = data_file(dir.path());
         let file = OpenOptions::new().write(true).open(&data).unwrap();
         let modified = file.metadata().unwrap().modified().unwrap();
         write_all_at(&file, b"X", 9).unwrap();
@@ -918,7 +797,7 @@ pub(crate) mod tests {
     fn a_cache_file_changed_after_a_clean_end_is_checked_in_full() {
         let dir = tempfile::tempdir().unwrap();
         let meta = meta(&PIECES, 8);
-        let data = dir.path().join(DATA_FILE);
+        let data = data_file(dir.path());
         let index = dir.path().join(INDEX_FILE);
         let store = PieceStore::open(dir.path(), &meta).unwrap();
         store.write_piece(0, PIECES[0]).unwrap();

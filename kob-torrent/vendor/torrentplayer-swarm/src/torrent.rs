@@ -399,7 +399,8 @@ impl Swarm {
     ///
     /// # Errors
     ///
-    /// Returns an error if the piece cache cannot be created.
+    /// Returns an error if the torrent's files or index cannot be created, or a file's path is
+    /// unusable.
     pub fn add(&self, meta: Metainfo, peers: Vec<SocketAddr>) -> Result<Torrent, SwarmError> {
         let meta = Arc::new(meta);
         let dir = self.cfg.download_dir.join(meta.info_hash_hex());
@@ -407,8 +408,7 @@ impl Swarm {
         // open the cache file.
         let mut torrents = self.torrents.lock().unwrap_or_else(PoisonError::into_inner);
         // A previous instance still in use (by a reader finishing a request) keeps reading the
-        // cache file: share it instead of opening it again, which could truncate it under that
-        // reader. Any earlier instance counts, not only the latest, which may be gone while an
+        // files: share its store, so that both know every piece. Any earlier instance counts, not only the latest, which may be gone while an
         // older one is not.
         let shared_store = torrents
             .get(&meta.info_hash)
@@ -582,6 +582,13 @@ impl Torrent {
     #[must_use]
     pub fn meta(&self) -> &Metainfo {
         &self.shared.meta
+    }
+
+    /// Where a file is on disk: complete once all its pieces are. `None` for padding files and
+    /// indexes out of range.
+    #[must_use]
+    pub fn file_path(&self, file: usize) -> Option<&std::path::Path> {
+        self.shared.store.file_path(file)
     }
 
     /// Downloads a file in the background (rarest piece first) after urgent data.
@@ -2309,7 +2316,7 @@ mod tests {
 
         // A is still read from (a stream request finishing) while B is added, stopped and gone.
         let a = swarm.add(meta.clone(), Vec::new()).unwrap();
-        a.shared.store.write_piece(0, b"piece of a").unwrap();
+        a.shared.store.write_piece(0, &[b'a'; 16384]).unwrap();
         let b = swarm.add(meta.clone(), Vec::new()).unwrap();
         b.stop();
         let gone = Arc::downgrade(&b.shared);
@@ -2322,11 +2329,11 @@ mod tests {
         .await
         .expect("the stopped instance is dropped");
 
-        // Adding C must not truncate the cache file under A, and C has A's verified piece.
+        // A still reads after C is added, and C has A's verified piece.
         let c = swarm.add(meta, Vec::new()).unwrap();
         let mut buf = [0u8; 10];
         a.shared.store.read(0, 0, &mut buf).unwrap();
-        assert_eq!(&buf, b"piece of a");
+        assert_eq!(buf, [b'a'; 10]);
         assert_eq!(c.have_pieces(), vec![true]);
         swarm.shutdown();
     }
@@ -2540,7 +2547,7 @@ mod tests {
         let meta = crate::store::tests::meta(&PIECES, 8);
         earlier_session(dir.path(), &meta, &PIECES, true).await;
         // Damaged in place, keeping the cache file's length and modification time.
-        let data = dir.path().join(meta.info_hash_hex()).join("pieces.dat");
+        let data = crate::store::tests::data_file(&dir.path().join(meta.info_hash_hex()));
         let mut bytes = std::fs::read(&data).unwrap();
         let modified = std::fs::metadata(&data).unwrap().modified().unwrap();
         bytes[9] ^= 0xff;
@@ -2651,7 +2658,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let meta = crate::store::tests::meta(&PIECES, 8);
         earlier_session(dir.path(), &meta, &PIECES, false).await;
-        let data = dir.path().join(meta.info_hash_hex()).join("pieces.dat");
+        let data = crate::store::tests::data_file(&dir.path().join(meta.info_hash_hex()));
         let mut bytes = std::fs::read(&data).unwrap();
         bytes[9] ^= 0xff;
         std::fs::write(&data, &bytes).unwrap();
