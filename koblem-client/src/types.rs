@@ -48,6 +48,19 @@ pub struct ImageToRigRequest {
     /// skeleton is left out. Without them the skeleton's shape alone decides.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<RigPart>,
+    /// Where the front of the object points in the image. Without it, a vehicle
+    /// seen from the side has that side taken for its front.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<Facing>,
+}
+
+/// `Viewer` is towards whoever looks at the image, the others are its sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Facing {
+    Viewer,
+    Right,
+    Left,
 }
 
 /// One kind of moving part: `{"name": "wing", "motion": "flap", "count": 2}`.
@@ -85,6 +98,7 @@ impl Default for ImageToRigRequest {
             remove_background: true,
             generate_lods: true,
             parts: Vec::new(),
+            facing: None,
         }
     }
 }
@@ -6895,6 +6909,21 @@ mod tests {
         let named: ImageToRigRequest = serde_json::from_value(json!({"parts": [wing]})).unwrap();
         assert_eq!(named.parts[0].motion, RigPartMotion::Flap);
         assert_eq!(serde_json::to_value(&named).unwrap()["parts"][0], wing);
+    }
+
+    #[test]
+    fn facing_is_optional_and_keeps_its_wire_names() {
+        let bare = serde_json::to_value(ImageToRigRequest::default()).unwrap();
+        assert!(bare.get("facing").is_none());
+        for (name, facing) in [
+            ("viewer", Facing::Viewer),
+            ("right", Facing::Right),
+            ("left", Facing::Left),
+        ] {
+            let req: ImageToRigRequest = serde_json::from_value(json!({ "facing": name })).unwrap();
+            assert_eq!(req.facing, Some(facing));
+            assert_eq!(serde_json::to_value(&req).unwrap()["facing"], name);
+        }
     }
 
     // ── SamplingConfig ──────────────────────────────────────────────
