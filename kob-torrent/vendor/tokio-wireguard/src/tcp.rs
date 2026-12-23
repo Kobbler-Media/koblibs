@@ -307,6 +307,8 @@ impl TcpListener {
         // Added for kobload: Nagle's algorithm holds a small write until the one before it is
         // acknowledged, a round trip for each block request.
         socket.set_nagle_enabled(false);
+        // Added for kobload: with timestamps a sender can tell a late packet from a lost one.
+        socket.set_tsval_generator(Some(|| smoltcp::time::Instant::now().total_millis() as u32));
         socket
     }
 

@@ -82,3 +82,10 @@ torrentplayer-net gives each connection a 1 MiB receive window; its
 Small writes (`src/tcp.rs`, marked "Added for kobload"): Nagle's algorithm is off. With it, each block
 request waited a round trip for the one before to be acknowledged; torrentplayer-net's
 `a_small_request_does_not_wait_for_the_one_before_it` test covers it.
+
+TCP stack (`Cargo.toml`, `src/interface/device.rs`, `src/tcp.rs`): smoltcp 0.14 instead of 0.11, with
+TCP timestamps on. 0.11 never sent selective acknowledgements on a connection it opened, so a sender
+learned of one lost packet per round trip; torrentplayer-net's
+`a_peer_we_dialled_learns_what_arrived_after_a_lost_packet` test covers it. The device
+queue accepts new data only while half full: 0.14 sends a whole window per poll, and what overflowed
+the queue was dropped.

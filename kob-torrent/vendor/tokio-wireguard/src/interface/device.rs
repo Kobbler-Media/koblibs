@@ -76,8 +76,10 @@ impl smoltcp::phy::Device for Device {
     }
 
     fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+        // Modified for kobload: data waits in its connection while the queue is half full. The other
+        // half is for replies to received packets, which cannot wait.
         let Self { send, .. } = self;
-        Some(send)
+        (send.queue.lengths.len() < QUEUE_PACKETS / 2).then_some(send)
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -92,10 +94,10 @@ impl smoltcp::phy::Device for Device {
 impl<'a> RxToken for &'a mut Token {
     fn consume<R, F>(self, f: F) -> R
     where
-        F: FnOnce(&mut [u8]) -> R,
+        F: FnOnce(&[u8]) -> R,
     {
         self.queue.dequeue(&mut self.buffer);
-        f(&mut self.buffer)
+        f(&self.buffer)
     }
 }
 

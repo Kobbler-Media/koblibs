@@ -1552,6 +1552,152 @@ mod tests {
         server.close();
     }
 
+    fn sum16(bytes: &[u8]) -> u32 {
+        bytes
+            .chunks(2)
+            .map(|pair| u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0)))
+            .sum()
+    }
+
+    fn checksum(mut sum: u32) -> [u8; 2] {
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        (!(sum as u16)).to_be_bytes()
+    }
+
+    /// An IPv4 TCP segment from 10.44.0.1:8080 to `port` at 10.44.0.2.
+    fn segment(port: u16, seq: u32, ack: u32, flags: u8, options: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut tcp = Vec::new();
+        tcp.extend(8080u16.to_be_bytes());
+        tcp.extend(port.to_be_bytes());
+        tcp.extend(seq.to_be_bytes());
+        tcp.extend(ack.to_be_bytes());
+        tcp.extend([
+            ((20 + options.len()) as u8 / 4) << 4,
+            flags,
+            0xff,
+            0xff,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        tcp.extend(options);
+        tcp.extend(data);
+        let addresses = [10, 44, 0, 1, 10, 44, 0, 2];
+        let sum = checksum(sum16(&addresses) + 6 + tcp.len() as u32 + sum16(&tcp));
+        tcp[16..18].copy_from_slice(&sum);
+        let mut ip = vec![0x45, 0];
+        ip.extend((20 + tcp.len() as u16).to_be_bytes());
+        ip.extend([0, 0, 0, 0, 64, 6, 0, 0]);
+        ip.extend(addresses);
+        let sum = checksum(sum16(&ip));
+        ip[10..12].copy_from_slice(&sum);
+        ip.extend(tcp);
+        ip
+    }
+
+    /// The ranges in a TCP header's selective acknowledgement option.
+    fn selectively_acknowledged(mut options: &[u8]) -> Vec<(u32, u32)> {
+        let word = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+        while let [kind, rest @ ..] = options {
+            match (kind, rest) {
+                (0, _) => break,
+                (1, _) => options = rest,
+                (5, [length, ..]) => {
+                    return rest[1..usize::from(*length) - 1]
+                        .chunks(8)
+                        .map(|range| (word(&range[..4]), word(&range[4..])))
+                        .collect();
+                }
+                (_, [length, ..]) => options = &options[usize::from(*length)..],
+                (_, []) => break,
+            }
+        }
+        Vec::new()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_we_dialled_learns_what_arrived_after_a_lost_packet() {
+        use boringtun::noise::{Tunn, TunnResult};
+        const SYN: u8 = 2;
+        const ACK: u8 = 16;
+        let (server_key, server_public) = x25519::keypair();
+        let (client_key, client_public) = x25519::keypair();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let config = WireGuardConfig {
+            interface: WgInterface {
+                private_key: Secret::new(encode(client_key.as_bytes())),
+                addresses: vec!["10.44.0.2/32".into()],
+                dns: Vec::new(),
+                mtu: None,
+                listen_port: None,
+            },
+            peers: vec![WgPeer {
+                public_key: encode(server_public.as_bytes()),
+                preshared_key: None,
+                allowed_ips: vec!["0.0.0.0/0".into()],
+                endpoint: socket.local_addr().unwrap().to_string(),
+                persistent_keepalive: None,
+            }],
+        };
+        let ranges = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_key, client_public, None, None, 1, None);
+            let (mut datagram, mut out) = ([0; 2048], [0; 2048]);
+            loop {
+                let (length, client) = socket.recv_from(&mut datagram).await.unwrap();
+                let packet = match tunnel.decapsulate(None, &datagram[..length], &mut out) {
+                    TunnResult::WriteToNetwork(reply) => {
+                        socket.send_to(reply, client).await.unwrap();
+                        continue;
+                    }
+                    TunnResult::WriteToTunnelV4(packet, _) if packet[9] == 6 => packet.to_vec(),
+                    _ => continue,
+                };
+                let tcp = &packet[20..];
+                let port = u16::from_be_bytes([tcp[0], tcp[1]]);
+                let seq = u32::from_be_bytes(tcp[4..8].try_into().unwrap());
+                let acked = selectively_acknowledged(&tcp[20..usize::from(tcp[12] >> 4) * 4]);
+                let reply = if tcp[13] & SYN != 0 {
+                    let options = [2, 4, 5, 100, 4, 2, 1, 1];
+                    segment(port, 1000, seq.wrapping_add(1), SYN | ACK, &options, &[])
+                } else if !acked.is_empty()
+                    || u32::from_be_bytes(tcp[8..12].try_into().unwrap()) != 1001
+                {
+                    return acked;
+                } else {
+                    segment(port, 2001, seq, ACK, &[], &[0x5a; 1000])
+                };
+                if let TunnResult::WriteToNetwork(reply) = tunnel.encapsulate(&reply, &mut out) {
+                    socket.send_to(reply, client).await.unwrap();
+                }
+            }
+        });
+        let net = Network::start(
+            NetworkConfig {
+                mode: crate::NetworkMode::WireGuard(config),
+                allow_ipv6: false,
+                hold: None,
+            },
+            test_options(),
+        )
+        .await
+        .unwrap();
+        net.settled(Duration::from_secs(3)).await;
+        let _peer = net
+            .connect("10.44.0.1:8080".parse().unwrap())
+            .await
+            .unwrap();
+        let ranges = tokio::time::timeout(Duration::from_secs(3), ranges).await;
+        assert_eq!(
+            ranges.expect("no selective acknowledgement").unwrap(),
+            [(2001, 3001)]
+        );
+        net.shutdown();
+    }
+
     /// Answers every DNS query on the test server with 10.44.0.1.
     async fn dns_server(server: &Interface) -> tokio::task::JoinHandle<()> {
         let dns = tokio_wireguard::UdpSocket::bind("10.44.0.1:53", server)
