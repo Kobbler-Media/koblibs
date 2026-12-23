@@ -9,6 +9,7 @@
 //! untrusted: lengths, transaction ids, and peer counts are checked, and tracker and peer
 //! addresses on the user's own network are refused.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -23,7 +24,10 @@ use crate::announce::{AnnounceRequest, Announced, MAX_INTERVAL, MIN_INTERVAL};
 const PROTOCOL_ID: u64 = 0x0417_2710_1980;
 const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
+const ACTION_SCRAPE: u32 = 2;
 const ACTION_ERROR: u32 = 3;
+/// Torrents asked about in one packet: what fits a tunnel's MTU. BEP 15 allows 74.
+const SCRAPE_MAX: usize = 64;
 /// Waits for each attempt; BEP 15 suggests 15 s doubling, which is far too slow for streaming.
 const ATTEMPT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(4), Duration::from_secs(8)];
 /// Largest response read: the header plus 300 IPv6 peers.
@@ -34,6 +38,94 @@ const MAX_PEERS: usize = 200;
 const BOOTSTRAP_PEERS: usize = 20;
 /// Longest error message kept from a tracker.
 const MAX_ERROR_CHARS: usize = 200;
+
+/// What is asked of a tracker once connected to it.
+trait Question: Sync {
+    type Answer;
+    fn packet(&self, connection_id: u64, tid: u32) -> Vec<u8>;
+    fn parse(&self, reply: &[u8], tid: u32, ipv6: bool) -> Result<Self::Answer, String>;
+}
+
+impl Question for AnnounceRequest {
+    type Answer = Announced;
+
+    fn packet(&self, connection_id: u64, tid: u32) -> Vec<u8> {
+        announce_request(connection_id, tid, self)
+    }
+
+    fn parse(&self, reply: &[u8], tid: u32, ipv6: bool) -> Result<Announced, String> {
+        parse_announce(reply, tid, ipv6)
+    }
+}
+
+/// How many peers a tracker knows for a torrent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Peers with the whole torrent.
+    pub seeders: u32,
+    /// Peers still downloading it.
+    pub leechers: u32,
+}
+
+struct Scrape<'a>(&'a [[u8; 20]]);
+
+impl Question for Scrape<'_> {
+    type Answer = Vec<([u8; 20], Counts)>;
+
+    fn packet(&self, connection_id: u64, tid: u32) -> Vec<u8> {
+        let mut p = connection_id.to_be_bytes().to_vec();
+        p.extend_from_slice(&ACTION_SCRAPE.to_be_bytes());
+        p.extend_from_slice(&tid.to_be_bytes());
+        p.extend_from_slice(self.0.as_flattened());
+        p
+    }
+
+    fn parse(&self, reply: &[u8], tid: u32, _ipv6: bool) -> Result<Self::Answer, String> {
+        check_header(reply, ACTION_SCRAPE, tid)?;
+        Ok(self
+            .0
+            .iter()
+            .zip(reply[8..].chunks_exact(12))
+            .filter_map(|(hash, entry)| {
+                let counts = Counts {
+                    seeders: u32_at(entry, 0)?,
+                    leechers: u32_at(entry, 8)?,
+                };
+                Some((*hash, counts))
+            })
+            .collect())
+    }
+}
+
+/// Asks the UDP `trackers` about `hashes` at the same time. Each torrent gets the highest
+/// counts any of them gave; one nobody answered for in time is left out.
+pub(crate) async fn scrape_all(
+    network: Option<&Network>,
+    trackers: &[Url],
+    hashes: &[[u8; 20]],
+    allow_local: bool,
+    deadline: Duration,
+) -> HashMap<[u8; 20], Counts> {
+    let mut scrapes: FuturesUnordered<_> = trackers
+        .iter()
+        .filter(|url| url.scheme() == "udp")
+        .flat_map(|url| hashes.chunks(SCRAPE_MAX).map(move |some| (url, some)))
+        .map(|(url, some)| async move { ask(network, url, &Scrape(some), allow_local).await })
+        .collect();
+    let mut found: HashMap<[u8; 20], Counts> = HashMap::new();
+    let gather = async {
+        while let Some(answer) = scrapes.next().await {
+            for (hash, counts) in answer.unwrap_or_default() {
+                let best = found.entry(hash).or_default();
+                best.seeders = best.seeders.max(counts.seeders);
+                best.leechers = best.leechers.max(counts.leechers);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(deadline, gather).await;
+    found
+}
+
 /// Announces to the UDP tracker at `url` (`udp://host:port/...`), through `network` if given.
 ///
 /// `allow_local` also lets it reach a tracker on the user's own network: only for tests.
@@ -48,6 +140,15 @@ pub async fn announce(
     request: &AnnounceRequest,
     allow_local: bool,
 ) -> Result<Announced, String> {
+    ask(network, url, request, allow_local).await
+}
+
+async fn ask<Q: Question>(
+    network: Option<&Network>,
+    url: &Url,
+    request: &Q,
+    allow_local: bool,
+) -> Result<Q::Answer, String> {
     if url.scheme() != "udp" {
         return Err("not a UDP tracker".into());
     }
@@ -69,7 +170,7 @@ pub async fn announce(
         // Only SOCKS5 remote DNS needs a domain-addressed relay request.
         match network.resolve_host(host, port).await {
             Ok(addresses) => {
-                return announce_addresses(Some(network), addresses, request, allow_local).await;
+                return ask_addresses(Some(network), addresses, request, allow_local).await;
             }
             Err(torrentplayer_net::NetError::Unsupported(_)) => {}
             Err(error) => return Err(format!("cannot resolve the tracker: {error}")),
@@ -81,7 +182,7 @@ pub async fn announce(
         if matches!(target, torrentplayer_net::socks5::Target::Addr(a) if !is_public_ip(a.ip())) {
             return Err("the tracker has no public address".into());
         }
-        return announce_socket(&socket, target, request, &|| lease.is_valid()).await;
+        return ask_socket(&socket, target, request, &|| lease.is_valid()).await;
     }
     let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
@@ -90,7 +191,7 @@ pub async fn announce(
             .map_err(|e| format!("cannot resolve the tracker: {e}"))?
             .collect(),
     };
-    announce_addresses(None, addrs, request, allow_local).await
+    ask_addresses(None, addrs, request, allow_local).await
 }
 
 fn is_localhost(host: &str) -> bool {
@@ -98,12 +199,12 @@ fn is_localhost(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
 }
 
-async fn announce_addresses(
+async fn ask_addresses<Q: Question>(
     network: Option<&Network>,
     addrs: Vec<SocketAddr>,
-    request: &AnnounceRequest,
+    request: &Q,
     allow_local: bool,
-) -> Result<Announced, String> {
+) -> Result<Q::Answer, String> {
     let mut last = String::from("the tracker has no public address");
     // IPv4 first: most trackers and VPN tunnels have it.
     let mut candidates: Vec<SocketAddr> = addrs
@@ -112,7 +213,7 @@ async fn announce_addresses(
         .collect();
     candidates.sort_by_key(SocketAddr::is_ipv6);
     for target in candidates.into_iter().take(2) {
-        match announce_to(network, target, request).await {
+        match ask_at(network, target, request).await {
             Ok(announced) => return Ok(announced),
             Err(error) => last = error,
         }
@@ -167,7 +268,7 @@ async fn collect_peers(
 
 /// Where a socket to `target` opened without a network manager binds: every interface, or
 /// loopback for a loopback target. Real announces go only to public addresses (see
-/// `announce_addresses`); tests announce to trackers on loopback.
+/// `ask_addresses`); tests announce to trackers on loopback.
 fn local_for(target: SocketAddr) -> SocketAddr {
     let ip: IpAddr = match (target.ip().is_loopback(), target.is_ipv4()) {
         (false, true) => Ipv4Addr::UNSPECIFIED.into(),
@@ -178,11 +279,11 @@ fn local_for(target: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
-async fn announce_to(
+async fn ask_at<Q: Question>(
     network: Option<&Network>,
     target: SocketAddr,
-    request: &AnnounceRequest,
-) -> Result<Announced, String> {
+    request: &Q,
+) -> Result<Q::Answer, String> {
     let (socket, lease) = if let Some(network) = network {
         let (socket, lease) = network
             .udp_socket(target)
@@ -204,7 +305,7 @@ async fn announce_to(
             .is_none_or(torrentplayer_net::Lease::is_valid)
     };
 
-    announce_socket(
+    ask_socket(
         &socket,
         torrentplayer_net::socks5::Target::Addr(target),
         request,
@@ -213,19 +314,19 @@ async fn announce_to(
     .await
 }
 
-async fn announce_socket(
+async fn ask_socket<Q: Question>(
     socket: &torrentplayer_net::DatagramSocket,
     target: torrentplayer_net::socks5::Target,
-    request: &AnnounceRequest,
+    request: &Q,
     still_allowed: &(dyn Fn() -> bool + Sync),
-) -> Result<Announced, String> {
+) -> Result<Q::Answer, String> {
     let tid = transaction_id()?;
     let connect = connect_request(tid);
     let (reply, peer) = exchange(socket, &target, &connect, still_allowed).await?;
     let connection_id = parse_connect(&reply, tid)?;
 
     let tid = transaction_id()?;
-    let packet = announce_request(connection_id, tid, request);
+    let packet = request.packet(connection_id, tid);
     let (reply, _) = exchange(
         socket,
         &torrentplayer_net::socks5::Target::Addr(peer),
@@ -233,7 +334,7 @@ async fn announce_socket(
         still_allowed,
     )
     .await?;
-    parse_announce(&reply, tid, peer.is_ipv6())
+    request.parse(&reply, tid, peer.is_ipv6())
 }
 
 /// Sends `packet` and waits for a reply from `target`, retrying once.
@@ -609,7 +710,7 @@ mod tests {
             port: 6881,
             ..AnnounceRequest::lookup([3; 20])
         };
-        let announced = announce_to(None, addr, &request).await.unwrap();
+        let announced = ask_at(None, addr, &request).await.unwrap();
         assert_eq!(announced.peers, vec!["8.8.4.4:6882".parse().unwrap()]);
         assert_eq!(announced.interval, Duration::from_secs(1800));
         server.await.unwrap();

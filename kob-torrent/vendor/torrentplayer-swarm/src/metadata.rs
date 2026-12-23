@@ -4,7 +4,7 @@
 //! path. Many peers are asked at once: most addresses in a public swarm do not answer, and the
 //! first complete answer that matches the info hash wins.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ use crate::magnet::Magnet;
 use crate::metainfo::{Metainfo, MetainfoError};
 use crate::peer::{self, PeerError};
 use crate::torrent::{Swarm, SwarmConfig, allowed_trackers};
+use crate::udp_tracker::Counts;
 use crate::wire::{self, MAX_FRAME, Message};
 
 /// Metadata travels in pieces of this size.
@@ -88,6 +89,24 @@ impl Swarm {
             meta,
             peers,
         })
+    }
+
+    /// How many peers the UDP ones of `trackers` know for each torrent, whichever says most.
+    /// Torrents none of them answers for within `deadline` are left out.
+    pub async fn scrape(
+        &self,
+        trackers: &[url::Url],
+        hashes: &[[u8; 20]],
+        deadline: Duration,
+    ) -> HashMap<[u8; 20], Counts> {
+        crate::udp_tracker::scrape_all(
+            self.cfg.network.as_ref(),
+            trackers,
+            hashes,
+            self.cfg.allow_local_trackers,
+            deadline,
+        )
+        .await
     }
 
     async fn ask_swarm(&self, magnet: &Magnet) -> Option<(Vec<u8>, Vec<SocketAddr>)> {

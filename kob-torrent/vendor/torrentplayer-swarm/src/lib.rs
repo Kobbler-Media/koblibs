@@ -53,3 +53,4 @@ pub use metainfo::{
 pub use reader::FileReader;
 pub use sched::SchedulerConfig;
 pub use torrent::{PlaybackEstimate, Swarm, SwarmConfig, SwarmError, SwarmStats, Torrent};
+pub use udp_tracker::Counts;

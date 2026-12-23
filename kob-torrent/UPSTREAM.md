@@ -28,6 +28,7 @@ workspace depends on this one.
 | 2 | Pieces are written in place into the torrent's real files, and `Torrent::file_path` says where | Upstream keeps an append-only piece cache; a finished download would need a second copy to import |
 | 3 | Our own tracker announcer (`started`, `completed`, `stopped`, true `left`) and client identity | librqbit's never sends `completed` or `stopped` over HTTP and counts a finished torrent as missing after a restart; we must not pass as TorrentPlayer |
 | 4 | `Magnet` and `Swarm::fetch_metadata` (BEP 9) on the engine's own network path | Upstream resolves magnets with a full librqbit session beside the engine |
+| 5 | `Swarm::scrape`: seeder counts for many torrents in one packet per tracker | Search results carry stale counts; upstream has no scrape |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 
