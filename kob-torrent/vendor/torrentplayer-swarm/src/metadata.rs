@@ -11,18 +11,19 @@ use std::time::Duration;
 
 use bytes::{Buf as _, BytesMut};
 use sha1::Digest as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use torrentplayer_net::Network;
 
 use crate::announce::AnnounceRequest;
 use crate::bencode::{self, Value};
+use crate::dial::{Connected, Dialer};
 use crate::magnet::Magnet;
 use crate::metainfo::{Metainfo, MetainfoError};
-use crate::peer::{self, PeerError};
-use crate::torrent::{Swarm, SwarmConfig, allowed_trackers};
+use crate::peer::PeerError;
+use crate::stream::PeerStream;
+use crate::torrent::{Swarm, allowed_trackers};
 use crate::udp_tracker::Counts;
 use crate::wire::{self, MAX_FRAME, Message};
 
@@ -122,9 +123,9 @@ impl Swarm {
             while asked.len() < MAX_AT_ONCE
                 && let Some(addr) = waiting.pop_front()
             {
-                let cfg = Arc::clone(&self.cfg);
+                let dialer = Arc::clone(&self.dialer);
                 let (info_hash, peer_id) = (magnet.info_hash, self.peer_id);
-                asked.spawn(async move { (addr, ask(&cfg, addr, info_hash, peer_id).await) });
+                asked.spawn(async move { (addr, ask(&dialer, addr, info_hash, peer_id).await) });
             }
             tokio::select! {
                 peer = rx.recv(), if searching => match peer {
@@ -202,18 +203,31 @@ fn torrent_file(info: &[u8], magnet: &Magnet) -> Vec<u8> {
 
 /// Fetches the info dictionary from one peer; what it returns matches `info_hash`.
 async fn ask(
-    cfg: &SwarmConfig,
+    dialer: &Dialer,
     addr: SocketAddr,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
 ) -> Result<Vec<u8>, PeerError> {
-    let (tcp, mut lease) = peer::open(cfg, addr, cfg.connect_timeout).await?;
-    let (tcp, _, extensions) = peer::handshake(cfg, &info_hash, &peer_id, tcp).await?;
+    let Connected {
+        stream,
+        mut lease,
+        extensions,
+        ..
+    } = dialer
+        .connect(
+            addr,
+            dialer.cfg.connect_timeout,
+            &info_hash,
+            &peer_id,
+            false,
+            |_| {},
+        )
+        .await?;
     if !extensions {
         return Err(PeerError::Invalid("peer without extensions"));
     }
     let info = tokio::select! {
-        info = tokio::time::timeout(PEER_TIMEOUT, download(tcp)) => {
+        info = tokio::time::timeout(PEER_TIMEOUT, download(stream)) => {
             info.map_err(|_| PeerError::Timeout)??
         }
         // The network mode changed or the kill switch engaged.
@@ -312,10 +326,10 @@ fn extended(id: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
-async fn download(mut tcp: TcpStream) -> Result<Vec<u8>, PeerError> {
+async fn download(mut stream: PeerStream) -> Result<Vec<u8>, PeerError> {
     let mut out = Vec::new();
     extended(0, EXTENDED_HANDSHAKE, &mut out);
-    tcp.write_all(&out).await?;
+    stream.write.send(&mut out).await?;
     let mut buf = BytesMut::with_capacity(32 * 1024);
     let mut transfer: Option<Transfer> = None;
     loop {
@@ -349,8 +363,8 @@ async fn download(mut tcp: TcpStream) -> Result<Vec<u8>, PeerError> {
             }
             buf.advance(used);
         }
-        tcp.write_all(&out).await?;
-        if tcp.read_buf(&mut buf).await? == 0 {
+        stream.write.send(&mut out).await?;
+        if stream.read.read_buf(&mut buf).await? == 0 {
             return Err(PeerError::Invalid("connection: closed early"));
         }
     }

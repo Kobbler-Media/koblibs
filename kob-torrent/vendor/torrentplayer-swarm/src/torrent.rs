@@ -20,6 +20,7 @@ use tracing::{debug, info, trace};
 
 use crate::announce::{AnnounceRequest, Announcer, Announces, TrackerEvent};
 use crate::dht::DhtNode;
+use crate::dial::Dialer;
 use crate::identity::{USER_AGENT, generate_peer_id};
 use crate::limit::RateLimiter;
 use crate::metainfo::{BLOCK_LEN, Metainfo};
@@ -30,6 +31,7 @@ use crate::sched::{
     Scheduler, SchedulerConfig,
 };
 use crate::store::{CacheFile, PieceStore};
+use crate::stream::PeerStream;
 use crate::wire::{self, HANDSHAKE_LEN, Outgoing};
 
 /// How often the driver re-plans, refills queues, and checks timeouts.
@@ -116,6 +118,9 @@ pub struct SwarmConfig {
     /// Port announced to trackers while incoming connections are not accepted (trackers reject
     /// port 0). While they are, the listening port is announced instead.
     pub announce_port: u16,
+    /// Reach peers over uTP (BEP 29) as well as TCP, wherever the network policy allows UDP.
+    /// Off by default.
+    pub enable_utp: bool,
     /// Serve peers that connect to us, from the network manager's listener
     /// (`torrentplayer_net::Network::incoming_peers`), when incoming connections are turned on
     /// there. Needs `network`. Only one engine per network should accept them.
@@ -156,6 +161,7 @@ impl SwarmConfig {
             enable_dht: false,
             dht_state_file: None,
             announce_port: 6881,
+            enable_utp: false,
             accept_incoming: false,
             scheduler: SchedulerConfig::default(),
             download_limit_bps: None,
@@ -292,6 +298,7 @@ impl Smoothed {
 #[derive(Clone)]
 pub struct Swarm {
     pub(crate) cfg: Arc<SwarmConfig>,
+    pub(crate) dialer: Arc<Dialer>,
     limiter: Option<Arc<RateLimiter>>,
     upload_limiter: Arc<RateLimiter>,
     upload_slots: Arc<Semaphore>,
@@ -359,6 +366,7 @@ impl Swarm {
                 cancel.clone(),
             ));
         }
+        let cfg = Arc::new(cfg);
         Ok(Self {
             // Always present, so the limit can be set later (see `Swarm::set_download_limit`).
             limiter: Some(Arc::new(
@@ -371,7 +379,8 @@ impl Swarm {
             ),
             upload_slots: Arc::new(Semaphore::new(MAX_UPLOAD_READS)),
             piece_budget: PieceBudget::new(cfg.scheduler.max_in_progress_bytes),
-            cfg: Arc::new(cfg),
+            dialer: Arc::new(Dialer::new(Arc::clone(&cfg))),
+            cfg,
             peer_id: generate_peer_id(),
             key: getrandom::u32().unwrap_or_default(),
             http,
@@ -417,6 +426,7 @@ impl Swarm {
             meta: Arc::clone(&meta),
             store,
             cfg: Arc::clone(&self.cfg),
+            dialer: Arc::clone(&self.dialer),
             limiter: self.limiter.clone(),
             upload_limiter: Arc::clone(&self.upload_limiter),
             upload_slots: Arc::clone(&self.upload_slots),
@@ -921,6 +931,8 @@ struct Known {
     tried: bool,
     /// A connection to it worked at some point.
     worked: bool,
+    /// Its last handshake was encrypted.
+    encrypted: bool,
 }
 
 impl Candidates {
@@ -998,6 +1010,16 @@ impl Candidates {
         self.active.insert(addr);
         *self.wasted.entry(network(addr.ip())).or_default() += 1;
         Some((addr, first))
+    }
+
+    pub(crate) fn takes_encrypted(&self, addr: SocketAddr) -> bool {
+        self.known.get(&addr).is_some_and(|k| k.encrypted)
+    }
+
+    pub(crate) fn set_encrypted(&mut self, addr: SocketAddr, encrypted: bool) {
+        if let Some(known) = self.known.get_mut(&addr) {
+            known.encrypted = encrypted;
+        }
     }
 
     /// Records how a connection to `addr` ended and schedules the next attempt.
@@ -1155,6 +1177,7 @@ pub(crate) struct Shared {
     pub(crate) sched: Mutex<Scheduler>,
     pub(crate) store: PieceStore,
     pub(crate) cfg: Arc<SwarmConfig>,
+    pub(crate) dialer: Arc<Dialer>,
     pub(crate) limiter: Option<Arc<RateLimiter>>,
     /// Upload limit shared by every torrent in this engine.
     pub(crate) upload_limiter: Arc<RateLimiter>,
@@ -1727,7 +1750,7 @@ async fn accept_incoming(
             peer = incoming.next() => peer,
         };
         let Some(IncomingPeer {
-            mut stream,
+            stream,
             addr,
             mut lease,
         }) = peer
@@ -1740,15 +1763,14 @@ async fn accept_incoming(
         };
         let torrents = Arc::clone(&torrents);
         tokio::spawn(async move {
-            let mut theirs = [0u8; HANDSHAKE_LEN];
             let read = tokio::select! {
                 () = lease.revoked() => return,
-                read = tokio::time::timeout(timeout, stream.read_exact(&mut theirs)) => read,
+                read = tokio::time::timeout(timeout, read_handshake(stream, &torrents)) => read,
             };
             drop(permit);
-            if !matches!(read, Ok(Ok(_))) {
+            let Ok(Ok((stream, encrypted, theirs))) = read else {
                 return;
-            }
+            };
             let shared = wire::handshake_info_hash(&theirs).and_then(|hash| {
                 torrents
                     .lock()
@@ -1757,12 +1779,33 @@ async fn accept_incoming(
                     .and_then(|t| t.shared.upgrade())
             });
             if let Some(shared) = shared {
-                crate::peer::accept(shared, stream, addr, lease, theirs).await;
+                crate::peer::accept(shared, stream, addr, lease, encrypted, theirs).await;
             } else {
                 trace!(%addr, "incoming peer for an unknown torrent; closing");
             }
         });
     }
+}
+
+/// Reads what a peer that connected to us sends first, which may turn out to be encrypted.
+async fn read_handshake(
+    tcp: tokio::net::TcpStream,
+    torrents: &Registry,
+) -> io::Result<(PeerStream, bool, [u8; HANDSHAKE_LEN])> {
+    let mut stream = PeerStream::from(tcp);
+    let encrypted = !wire::starts_handshake(stream.read.peek(wire::PROTOCOL_LEN).await?);
+    if encrypted {
+        let hashes: Vec<_> = torrents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        stream = crate::mse::respond(stream, &hashes).await?;
+    }
+    let mut theirs = [0; HANDSHAKE_LEN];
+    stream.read.read_exact(&mut theirs).await?;
+    Ok((stream, encrypted, theirs))
 }
 
 fn connect_more(shared: &Arc<Shared>, live: usize) {
@@ -1834,9 +1877,9 @@ impl Shared {
         self.web_seeds.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Called by a peer task when its TCP connection attempt ends; `connected` if the handshake
+    /// Called by a peer task when its connection attempt ends; `connected` if the handshake
     /// follows, which no longer holds a connection slot.
-    pub(crate) fn tcp_finished(&self, connected: bool) {
+    pub(crate) fn dial_finished(&self, connected: bool) {
         let mut c = self.candidates();
         c.connecting = c.connecting.saturating_sub(1);
         if connected {
@@ -1911,7 +1954,7 @@ impl Shared {
         }
     }
 
-    /// Called by a peer task when the handshake after [`Shared::tcp_finished`] ends.
+    /// Called by a peer task when the handshake after [`Shared::dial_finished`] ends.
     pub(crate) fn handshake_finished(&self) {
         let mut c = self.candidates();
         c.handshaking = c.handshaking.saturating_sub(1);

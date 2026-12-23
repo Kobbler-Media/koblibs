@@ -1,0 +1,1782 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kobbler-Media <dev@kobbler.invalid>
+Date: Wed, 23 Dec 2026 18:20:21 +1100
+Subject: [PATCH] Peers that insist on encryption, or are only on uTP, are
+ reached
+
+---
+ crates/torrentplayer-net/src/tunnel.rs     |   3 +
+ crates/torrentplayer-swarm/Cargo.toml      |   3 +
+ crates/torrentplayer-swarm/src/dial.rs     | 187 +++++++++++++
+ crates/torrentplayer-swarm/src/lib.rs      |   4 +
+ crates/torrentplayer-swarm/src/metadata.rs |  42 ++-
+ crates/torrentplayer-swarm/src/mse.rs      | 299 +++++++++++++++++++++
+ crates/torrentplayer-swarm/src/peer.rs     | 150 ++++-------
+ crates/torrentplayer-swarm/src/stream.rs   | 117 ++++++++
+ crates/torrentplayer-swarm/src/torrent.rs  |  63 ++++-
+ crates/torrentplayer-swarm/src/utp.rs      | 241 +++++++++++++++++
+ crates/torrentplayer-swarm/src/wire.rs     |   8 +
+ crates/torrentplayer-swarm/tests/reach.rs  | 252 +++++++++++++++++
+ 12 files changed, 1250 insertions(+), 119 deletions(-)
+ create mode 100644 crates/torrentplayer-swarm/src/dial.rs
+ create mode 100644 crates/torrentplayer-swarm/src/mse.rs
+ create mode 100644 crates/torrentplayer-swarm/src/stream.rs
+ create mode 100644 crates/torrentplayer-swarm/src/utp.rs
+ create mode 100644 crates/torrentplayer-swarm/tests/reach.rs
+
+diff --git a/crates/torrentplayer-net/src/tunnel.rs b/crates/torrentplayer-net/src/tunnel.rs
+index 90d5b3a..542dbc0 100644
+--- a/crates/torrentplayer-net/src/tunnel.rs
++++ b/crates/torrentplayer-net/src/tunnel.rs
+@@ -694,6 +694,9 @@ fn interface_options(loopback_only: bool) -> tokio_wireguard::interface::Options
+     // A peer sends at most one window per round trip: 64 KiB is 0.3 MB/s from another continent.
+     // Pages are only taken as data arrives, so idle peers cost nothing.
+     options.tcp.recv_buffer_size = 1 << 20;
++    // One uTP socket carries every peer reached that way.
++    options.udp.recv_buffer_size = 1 << 20;
++    options.udp.send_buffer_size = 256 * 1024;
+     options.tcp.send_buffer_size = 256 * 1024;
+     options.tcp.timeout = Some(Duration::from_secs(120));
+     options.tcp.keep_alive = Some(Duration::from_secs(30));
+diff --git a/crates/torrentplayer-swarm/Cargo.toml b/crates/torrentplayer-swarm/Cargo.toml
+index bb9a192..d39911f 100644
+--- a/crates/torrentplayer-swarm/Cargo.toml
++++ b/crates/torrentplayer-swarm/Cargo.toml
+@@ -15,6 +15,9 @@ futures-util.workspace = true
+ getrandom.workspace = true
+ librqbit-core.workspace = true
+ librqbit-dht.workspace = true
++librqbit-dualstack-sockets.workspace = true
++librqbit-utp.workspace = true
++num-bigint.workspace = true
+ torrentplayer-net.workspace = true
+ reqwest.workspace = true
+ serde.workspace = true
+diff --git a/crates/torrentplayer-swarm/src/dial.rs b/crates/torrentplayer-swarm/src/dial.rs
+new file mode 100644
+index 0000000..eece777
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/dial.rs
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! Reaching a peer: TCP and uTP side by side, and encrypted if the peer insists on it.
++
++use std::io;
++use std::net::SocketAddr;
++use std::sync::Arc;
++use std::time::Duration;
++
++use tokio::io::AsyncReadExt as _;
++use tokio::net::TcpStream;
++use torrentplayer_net::Lease;
++
++use crate::mse;
++use crate::peer::PeerError;
++use crate::stream::PeerStream;
++use crate::torrent::SwarmConfig;
++use crate::utp::Utp;
++use crate::wire::{self, HANDSHAKE_LEN};
++
++/// TCP's head start: most peers take both, and it is the faster one.
++const TCP_FIRST: Duration = Duration::from_millis(250);
++
++type Opened = Result<(PeerStream, Option<Lease>), PeerError>;
++
++/// A peer that completed the handshake.
++pub(crate) struct Connected {
++    pub(crate) stream: PeerStream,
++    pub(crate) lease: Option<Lease>,
++    pub(crate) peer_id: [u8; 20],
++    /// Whether it supports the extension protocol.
++    pub(crate) extensions: bool,
++    pub(crate) encrypted: bool,
++}
++
++pub(crate) struct Dialer {
++    pub(crate) cfg: Arc<SwarmConfig>,
++    utp: Option<Utp>,
++}
++
++impl Dialer {
++    pub(crate) fn new(cfg: Arc<SwarmConfig>) -> Self {
++        let utp = cfg.enable_utp.then(|| Utp::new(cfg.network.clone()));
++        Self { cfg, utp }
++    }
++
++    /// Connects to `addr` (each way of reaching it gets `timeout`) and exchanges handshakes,
++    /// `encrypted` or not. A peer that hangs up on that is tried every other way at once. Calls
++    /// `opened` when the first connection is made, or failed.
++    pub(crate) async fn connect(
++        &self,
++        addr: SocketAddr,
++        timeout: Duration,
++        info_hash: &[u8; 20],
++        our_id: &[u8; 20],
++        encrypted: bool,
++        opened: impl FnOnce(bool),
++    ) -> Result<Connected, PeerError> {
++        let first = self.open(addr, timeout).await;
++        opened(first.is_ok());
++        let shake = |stream, encrypted| self.handshake(stream, info_hash, our_id, encrypted);
++        let shaken = shake(first?, encrypted).await;
++        if !matches!(shaken, Err(PeerError::HungUp)) {
++            return shaken;
++        }
++        let timeout = self.cfg.connect_timeout;
++        let tcp = async { shake(self.open_tcp(addr, timeout).await?, !encrypted).await };
++        // Clients that take only uTP often still accept TCP, to hang up.
++        let utp = async {
++            let shaken = shake(self.open_utp(addr, timeout).await?, encrypted).await;
++            if !matches!(shaken, Err(PeerError::HungUp)) {
++                return shaken;
++            }
++            shake(self.open_utp(addr, timeout).await?, !encrypted).await
++        };
++        // Rare, and too large to carry in every peer's task.
++        Box::pin(either(tcp, utp)).await
++    }
++
++    async fn open(&self, addr: SocketAddr, timeout: Duration) -> Opened {
++        let tcp = self.open_tcp(addr, timeout);
++        if self.utp.is_none() {
++            return tcp.await;
++        }
++        tokio::pin!(tcp);
++        match tokio::time::timeout(TCP_FIRST, &mut tcp).await {
++            Ok(Ok(opened)) => Ok(opened),
++            Ok(Err(error)) => self.open_utp(addr, timeout).await.or(Err(error)),
++            Err(_) => either(tcp, self.open_utp(addr, timeout)).await,
++        }
++    }
++
++    async fn open_utp(&self, addr: SocketAddr, timeout: Duration) -> Opened {
++        let utp = self.utp.as_ref().ok_or(PeerError::HungUp)?;
++        Ok(tokio::time::timeout(timeout, utp.connect(addr))
++            .await
++            .map_err(|_| PeerError::Timeout)??)
++    }
++
++    async fn open_tcp(&self, addr: SocketAddr, timeout: Duration) -> Opened {
++        let (tcp, lease) = if let Some(network) = &self.cfg.network {
++            // A proxy makes its own connection to the peer after ours, so allow it twice as long.
++            let limit = if network.policy().protected {
++                timeout * 2
++            } else {
++                timeout
++            };
++            let (tcp, lease) = tokio::time::timeout(limit, network.connect(addr))
++                .await
++                .map_err(|_| PeerError::Timeout)??;
++            (tcp, Some(lease))
++        } else {
++            let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
++                .await
++                .map_err(|_| PeerError::Timeout)??;
++            (tcp, None)
++        };
++        tcp.set_nodelay(true)?;
++        Ok((tcp.into(), lease))
++    }
++
++    async fn handshake(
++        &self,
++        (stream, lease): (PeerStream, Option<Lease>),
++        info_hash: &[u8; 20],
++        our_id: &[u8; 20],
++        encrypted: bool,
++    ) -> Result<Connected, PeerError> {
++        let exchange = exchange(stream, info_hash, our_id, encrypted);
++        let (stream, theirs) = tokio::time::timeout(self.cfg.handshake_timeout, exchange)
++            .await
++            .map_err(|_| PeerError::Timeout)?
++            .map_err(|error| match error.kind() {
++                io::ErrorKind::UnexpectedEof
++                | io::ErrorKind::ConnectionReset
++                | io::ErrorKind::ConnectionAborted
++                | io::ErrorKind::BrokenPipe => PeerError::HungUp,
++                _ => PeerError::Io(error),
++            })?;
++        let peer_id = wire::check_handshake(&theirs, info_hash)?;
++        if peer_id == *our_id {
++            return Err(PeerError::SelfConnection);
++        }
++        Ok(Connected {
++            stream,
++            lease,
++            peer_id,
++            extensions: wire::supports_extensions(&theirs),
++            encrypted,
++        })
++    }
++}
++
++/// Whichever succeeds first, or how `a` failed.
++async fn either<T, E>(
++    a: impl Future<Output = Result<T, E>>,
++    b: impl Future<Output = Result<T, E>>,
++) -> Result<T, E> {
++    tokio::pin!(a, b);
++    tokio::select! {
++        done = &mut a => match done {
++            Ok(done) => Ok(done),
++            Err(error) => b.await.or(Err(error)),
++        },
++        done = &mut b => match done {
++            Ok(done) => Ok(done),
++            Err(_) => a.await,
++        },
++    }
++}
++
++async fn exchange(
++    mut stream: PeerStream,
++    info_hash: &[u8; 20],
++    our_id: &[u8; 20],
++    encrypted: bool,
++) -> io::Result<(PeerStream, [u8; HANDSHAKE_LEN])> {
++    let mut ours = wire::handshake(info_hash, our_id);
++    if encrypted {
++        stream = mse::initiate(stream, info_hash, &ours).await?;
++    } else {
++        stream.write.send(&mut ours).await?;
++    }
++    let mut theirs = [0; HANDSHAKE_LEN];
++    stream.read.read_exact(&mut theirs).await?;
++    Ok((stream, theirs))
++}
+diff --git a/crates/torrentplayer-swarm/src/lib.rs b/crates/torrentplayer-swarm/src/lib.rs
+index ba16a53..c1dd453 100644
+--- a/crates/torrentplayer-swarm/src/lib.rs
++++ b/crates/torrentplayer-swarm/src/lib.rs
+@@ -24,22 +24,26 @@ mod bencode;
+ mod bits;
+ mod dht;
+ mod dht_transport;
++mod dial;
+ mod files;
+ mod identity;
+ mod limit;
+ mod magnet;
+ mod metadata;
+ mod metainfo;
++mod mse;
+ mod peer;
+ mod pex;
+ mod reader;
+ mod reload;
+ pub mod sched;
+ mod store;
++mod stream;
+ 
+ pub mod http_tracker;
+ mod torrent;
+ pub mod udp_tracker;
++mod utp;
+ mod webseed;
+ mod wire;
+ 
+diff --git a/crates/torrentplayer-swarm/src/metadata.rs b/crates/torrentplayer-swarm/src/metadata.rs
+index 86f04ba..b1d35d2 100644
+--- a/crates/torrentplayer-swarm/src/metadata.rs
++++ b/crates/torrentplayer-swarm/src/metadata.rs
+@@ -11,18 +11,19 @@ use std::time::Duration;
+ 
+ use bytes::{Buf as _, BytesMut};
+ use sha1::Digest as _;
+-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+-use tokio::net::TcpStream;
++use tokio::io::AsyncReadExt as _;
+ use tokio::sync::mpsc;
+ use tokio::task::JoinSet;
+ use torrentplayer_net::Network;
+ 
+ use crate::announce::AnnounceRequest;
+ use crate::bencode::{self, Value};
++use crate::dial::{Connected, Dialer};
+ use crate::magnet::Magnet;
+ use crate::metainfo::{Metainfo, MetainfoError};
+-use crate::peer::{self, PeerError};
+-use crate::torrent::{Swarm, SwarmConfig, allowed_trackers};
++use crate::peer::PeerError;
++use crate::stream::PeerStream;
++use crate::torrent::{Swarm, allowed_trackers};
+ use crate::udp_tracker::Counts;
+ use crate::wire::{self, MAX_FRAME, Message};
+ 
+@@ -122,9 +123,9 @@ impl Swarm {
+             while asked.len() < MAX_AT_ONCE
+                 && let Some(addr) = waiting.pop_front()
+             {
+-                let cfg = Arc::clone(&self.cfg);
++                let dialer = Arc::clone(&self.dialer);
+                 let (info_hash, peer_id) = (magnet.info_hash, self.peer_id);
+-                asked.spawn(async move { (addr, ask(&cfg, addr, info_hash, peer_id).await) });
++                asked.spawn(async move { (addr, ask(&dialer, addr, info_hash, peer_id).await) });
+             }
+             tokio::select! {
+                 peer = rx.recv(), if searching => match peer {
+@@ -202,18 +203,31 @@ fn torrent_file(info: &[u8], magnet: &Magnet) -> Vec<u8> {
+ 
+ /// Fetches the info dictionary from one peer; what it returns matches `info_hash`.
+ async fn ask(
+-    cfg: &SwarmConfig,
++    dialer: &Dialer,
+     addr: SocketAddr,
+     info_hash: [u8; 20],
+     peer_id: [u8; 20],
+ ) -> Result<Vec<u8>, PeerError> {
+-    let (tcp, mut lease) = peer::open(cfg, addr, cfg.connect_timeout).await?;
+-    let (tcp, _, extensions) = peer::handshake(cfg, &info_hash, &peer_id, tcp).await?;
++    let Connected {
++        stream,
++        mut lease,
++        extensions,
++        ..
++    } = dialer
++        .connect(
++            addr,
++            dialer.cfg.connect_timeout,
++            &info_hash,
++            &peer_id,
++            false,
++            |_| {},
++        )
++        .await?;
+     if !extensions {
+         return Err(PeerError::Invalid("peer without extensions"));
+     }
+     let info = tokio::select! {
+-        info = tokio::time::timeout(PEER_TIMEOUT, download(tcp)) => {
++        info = tokio::time::timeout(PEER_TIMEOUT, download(stream)) => {
+             info.map_err(|_| PeerError::Timeout)??
+         }
+         // The network mode changed or the kill switch engaged.
+@@ -312,10 +326,10 @@ fn extended(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+     out.extend_from_slice(payload);
+ }
+ 
+-async fn download(mut tcp: TcpStream) -> Result<Vec<u8>, PeerError> {
++async fn download(mut stream: PeerStream) -> Result<Vec<u8>, PeerError> {
+     let mut out = Vec::new();
+     extended(0, EXTENDED_HANDSHAKE, &mut out);
+-    tcp.write_all(&out).await?;
++    stream.write.send(&mut out).await?;
+     let mut buf = BytesMut::with_capacity(32 * 1024);
+     let mut transfer: Option<Transfer> = None;
+     loop {
+@@ -349,8 +363,8 @@ async fn download(mut tcp: TcpStream) -> Result<Vec<u8>, PeerError> {
+             }
+             buf.advance(used);
+         }
+-        tcp.write_all(&out).await?;
+-        if tcp.read_buf(&mut buf).await? == 0 {
++        stream.write.send(&mut out).await?;
++        if stream.read.read_buf(&mut buf).await? == 0 {
+             return Err(PeerError::Invalid("connection: closed early"));
+         }
+     }
+diff --git a/crates/torrentplayer-swarm/src/mse.rs b/crates/torrentplayer-swarm/src/mse.rs
+new file mode 100644
+index 0000000..4d28234
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/mse.rs
+@@ -0,0 +1,299 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! Message Stream Encryption, the obfuscation some peers insist on. It hides the protocol from
++//! middleboxes and proves both sides know the info hash; it is not a secure channel.
++
++use std::io;
++use std::sync::LazyLock;
++
++use bytes::BytesMut;
++use num_bigint::BigUint;
++use sha1::Digest as _;
++
++use crate::stream::PeerStream;
++
++const KEY_LEN: usize = 96;
++const MAX_PAD: usize = 512;
++/// Verification constant: eight zeros, which show the other side derived the same keys.
++const VC: [u8; 8] = [0; 8];
++const PLAIN: u32 = 1;
++const RC4: u32 = 2;
++
++static PRIME: LazyLock<BigUint> = LazyLock::new(|| {
++    BigUint::from_bytes_be(&[
++        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc9, 0x0f, 0xda, 0xa2, 0x21, 0x68, 0xc2,
++        0x34, 0xc4, 0xc6, 0x62, 0x8b, 0x80, 0xdc, 0x1c, 0xd1, 0x29, 0x02, 0x4e, 0x08, 0x8a, 0x67,
++        0xcc, 0x74, 0x02, 0x0b, 0xbe, 0xa6, 0x3b, 0x13, 0x9b, 0x22, 0x51, 0x4a, 0x08, 0x79, 0x8e,
++        0x34, 0x04, 0xdd, 0xef, 0x95, 0x19, 0xb3, 0xcd, 0x3a, 0x43, 0x1b, 0x30, 0x2b, 0x0a, 0x6d,
++        0xf2, 0x5f, 0x14, 0x37, 0x4f, 0xe1, 0x35, 0x6d, 0x6d, 0x51, 0xc2, 0x45, 0xe4, 0x85, 0xb5,
++        0x76, 0x62, 0x5e, 0x7e, 0xc6, 0xf4, 0x4c, 0x42, 0xe9, 0xa6, 0x3a, 0x36, 0x21, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x09, 0x05, 0x63,
++    ])
++});
++
++pub(crate) struct Rc4 {
++    state: [u8; 256],
++    i: u8,
++    j: u8,
++}
++
++impl Rc4 {
++    fn new(key: &[u8]) -> Self {
++        let mut state: [u8; 256] = std::array::from_fn(|i| u8::try_from(i).unwrap_or_default());
++        let mut j = 0_u8;
++        for i in 0..256 {
++            j = j.wrapping_add(state[i]).wrapping_add(key[i % key.len()]);
++            state.swap(i, usize::from(j));
++        }
++        Self { state, i: 0, j: 0 }
++    }
++
++    pub(crate) fn apply(&mut self, bytes: &mut [u8]) {
++        for byte in bytes {
++            self.i = self.i.wrapping_add(1);
++            let a = self.state[usize::from(self.i)];
++            self.j = self.j.wrapping_add(a);
++            let b = self.state[usize::from(self.j)];
++            self.state[usize::from(self.i)] = b;
++            self.state[usize::from(self.j)] = a;
++            *byte ^= self.state[usize::from(a.wrapping_add(b))];
++        }
++    }
++}
++
++fn hash(parts: &[&[u8]]) -> [u8; 20] {
++    let mut sha = sha1::Sha1::new();
++    for part in parts {
++        sha.update(part);
++    }
++    sha.finalize().into()
++}
++
++fn xor(mut a: [u8; 20], b: [u8; 20]) -> [u8; 20] {
++    a.iter_mut().zip(b).for_each(|(a, b)| *a ^= b);
++    a
++}
++
++fn cipher(name: &[u8], secret: &[u8], info_hash: &[u8; 20]) -> Rc4 {
++    let mut cipher = Rc4::new(&hash(&[name, secret, info_hash]));
++    cipher.apply(&mut [0; 1024]);
++    cipher
++}
++
++/// Our half of the key exchange.
++struct Exchange {
++    private: BigUint,
++}
++
++impl Exchange {
++    fn new() -> io::Result<Self> {
++        let mut private = [0; 20];
++        getrandom::fill(&mut private).map_err(io::Error::other)?;
++        Ok(Self {
++            private: BigUint::from_bytes_be(&private),
++        })
++    }
++
++    /// The public key, and padding of a random length to hide its size.
++    fn hello(&self) -> io::Result<Vec<u8>> {
++        let mut out = key_bytes(&BigUint::from(2_u8).modpow(&self.private, &PRIME)).to_vec();
++        let mut len = [0; 2];
++        getrandom::fill(&mut len).map_err(io::Error::other)?;
++        let pad = usize::from(u16::from_be_bytes(len)) % (MAX_PAD + 1);
++        out.resize(KEY_LEN + pad, 0);
++        getrandom::fill(&mut out[KEY_LEN..]).map_err(io::Error::other)?;
++        Ok(out)
++    }
++
++    fn secret(&self, theirs: &[u8]) -> [u8; KEY_LEN] {
++        key_bytes(&BigUint::from_bytes_be(theirs).modpow(&self.private, &PRIME))
++    }
++}
++
++fn key_bytes(key: &BigUint) -> [u8; KEY_LEN] {
++    let digits = key.to_bytes_be();
++    let mut out = [0; KEY_LEN];
++    out[KEY_LEN - digits.len()..].copy_from_slice(&digits);
++    out
++}
++
++fn refused(why: &'static str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, why)
++}
++
++/// Skips the padding before `mark`, and the mark.
++async fn skip_past(stream: &mut PeerStream, mark: &[u8]) -> io::Result<()> {
++    let mut from = 0;
++    loop {
++        let ahead = stream.read.peek(from + mark.len()).await?;
++        if let Some(at) = ahead[from..].windows(mark.len()).position(|w| w == mark) {
++            let _ = ahead.split_to(from + at + mark.len());
++            return Ok(());
++        }
++        from = ahead.len() + 1 - mark.len();
++        if from > MAX_PAD {
++            return Err(refused("no encrypted answer"));
++        }
++    }
++}
++
++async fn take(stream: &mut PeerStream, cipher: &mut Rc4, len: usize) -> io::Result<BytesMut> {
++    let mut taken = stream.read.peek(len).await?.split_to(len);
++    cipher.apply(&mut taken);
++    Ok(taken)
++}
++
++fn be16(bytes: &[u8]) -> usize {
++    usize::from(bytes[0]) << 8 | usize::from(bytes[1])
++}
++
++async fn skip_pad(stream: &mut PeerStream, cipher: &mut Rc4, len: usize) -> io::Result<()> {
++    if len > MAX_PAD {
++        return Err(refused("too much padding"));
++    }
++    take(stream, cipher, len).await.map(drop)
++}
++
++/// Opens an encrypted connection for `info_hash` on a fresh `stream`, sending `first` with it.
++pub(crate) async fn initiate(
++    mut stream: PeerStream,
++    info_hash: &[u8; 20],
++    first: &[u8],
++) -> io::Result<PeerStream> {
++    let exchange = Exchange::new()?;
++    stream.write.send(&mut exchange.hello()?).await?;
++    let theirs = stream.read.peek(KEY_LEN).await?.split_to(KEY_LEN);
++    let secret = exchange.secret(&theirs);
++    let mut ours = cipher(b"keyA", &secret, info_hash);
++    let mut theirs = cipher(b"keyB", &secret, info_hash);
++
++    let mut out = hash(&[b"req1", &secret]).to_vec();
++    out.extend(xor(hash(&[b"req2", info_hash]), hash(&[b"req3", &secret])));
++    let sealed = out.len();
++    out.extend(VC);
++    out.extend((PLAIN | RC4).to_be_bytes());
++    out.extend([0; 2]);
++    let len = u16::try_from(first.len()).map_err(io::Error::other)?;
++    out.extend(len.to_be_bytes());
++    out.extend(first);
++    ours.apply(&mut out[sealed..]);
++    stream.write.send(&mut out).await?;
++
++    let mut mark = VC;
++    theirs.apply(&mut mark);
++    skip_past(&mut stream, &mark).await?;
++    let answer = take(&mut stream, &mut theirs, 6).await?;
++    skip_pad(&mut stream, &mut theirs, be16(&answer[4..])).await?;
++    match answer[..4] {
++        [0, 0, 0, 1] => {}
++        [0, 0, 0, 2] => {
++            stream.read.decrypt(theirs);
++            stream.write.encrypt(ours);
++        }
++        _ => return Err(refused("unknown encryption")),
++    }
++    Ok(stream)
++}
++
++/// Answers a peer that opened an encrypted connection for one of `torrents`. What it sent
++/// with that is read first from the returned stream.
++pub(crate) async fn respond(
++    mut stream: PeerStream,
++    torrents: &[[u8; 20]],
++) -> io::Result<PeerStream> {
++    let theirs = stream.read.peek(KEY_LEN).await?.split_to(KEY_LEN);
++    let exchange = Exchange::new()?;
++    stream.write.send(&mut exchange.hello()?).await?;
++    let secret = exchange.secret(&theirs);
++    skip_past(&mut stream, &hash(&[b"req1", &secret])).await?;
++    let named = stream.read.peek(20).await?.split_to(20);
++    let mask = hash(&[b"req3", &secret]);
++    let info_hash = torrents
++        .iter()
++        .find(|t| xor(hash(&[b"req2", *t]), mask) == named[..])
++        .ok_or_else(|| refused("unknown torrent"))?;
++    let mut theirs = cipher(b"keyA", &secret, info_hash);
++    let mut ours = cipher(b"keyB", &secret, info_hash);
++
++    let offer = take(&mut stream, &mut theirs, 14).await?;
++    if offer[..8] != VC {
++        return Err(refused("bad encryption"));
++    }
++    skip_pad(&mut stream, &mut theirs, be16(&offer[12..])).await?;
++    let len = take(&mut stream, &mut theirs, 2).await?;
++    let first = take(&mut stream, &mut theirs, be16(&len)).await?;
++
++    let offered = u32::from_be_bytes([offer[8], offer[9], offer[10], offer[11]]);
++    let chosen = [RC4, PLAIN]
++        .into_iter()
++        .find(|c| offered & c != 0)
++        .ok_or_else(|| refused("unknown encryption"))?;
++    let mut out = VC.to_vec();
++    out.extend(chosen.to_be_bytes());
++    out.extend([0; 2]);
++    ours.apply(&mut out);
++    stream.write.send(&mut out).await?;
++    if chosen == RC4 {
++        stream.read.decrypt(theirs);
++        stream.write.encrypt(ours);
++    }
++    stream.read.unread(first);
++    Ok(stream)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::io::AsyncReadExt as _;
++
++    fn pipe() -> (PeerStream, PeerStream) {
++        let (a, b) = tokio::io::duplex(1024);
++        let stream = |end| {
++            let (read, write) = tokio::io::split(end);
++            PeerStream::new(Box::new(read), Box::new(write))
++        };
++        (stream(a), stream(b))
++    }
++
++    #[test]
++    fn rc4_matches_the_published_vectors() {
++        for (key, plain, sealed) in [
++            ("Key", "Plaintext", "bbf316e8d940af0ad3"),
++            ("Wiki", "pedia", "1021bf0420"),
++        ] {
++            let mut bytes = plain.as_bytes().to_vec();
++            Rc4::new(key.as_bytes()).apply(&mut bytes);
++            assert_eq!(BigUint::from_bytes_be(&bytes).to_str_radix(16), sealed);
++        }
++    }
++
++    #[tokio::test]
++    async fn both_ends_talk_through_it() {
++        for _ in 0..20 {
++            let (a, b) = pipe();
++            let (ours, theirs) = tokio::join!(
++                initiate(a, &[7; 20], b"hello"),
++                respond(b, &[[1; 20], [7; 20]])
++            );
++            let (mut a, mut b) = (ours.unwrap(), theirs.unwrap());
++            let mut got = [0; 9];
++            let send = async {
++                a.write.send(&mut b" you".to_vec()).await.unwrap();
++                b.write.send(&mut b"and you".to_vec()).await.unwrap();
++            };
++            send.await;
++            b.read.read_exact(&mut got).await.unwrap();
++            assert_eq!(&got, b"hello you");
++            a.read.read_exact(&mut got[..7]).await.unwrap();
++            assert_eq!(&got[..7], b"and you");
++        }
++    }
++
++    #[tokio::test]
++    async fn a_torrent_we_do_not_have_is_refused() {
++        let (a, b) = pipe();
++        let (ours, theirs) = tokio::join!(initiate(a, &[7; 20], b""), respond(b, &[[1; 20]]));
++        assert!(ours.is_err());
++        assert!(theirs.is_err());
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/peer.rs b/crates/torrentplayer-swarm/src/peer.rs
+index 5dfdfd4..2cef96b 100644
+--- a/crates/torrentplayer-swarm/src/peer.rs
++++ b/crates/torrentplayer-swarm/src/peer.rs
+@@ -9,17 +9,17 @@ use std::sync::{Arc, Mutex, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+ use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
+-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+-use tokio::net::TcpStream;
+-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
++use tokio::io::AsyncReadExt as _;
+ use tokio::sync::{Semaphore, mpsc};
+ use tokio_util::sync::CancellationToken;
+ use torrentplayer_net::{Lease, NetError};
+ use tracing::{debug, trace};
+ 
++use crate::dial::Connected;
+ use crate::metainfo::BLOCK_LEN;
+ use crate::sched::PeerKey;
+-use crate::torrent::{PeerEnd, Shared, SwarmConfig, Verdict};
++use crate::stream::{PeerStream, Reader, Writer};
++use crate::torrent::{PeerEnd, Shared, Verdict};
+ use crate::wire::{self, HANDSHAKE_LEN, MAX_FRAME, Message, Outgoing, UT_PEX_ID, WireError};
+ 
+ /// Messages queued for one peer before it is considered stuck.
+@@ -154,6 +154,8 @@ pub(crate) enum PeerError {
+     Wire(#[from] WireError),
+     #[error("timed out")]
+     Timeout,
++    #[error("hung up on our handshake")]
++    HungUp,
+     #[error("connected to ourselves")]
+     SelfConnection,
+     #[error("invalid {0}")]
+@@ -163,18 +165,27 @@ pub(crate) enum PeerError {
+ /// Connects to `addr` (giving up after `timeout`) and serves the connection until it ends or
+ /// the torrent stops.
+ pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, timeout: Duration) {
+-    let opened = open(&shared.cfg, addr, timeout).await;
+-    shared.tcp_finished(opened.is_ok());
+-    let connected = match opened {
+-        Ok((tcp, lease)) => {
+-            let shaken = handshake(&shared.cfg, &shared.meta.info_hash, &shared.peer_id, tcp).await;
+-            shared.handshake_finished();
+-            shaken.map(|(tcp, peer_id, extensions)| (tcp, peer_id, lease, extensions))
+-        }
+-        Err(error) => Err(error),
+-    };
+-    let (tcp, peer_id, lease, extensions) = match connected {
+-        Ok(ok) => ok,
++    let encrypted = shared.candidates().takes_encrypted(addr);
++    let mut shaking = false;
++    let connected = shared
++        .dialer
++        .connect(
++            addr,
++            timeout,
++            &shared.meta.info_hash,
++            &shared.peer_id,
++            encrypted,
++            |opened| {
++                shaking = opened;
++                shared.dial_finished(opened);
++            },
++        )
++        .await;
++    if shaking {
++        shared.handshake_finished();
++    }
++    let connected = match connected {
++        Ok(connected) => connected,
+         Err(error) => {
+             trace!(%addr, %error, "could not connect");
+             let end = match error {
+@@ -188,7 +199,8 @@ pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, tim
+             return;
+         }
+     };
+-    serve(&shared, tcp, addr, key, peer_id, lease, extensions, false).await;
++    shared.candidates().set_encrypted(addr, connected.encrypted);
++    serve(&shared, connected, addr, key, false).await;
+ }
+ 
+ /// Serves a connection a peer opened to us (see `torrentplayer_net::Network::incoming_peers`), after
+@@ -197,9 +209,10 @@ pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, tim
+ /// outgoing one, and closes when `lease` is revoked.
+ pub(crate) async fn accept(
+     shared: Arc<Shared>,
+-    mut tcp: TcpStream,
++    mut stream: PeerStream,
+     addr: SocketAddr,
+     lease: Lease,
++    encrypted: bool,
+     theirs: [u8; HANDSHAKE_LEN],
+ ) {
+     let Ok(peer_id) = wire::check_handshake(&theirs, &shared.meta.info_hash) else {
+@@ -208,42 +221,40 @@ pub(crate) async fn accept(
+     if peer_id == shared.peer_id || !shared.reserve_inbound(addr) {
+         return;
+     }
+-    let ours = wire::handshake(&shared.meta.info_hash, &shared.peer_id);
+-    let sent = tokio::time::timeout(shared.cfg.handshake_timeout, tcp.write_all(&ours)).await;
++    let mut ours = wire::handshake(&shared.meta.info_hash, &shared.peer_id);
++    let sent =
++        tokio::time::timeout(shared.cfg.handshake_timeout, stream.write.send(&mut ours)).await;
+     shared.handshake_finished();
+     if !matches!(sent, Ok(Ok(()))) || !lease.is_valid() {
+         return;
+     }
+-    let key = shared.next_peer_key();
+-    serve(
+-        &shared,
+-        tcp,
+-        addr,
+-        key,
++    let connected = Connected {
++        stream,
++        lease: Some(lease),
+         peer_id,
+-        Some(lease),
+-        wire::supports_extensions(&theirs),
+-        true,
+-    )
+-    .await;
++        extensions: wire::supports_extensions(&theirs),
++        encrypted,
++    };
++    let key = shared.next_peer_key();
++    serve(&shared, connected, addr, key, true).await;
+ }
+ 
+ /// Serves an established connection until it ends or the torrent stops. An `inbound` peer's
+ /// address is not one to dial, so its end is not recorded among the candidates.
+-#[allow(
+-    clippy::too_many_arguments,
+-    reason = "the facts of one connection, passed once from two call sites"
+-)]
+ async fn serve(
+     shared: &Arc<Shared>,
+-    tcp: TcpStream,
++    connected: Connected,
+     addr: SocketAddr,
+     key: PeerKey,
+-    peer_id: [u8; 20],
+-    mut lease: Option<Lease>,
+-    extensions: bool,
+     inbound: bool,
+ ) {
++    let Connected {
++        stream,
++        mut lease,
++        peer_id,
++        extensions,
++        encrypted,
++    } = connected;
+     let started = Instant::now();
+     // Banned while this connection was being made.
+     if shared.is_banned(addr.ip()) {
+@@ -252,7 +263,7 @@ async fn serve(
+         }
+         return;
+     }
+-    debug!(%addr, peer = key, inbound, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
++    debug!(%addr, peer = key, inbound, encrypted, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
+ 
+     let (tx, rx) = mpsc::channel(SEND_QUEUE);
+     shared.peer_connected(key, addr);
+@@ -298,7 +309,7 @@ async fn serve(
+         interested: false,
+         uploads: Uploads::new(),
+     };
+-    let (read, write) = tcp.into_split();
++    let PeerStream { read, write } = stream;
+     let result = tokio::select! {
+         () = shared.cancel.cancelled() => Ok(()),
+         // The network mode changed or the kill switch engaged: this connection must close.
+@@ -333,60 +344,9 @@ async fn serve(
+     shared.request_replan(false);
+ }
+ 
+-/// Opens the TCP connection, giving up after `timeout`. Returns it and the network lease.
+-pub(crate) async fn open(
+-    cfg: &SwarmConfig,
+-    addr: SocketAddr,
+-    timeout: Duration,
+-) -> Result<(TcpStream, Option<Lease>), PeerError> {
+-    let (tcp, lease) = if let Some(network) = &cfg.network {
+-        // A proxy makes its own connection to the peer after ours, so allow it twice as long.
+-        let limit = if network.policy().protected {
+-            timeout * 2
+-        } else {
+-            timeout
+-        };
+-        let (tcp, lease) = tokio::time::timeout(limit, network.connect(addr))
+-            .await
+-            .map_err(|_| PeerError::Timeout)??;
+-        (tcp, Some(lease))
+-    } else {
+-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
+-            .await
+-            .map_err(|_| PeerError::Timeout)??;
+-        (tcp, None)
+-    };
+-    tcp.set_nodelay(true)?;
+-    Ok((tcp, lease))
+-}
+-
+-/// Exchanges handshakes. Returns the connection, the peer's id, and whether the peer supports
+-/// the extension protocol.
+-pub(crate) async fn handshake(
+-    cfg: &SwarmConfig,
+-    info_hash: &[u8; 20],
+-    our_id: &[u8; 20],
+-    mut tcp: TcpStream,
+-) -> Result<(TcpStream, [u8; 20], bool), PeerError> {
+-    let ours = wire::handshake(info_hash, our_id);
+-    let theirs = tokio::time::timeout(cfg.handshake_timeout, async {
+-        tcp.write_all(&ours).await?;
+-        let mut h = [0u8; HANDSHAKE_LEN];
+-        tcp.read_exact(&mut h).await?;
+-        Ok::<_, std::io::Error>(h)
+-    })
+-    .await
+-    .map_err(|_| PeerError::Timeout)??;
+-    let peer_id = wire::check_handshake(&theirs, info_hash)?;
+-    if peer_id == *our_id {
+-        return Err(PeerError::SelfConnection);
+-    }
+-    Ok((tcp, peer_id, wire::supports_extensions(&theirs)))
+-}
+-
+ async fn write_loop(
+     shared: &Shared,
+-    mut write: OwnedWriteHalf,
++    mut write: Writer,
+     mut rx: mpsc::Receiver<Outgoing>,
+ ) -> Result<(), PeerError> {
+     let mut out = Vec::with_capacity(4096);
+@@ -410,7 +370,7 @@ async fn write_loop(
+                 Err(_) => break,
+             }
+         }
+-        write.write_all(&out).await?;
++        write.send(&mut out).await?;
+         shared
+             .uploaded
+             .fetch_add(uploaded as u64, Ordering::Relaxed);
+@@ -420,7 +380,7 @@ async fn write_loop(
+ async fn read_loop(
+     shared: &Arc<Shared>,
+     key: PeerKey,
+-    mut read: OwnedReadHalf,
++    mut read: Reader,
+     conn: &mut Conn,
+ ) -> Result<(), PeerError> {
+     // A bitfield can exceed the normal frame limit for torrents with many pieces.
+diff --git a/crates/torrentplayer-swarm/src/stream.rs b/crates/torrentplayer-swarm/src/stream.rs
+new file mode 100644
+index 0000000..ff5dc26
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/stream.rs
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! One connection to a peer, whatever carries it (TCP or uTP) and whether or not it is
++//! encrypted.
++
++use std::io;
++use std::pin::Pin;
++use std::task::{Context, Poll, ready};
++
++use bytes::{Buf as _, BytesMut};
++use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
++use tokio::net::TcpStream;
++
++use crate::mse::Rc4;
++
++pub(crate) type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
++pub(crate) type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
++
++pub(crate) struct PeerStream {
++    pub(crate) read: Reader,
++    pub(crate) write: Writer,
++}
++
++impl PeerStream {
++    pub(crate) fn new(read: BoxRead, write: BoxWrite) -> Self {
++        Self {
++            read: Reader {
++                inner: read,
++                ahead: BytesMut::new(),
++                cipher: None,
++            },
++            write: Writer {
++                inner: write,
++                cipher: None,
++            },
++        }
++    }
++}
++
++impl From<TcpStream> for PeerStream {
++    fn from(tcp: TcpStream) -> Self {
++        let (read, write) = tcp.into_split();
++        Self::new(Box::new(read), Box::new(write))
++    }
++}
++
++pub(crate) struct Reader {
++    inner: BoxRead,
++    /// Read from the peer already; plain by the time a cipher is set.
++    ahead: BytesMut,
++    cipher: Option<Rc4>,
++}
++
++impl Reader {
++    /// Waits until `len` bytes are ahead, and looks at them.
++    pub(crate) async fn peek(&mut self, len: usize) -> io::Result<&mut BytesMut> {
++        while self.ahead.len() < len {
++            if self.inner.read_buf(&mut self.ahead).await? == 0 {
++                return Err(io::ErrorKind::UnexpectedEof.into());
++            }
++        }
++        Ok(&mut self.ahead)
++    }
++
++    /// Everything from here on, starting with what is ahead, is encrypted.
++    pub(crate) fn decrypt(&mut self, mut cipher: Rc4) {
++        cipher.apply(&mut self.ahead);
++        self.cipher = Some(cipher);
++    }
++
++    /// Puts `plain` before what is read next.
++    pub(crate) fn unread(&mut self, mut plain: BytesMut) {
++        plain.extend_from_slice(&self.ahead);
++        self.ahead = plain;
++    }
++}
++
++impl AsyncRead for Reader {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        if !self.ahead.is_empty() {
++            let len = self.ahead.len().min(buf.remaining());
++            buf.put_slice(&self.ahead[..len]);
++            self.ahead.advance(len);
++            return Poll::Ready(Ok(()));
++        }
++        let before = buf.filled().len();
++        ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
++        if let Some(cipher) = &mut self.cipher {
++            cipher.apply(&mut buf.filled_mut()[before..]);
++        }
++        Poll::Ready(Ok(()))
++    }
++}
++
++pub(crate) struct Writer {
++    inner: BoxWrite,
++    cipher: Option<Rc4>,
++}
++
++impl Writer {
++    pub(crate) fn encrypt(&mut self, cipher: Rc4) {
++        self.cipher = Some(cipher);
++    }
++
++    /// Sends all of `bytes`, which are scrambled in place on an encrypted connection. After a
++    /// cancelled call the connection is unusable.
++    pub(crate) async fn send(&mut self, bytes: &mut [u8]) -> io::Result<()> {
++        if let Some(cipher) = &mut self.cipher {
++            cipher.apply(bytes);
++        }
++        self.inner.write_all(bytes).await
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/torrent.rs b/crates/torrentplayer-swarm/src/torrent.rs
+index a9d9580..dc5dcd3 100644
+--- a/crates/torrentplayer-swarm/src/torrent.rs
++++ b/crates/torrentplayer-swarm/src/torrent.rs
+@@ -20,6 +20,7 @@ use tracing::{debug, info, trace};
+ 
+ use crate::announce::{AnnounceRequest, Announcer, Announces, TrackerEvent};
+ use crate::dht::DhtNode;
++use crate::dial::Dialer;
+ use crate::identity::{USER_AGENT, generate_peer_id};
+ use crate::limit::RateLimiter;
+ use crate::metainfo::{BLOCK_LEN, Metainfo};
+@@ -30,6 +31,7 @@ use crate::sched::{
+     Scheduler, SchedulerConfig,
+ };
+ use crate::store::{CacheFile, PieceStore};
++use crate::stream::PeerStream;
+ use crate::wire::{self, HANDSHAKE_LEN, Outgoing};
+ 
+ /// How often the driver re-plans, refills queues, and checks timeouts.
+@@ -116,6 +118,9 @@ pub struct SwarmConfig {
+     /// Port announced to trackers while incoming connections are not accepted (trackers reject
+     /// port 0). While they are, the listening port is announced instead.
+     pub announce_port: u16,
++    /// Reach peers over uTP (BEP 29) as well as TCP, wherever the network policy allows UDP.
++    /// Off by default.
++    pub enable_utp: bool,
+     /// Serve peers that connect to us, from the network manager's listener
+     /// (`torrentplayer_net::Network::incoming_peers`), when incoming connections are turned on
+     /// there. Needs `network`. Only one engine per network should accept them.
+@@ -156,6 +161,7 @@ impl SwarmConfig {
+             enable_dht: false,
+             dht_state_file: None,
+             announce_port: 6881,
++            enable_utp: false,
+             accept_incoming: false,
+             scheduler: SchedulerConfig::default(),
+             download_limit_bps: None,
+@@ -292,6 +298,7 @@ impl Smoothed {
+ #[derive(Clone)]
+ pub struct Swarm {
+     pub(crate) cfg: Arc<SwarmConfig>,
++    pub(crate) dialer: Arc<Dialer>,
+     limiter: Option<Arc<RateLimiter>>,
+     upload_limiter: Arc<RateLimiter>,
+     upload_slots: Arc<Semaphore>,
+@@ -359,6 +366,7 @@ impl Swarm {
+                 cancel.clone(),
+             ));
+         }
++        let cfg = Arc::new(cfg);
+         Ok(Self {
+             // Always present, so the limit can be set later (see `Swarm::set_download_limit`).
+             limiter: Some(Arc::new(
+@@ -371,7 +379,8 @@ impl Swarm {
+             ),
+             upload_slots: Arc::new(Semaphore::new(MAX_UPLOAD_READS)),
+             piece_budget: PieceBudget::new(cfg.scheduler.max_in_progress_bytes),
+-            cfg: Arc::new(cfg),
++            dialer: Arc::new(Dialer::new(Arc::clone(&cfg))),
++            cfg,
+             peer_id: generate_peer_id(),
+             key: getrandom::u32().unwrap_or_default(),
+             http,
+@@ -417,6 +426,7 @@ impl Swarm {
+             meta: Arc::clone(&meta),
+             store,
+             cfg: Arc::clone(&self.cfg),
++            dialer: Arc::clone(&self.dialer),
+             limiter: self.limiter.clone(),
+             upload_limiter: Arc::clone(&self.upload_limiter),
+             upload_slots: Arc::clone(&self.upload_slots),
+@@ -921,6 +931,8 @@ struct Known {
+     tried: bool,
+     /// A connection to it worked at some point.
+     worked: bool,
++    /// Its last handshake was encrypted.
++    encrypted: bool,
+ }
+ 
+ impl Candidates {
+@@ -1000,6 +1012,16 @@ impl Candidates {
+         Some((addr, first))
+     }
+ 
++    pub(crate) fn takes_encrypted(&self, addr: SocketAddr) -> bool {
++        self.known.get(&addr).is_some_and(|k| k.encrypted)
++    }
++
++    pub(crate) fn set_encrypted(&mut self, addr: SocketAddr, encrypted: bool) {
++        if let Some(known) = self.known.get_mut(&addr) {
++            known.encrypted = encrypted;
++        }
++    }
++
+     /// Records how a connection to `addr` ended and schedules the next attempt.
+     fn finished(&mut self, addr: SocketAddr, end: PeerEnd, thin: bool, now: Instant) {
+         self.active.remove(&addr);
+@@ -1155,6 +1177,7 @@ pub(crate) struct Shared {
+     pub(crate) sched: Mutex<Scheduler>,
+     pub(crate) store: PieceStore,
+     pub(crate) cfg: Arc<SwarmConfig>,
++    pub(crate) dialer: Arc<Dialer>,
+     pub(crate) limiter: Option<Arc<RateLimiter>>,
+     /// Upload limit shared by every torrent in this engine.
+     pub(crate) upload_limiter: Arc<RateLimiter>,
+@@ -1727,7 +1750,7 @@ async fn accept_incoming(
+             peer = incoming.next() => peer,
+         };
+         let Some(IncomingPeer {
+-            mut stream,
++            stream,
+             addr,
+             mut lease,
+         }) = peer
+@@ -1740,15 +1763,14 @@ async fn accept_incoming(
+         };
+         let torrents = Arc::clone(&torrents);
+         tokio::spawn(async move {
+-            let mut theirs = [0u8; HANDSHAKE_LEN];
+             let read = tokio::select! {
+                 () = lease.revoked() => return,
+-                read = tokio::time::timeout(timeout, stream.read_exact(&mut theirs)) => read,
++                read = tokio::time::timeout(timeout, read_handshake(stream, &torrents)) => read,
+             };
+             drop(permit);
+-            if !matches!(read, Ok(Ok(_))) {
++            let Ok(Ok((stream, encrypted, theirs))) = read else {
+                 return;
+-            }
++            };
+             let shared = wire::handshake_info_hash(&theirs).and_then(|hash| {
+                 torrents
+                     .lock()
+@@ -1757,7 +1779,7 @@ async fn accept_incoming(
+                     .and_then(|t| t.shared.upgrade())
+             });
+             if let Some(shared) = shared {
+-                crate::peer::accept(shared, stream, addr, lease, theirs).await;
++                crate::peer::accept(shared, stream, addr, lease, encrypted, theirs).await;
+             } else {
+                 trace!(%addr, "incoming peer for an unknown torrent; closing");
+             }
+@@ -1765,6 +1787,27 @@ async fn accept_incoming(
+     }
+ }
+ 
++/// Reads what a peer that connected to us sends first, which may turn out to be encrypted.
++async fn read_handshake(
++    tcp: tokio::net::TcpStream,
++    torrents: &Registry,
++) -> io::Result<(PeerStream, bool, [u8; HANDSHAKE_LEN])> {
++    let mut stream = PeerStream::from(tcp);
++    let encrypted = !wire::starts_handshake(stream.read.peek(wire::PROTOCOL_LEN).await?);
++    if encrypted {
++        let hashes: Vec<_> = torrents
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .keys()
++            .copied()
++            .collect();
++        stream = crate::mse::respond(stream, &hashes).await?;
++    }
++    let mut theirs = [0; HANDSHAKE_LEN];
++    stream.read.read_exact(&mut theirs).await?;
++    Ok((stream, encrypted, theirs))
++}
++
+ fn connect_more(shared: &Arc<Shared>, live: usize) {
+     let cfg = &shared.cfg;
+     let mut candidates = shared.candidates();
+@@ -1834,9 +1877,9 @@ impl Shared {
+         self.web_seeds.fetch_sub(1, Ordering::Relaxed);
+     }
+ 
+-    /// Called by a peer task when its TCP connection attempt ends; `connected` if the handshake
++    /// Called by a peer task when its connection attempt ends; `connected` if the handshake
+     /// follows, which no longer holds a connection slot.
+-    pub(crate) fn tcp_finished(&self, connected: bool) {
++    pub(crate) fn dial_finished(&self, connected: bool) {
+         let mut c = self.candidates();
+         c.connecting = c.connecting.saturating_sub(1);
+         if connected {
+@@ -1911,7 +1954,7 @@ impl Shared {
+         }
+     }
+ 
+-    /// Called by a peer task when the handshake after [`Shared::tcp_finished`] ends.
++    /// Called by a peer task when the handshake after [`Shared::dial_finished`] ends.
+     pub(crate) fn handshake_finished(&self) {
+         let mut c = self.candidates();
+         c.handshaking = c.handshaking.saturating_sub(1);
+diff --git a/crates/torrentplayer-swarm/src/utp.rs b/crates/torrentplayer-swarm/src/utp.rs
+new file mode 100644
+index 0000000..f3b60b1
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/utp.rs
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! uTP connections (BEP 29) to peers, over UDP on the engine's network path. Many peers behind
++//! a router can be reached this way and not by TCP.
++
++use std::future::Future;
++use std::io;
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
++use std::num::NonZeroUsize;
++use std::sync::Arc;
++use std::task::{Context, Poll};
++use std::time::Duration;
++
++use futures_util::future::BoxFuture;
++use librqbit_dualstack_sockets::PollSendToVectored;
++use librqbit_utp::{SocketOpts, Transport, UtpSocket, UtpSocketUdp};
++use tokio::sync::{Mutex, mpsc};
++use tokio_util::sync::{CancellationToken, DropGuard};
++use torrentplayer_net::{DatagramSocket, Lease, NetError, Network};
++use tracing::debug;
++
++use crate::stream::PeerStream;
++
++/// The library sends its connection request once; a lost one is repeated after this long.
++const RESEND: Duration = Duration::from_millis(600);
++/// Fits a WireGuard tunnel, whose own headers take up to 80 bytes of 1500.
++const MTU: usize = 1400;
++const MAX_CONNECTIONS: usize = 1024;
++/// Datagrams waiting each way. More are dropped, as a full socket buffer would.
++const QUEUE: usize = 1024;
++
++type Dial = Arc<dyn Fn(SocketAddr) -> BoxFuture<'static, io::Result<PeerStream>> + Send + Sync>;
++
++struct Socket {
++    dial: Dial,
++    lease: Option<Lease>,
++    _open: DropGuard,
++}
++
++/// Dials peers from one UDP socket per address family, opened on first use and again whenever
++/// the network changes.
++pub(crate) struct Utp {
++    network: Option<Network>,
++    sockets: [Mutex<Option<Socket>>; 2],
++}
++
++impl Utp {
++    pub(crate) fn new(network: Option<Network>) -> Self {
++        Self {
++            network,
++            sockets: Default::default(),
++        }
++    }
++
++    /// Connects to `addr`, however long that takes.
++    pub(crate) async fn connect(
++        &self,
++        addr: SocketAddr,
++    ) -> Result<(PeerStream, Option<Lease>), NetError> {
++        let (dial, lease) = self.socket(addr).await?;
++        loop {
++            if let Ok(done) = tokio::time::timeout(RESEND, dial(addr)).await {
++                return Ok((done?, lease));
++            }
++        }
++    }
++
++    async fn socket(&self, addr: SocketAddr) -> Result<(Dial, Option<Lease>), NetError> {
++        let mut slot = self.sockets[usize::from(addr.is_ipv6())].lock().await;
++        if let Some(socket) = slot.as_ref()
++            && socket.lease.as_ref().is_none_or(Lease::is_valid)
++        {
++            return Ok((Arc::clone(&socket.dial), socket.lease.clone()));
++        }
++        let (udp, lease) = if let Some(network) = &self.network {
++            if !network.policy().bound_udp_allowed {
++                return Err(NetError::Unsupported("uTP needs UDP".into()));
++            }
++            let (udp, lease) = network.udp_socket(addr).await?;
++            (udp, Some(lease))
++        } else {
++            let any = if addr.is_ipv6() {
++                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
++            } else {
++                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
++            };
++            let udp = tokio::net::UdpSocket::bind((any, 0)).await?;
++            (DatagramSocket::from(udp), None)
++        };
++        let (dial, open) = start(udp, lease.clone())?;
++        *slot = Some(Socket {
++            dial: Arc::clone(&dial),
++            lease: lease.clone(),
++            _open: open,
++        });
++        Ok((dial, lease))
++    }
++}
++
++fn start(udp: DatagramSocket, lease: Option<Lease>) -> io::Result<(Dial, DropGuard)> {
++    let cancel = CancellationToken::new();
++    let local = udp.local_addr()?;
++    let udp = Arc::new(udp);
++    let (out, outgoing) = mpsc::channel(QUEUE);
++    let (into, incoming) = mpsc::channel(QUEUE);
++    tokio::spawn(
++        cancel
++            .clone()
++            .run_until_cancelled_owned(send(Arc::clone(&udp), outgoing)),
++    );
++    tokio::spawn(
++        cancel
++            .clone()
++            .run_until_cancelled_owned(receive(udp, lease, into)),
++    );
++    let opts = SocketOpts {
++        link_mtu: NonZeroUsize::new(MTU),
++        disable_nagle: true,
++        max_live_vsocks: NonZeroUsize::new(MAX_CONNECTIONS),
++        cancellation_token: cancel.clone(),
++        ..SocketOpts::default()
++    };
++    let datagrams = Datagrams {
++        local,
++        out,
++        incoming: Mutex::new(incoming),
++    };
++    let environment = default_environment(UtpSocketUdp::new_with_opts);
++    let socket =
++        UtpSocket::new_with_opts(datagrams, environment, opts).map_err(io::Error::other)?;
++    let dial = move |addr| -> BoxFuture<'static, io::Result<PeerStream>> {
++        let socket = Arc::clone(&socket);
++        Box::pin(async move {
++            let stream = socket.connect(addr).await.map_err(io::Error::other)?;
++            let (read, write) = stream.split();
++            Ok(PeerStream::new(Box::new(read), Box::new(write)))
++        })
++    };
++    Ok((Arc::new(dial), cancel.drop_guard()))
++}
++
++/// The library's environment, whose type it does not export: named by the constructor taking it.
++fn default_environment<T, E: Default, R>(_: impl Fn(T, E, SocketOpts) -> R) -> E {
++    E::default()
++}
++
++async fn send(udp: Arc<DatagramSocket>, mut outgoing: mpsc::Receiver<(Vec<u8>, SocketAddr)>) {
++    while let Some((bytes, to)) = outgoing.recv().await {
++        if let Err(error) = udp.send_to(&bytes, to).await {
++            debug!(%to, %error, "could not send a uTP datagram");
++        }
++    }
++}
++
++async fn receive(
++    udp: Arc<DatagramSocket>,
++    lease: Option<Lease>,
++    into: mpsc::Sender<(Vec<u8>, SocketAddr)>,
++) {
++    let mut buf = vec![0; 2048];
++    loop {
++        match udp.recv_from(&mut buf).await {
++            Ok((len, from)) => {
++                if into.send((buf[..len].to_vec(), from)).await.is_err() {
++                    return;
++                }
++            }
++            Err(_) if lease.as_ref().is_some_and(|l| !l.is_valid()) => return,
++            // Some systems report a peer's refusal here; the socket still works.
++            Err(error) => {
++                debug!(%error, "could not receive a uTP datagram");
++                tokio::time::sleep(Duration::from_millis(100)).await;
++            }
++        }
++    }
++}
++
++struct Datagrams {
++    local: SocketAddr,
++    out: mpsc::Sender<(Vec<u8>, SocketAddr)>,
++    incoming: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
++}
++
++impl Datagrams {
++    fn queue(&self, bytes: Vec<u8>, to: SocketAddr) -> usize {
++        let len = bytes.len();
++        // Dropped when full: uTP notices and slows down.
++        let _ = self.out.try_send((bytes, to));
++        len
++    }
++}
++
++impl PollSendToVectored for Datagrams {
++    fn poll_send_to_vectored(
++        &self,
++        _: &mut Context<'_>,
++        parts: &[io::IoSlice<'_>],
++        to: SocketAddr,
++    ) -> Poll<io::Result<usize>> {
++        let bytes = parts.iter().flat_map(|p| p.iter().copied()).collect();
++        Poll::Ready(Ok(self.queue(bytes, to)))
++    }
++}
++
++impl Transport for Datagrams {
++    // An async fn would not promise the future is Sync.
++    #[allow(clippy::manual_async_fn)]
++    fn recv_from<'a>(
++        &'a self,
++        buf: &'a mut [u8],
++    ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send + Sync + 'a {
++        async move {
++            let received = self.incoming.lock().await.recv().await;
++            let (bytes, from) = received.ok_or(io::ErrorKind::ConnectionAborted)?;
++            let len = bytes.len().min(buf.len());
++            buf[..len].copy_from_slice(&bytes[..len]);
++            Ok((len, from))
++        }
++    }
++
++    fn send_to<'a>(
++        &'a self,
++        buf: &'a [u8],
++        to: SocketAddr,
++    ) -> impl Future<Output = io::Result<usize>> + Send + Sync + 'a {
++        std::future::ready(Ok(self.queue(buf.to_vec(), to)))
++    }
++
++    fn poll_send_to(
++        &self,
++        _: &mut Context<'_>,
++        buf: &[u8],
++        to: SocketAddr,
++    ) -> Poll<io::Result<usize>> {
++        Poll::Ready(Ok(self.queue(buf.to_vec(), to)))
++    }
++
++    fn bind_addr(&self) -> SocketAddr {
++        self.local
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/wire.rs b/crates/torrentplayer-swarm/src/wire.rs
+index 2395a65..e33ac2c 100644
+--- a/crates/torrentplayer-swarm/src/wire.rs
++++ b/crates/torrentplayer-swarm/src/wire.rs
+@@ -25,6 +25,14 @@ const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v17:kob-torrent 0.1.0e";
+ /// peers that send larger extension messages.
+ pub(crate) const MAX_FRAME: usize = 256 * 1024;
+ 
++/// Length of what every handshake starts with.
++pub(crate) const PROTOCOL_LEN: usize = 20;
++
++/// Whether `bytes` begin a plain handshake.
++pub(crate) fn starts_handshake(bytes: &[u8]) -> bool {
++    bytes.first() == Some(&19) && bytes.get(1..PROTOCOL_LEN) == Some(PROTOCOL)
++}
++
+ /// Builds our handshake.
+ pub(crate) fn handshake(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> [u8; HANDSHAKE_LEN] {
+     let mut h = [0u8; HANDSHAKE_LEN];
+diff --git a/crates/torrentplayer-swarm/tests/reach.rs b/crates/torrentplayer-swarm/tests/reach.rs
+new file mode 100644
+index 0000000..8c4b75a
+--- /dev/null
++++ b/crates/torrentplayer-swarm/tests/reach.rs
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! Peers that plain TCP does not reach: ones that insist on encryption, and ones only on uTP.
++
++// Test code: panicking on failure is the point.
++#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
++
++use std::net::{Ipv4Addr, SocketAddr};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
++
++use librqbit::spawn_utils::BlockingSpawner;
++use librqbit::{
++    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session,
++    SessionOptions, create_torrent,
++};
++use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
++use tokio::net::{TcpListener, TcpStream};
++use torrentplayer_net::{IncomingConfig, Network, NetworkConfig, NetworkOptions};
++use torrentplayer_swarm::{Magnet, Metainfo, Swarm, SwarmConfig, Torrent};
++
++const LEN: usize = 6 * 1024 * 1024;
++
++struct Seeder {
++    _session: Arc<Session>,
++    _dir: tempfile::TempDir,
++    addr: SocketAddr,
++    data: Vec<u8>,
++    torrent: Vec<u8>,
++}
++
++async fn seeder(mode: ListenerMode) -> Seeder {
++    let _ = tracing_subscriber::fmt()
++        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
++        .with_test_writer()
++        .try_init();
++    let dir = tempfile::tempdir().unwrap();
++    let mut data = vec![0; LEN];
++    getrandom::fill(&mut data).unwrap();
++    let file = dir.path().join("lecture.mp4");
++    tokio::fs::write(&file, &data).await.unwrap();
++    let options = CreateTorrentOptions {
++        name: None,
++        trackers: Vec::new(),
++        piece_length: Some(64 * 1024),
++    };
++    let created = create_torrent(&file, options, &BlockingSpawner::new(2))
++        .await
++        .unwrap();
++    let torrent = created.as_bytes().unwrap();
++    let session = Session::new_with_opts(
++        dir.path().to_path_buf(),
++        SessionOptions {
++            dht: None,
++            disable_trackers: true,
++            disable_local_service_discovery: true,
++            listen: Some(ListenerOptions {
++                mode,
++                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
++                ..ListenerOptions::default()
++            }),
++            ..SessionOptions::default()
++        },
++    )
++    .await
++    .unwrap();
++    let handle = session
++        .add_torrent(
++            AddTorrent::from_bytes(torrent.clone()),
++            Some(AddTorrentOptions {
++                overwrite: true,
++                output_folder: Some(dir.path().to_string_lossy().into_owned()),
++                ..AddTorrentOptions::default()
++            }),
++        )
++        .await
++        .unwrap()
++        .into_handle()
++        .unwrap();
++    handle.wait_until_initialized().await.unwrap();
++    Seeder {
++        addr: session.listen_addr().unwrap(),
++        _session: session,
++        _dir: dir,
++        data,
++        torrent: torrent.to_vec(),
++    }
++}
++
++async fn swarm(change: impl FnOnce(&mut SwarmConfig)) -> (Swarm, tempfile::TempDir) {
++    let dir = tempfile::tempdir().unwrap();
++    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
++    cfg.enable_trackers = false;
++    change(&mut cfg);
++    (Swarm::start(cfg).await.unwrap(), dir)
++}
++
++async fn read_whole(torrent: &Torrent, data: &[u8]) {
++    let mut all = Vec::new();
++    let read = torrent.reader(0).unwrap().read_to_end(&mut all).await;
++    read.unwrap();
++    assert!(all == data, "the bytes differ from the seeded file");
++}
++
++async fn network() -> Network {
++    let options = NetworkOptions {
++        loopback_only: true,
++        ..NetworkOptions::default()
++    };
++    Network::start(NetworkConfig::default(), options)
++        .await
++        .unwrap()
++}
++
++/// Forwards to `peer`, but hangs up on whoever sends a plain handshake, counting them.
++async fn only_encrypted(peer: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
++    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let refused = Arc::new(AtomicUsize::new(0));
++    let count = Arc::clone(&refused);
++    tokio::spawn(async move {
++        while let Ok((mut from, _)) = listener.accept().await {
++            let mut first = [0; 20];
++            if from.read_exact(&mut first).await.is_err() {
++                continue;
++            }
++            if &first[1..] == b"BitTorrent protocol" {
++                count.fetch_add(1, Ordering::Relaxed);
++                continue;
++            }
++            let mut to = TcpStream::connect(peer).await.unwrap();
++            to.write_all(&first).await.unwrap();
++            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut from, &mut to).await });
++        }
++    });
++    (addr, refused)
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_peer_that_insists_on_encryption_is_reached_both_ways() {
++    tokio::time::timeout(Duration::from_secs(60), async {
++        let source = seeder(ListenerMode::TcpOnly).await;
++        let meta = || Metainfo::from_bytes(&source.torrent).unwrap();
++        let net = network().await;
++        net.set_incoming(IncomingConfig {
++            enabled: true,
++            port: 0,
++            upnp: false,
++        });
++        let (seeding, _seed_dir) = swarm(|cfg| {
++            cfg.network = Some(net.clone());
++            cfg.accept_incoming = true;
++        })
++        .await;
++        let seeded = seeding.add(meta(), vec![source.addr]).unwrap();
++        seeded.set_upload_enabled(true);
++        read_whole(&seeded, &source.data).await;
++        let port = loop {
++            if let Some(port) = net.incoming_port() {
++                break port;
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        };
++
++        let (addr, refused) = only_encrypted((Ipv4Addr::LOCALHOST, port).into()).await;
++        let (leeching, _dir) = swarm(|_| {}).await;
++        let torrent = leeching.add(meta(), vec![addr]).unwrap();
++        read_whole(&torrent, &source.data).await;
++        assert_eq!(refused.load(Ordering::Relaxed), 1);
++        leeching.shutdown();
++        seeding.shutdown();
++        net.shutdown();
++    })
++    .await
++    .expect("timed out");
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_peer_only_on_utp_is_reached_directly_and_through_the_network() {
++    let source = seeder(ListenerMode::UtpOnly).await;
++    let net = network().await;
++    for (network, hangs_up_on_tcp) in [(None, false), (Some(net.clone()), false), (None, true)] {
++        let _front = if hangs_up_on_tcp {
++            let front = TcpListener::bind(source.addr).await.unwrap();
++            Some(tokio::spawn(async move {
++                while front.accept().await.is_ok() {}
++            }))
++        } else {
++            None
++        };
++        tokio::time::timeout(Duration::from_secs(30), async {
++            let (swarm, _dir) = swarm(|cfg| {
++                cfg.enable_utp = true;
++                cfg.network = network;
++            })
++            .await;
++            let link = format!(
++                "magnet:?xt=urn:btih:{}&x.pe={}",
++                Metainfo::from_bytes(&source.torrent)
++                    .unwrap()
++                    .info_hash_hex(),
++                source.addr
++            );
++            let magnet = Magnet::parse(&link).unwrap();
++            let found = swarm
++                .fetch_metadata(&magnet, Duration::from_secs(10))
++                .await
++                .unwrap();
++            let torrent = swarm.add(found.meta, found.peers).unwrap();
++            read_whole(&torrent, &source.data).await;
++            swarm.shutdown();
++        })
++        .await
++        .expect("timed out");
++    }
++    net.shutdown();
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn utp_stops_with_the_network() {
++    let source = seeder(ListenerMode::UtpOnly).await;
++    let net = network().await;
++    let (swarm, _dir) = swarm(|cfg| {
++        cfg.enable_utp = true;
++        cfg.network = Some(net.clone());
++    })
++    .await;
++    let meta = Metainfo::from_bytes(&source.torrent).unwrap();
++    let torrent = swarm.add(meta, vec![source.addr]).unwrap();
++    let wait = |want: usize| {
++        let torrent = &torrent;
++        async move {
++            while torrent.stats().peers_live != want {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        }
++    };
++    tokio::time::timeout(Duration::from_secs(10), wait(1))
++        .await
++        .expect("connects");
++    net.apply(NetworkConfig {
++        hold: Some("switching".into()),
++        ..NetworkConfig::default()
++    })
++    .unwrap();
++    tokio::time::timeout(Duration::from_secs(5), wait(0))
++        .await
++        .expect("a held network closes uTP peers");
++    swarm.shutdown();
++    net.shutdown();
++}
+-- 
+2.56.1
+

@@ -9,17 +9,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use torrentplayer_net::{Lease, NetError};
 use tracing::{debug, trace};
 
+use crate::dial::Connected;
 use crate::metainfo::BLOCK_LEN;
 use crate::sched::PeerKey;
-use crate::torrent::{PeerEnd, Shared, SwarmConfig, Verdict};
+use crate::stream::{PeerStream, Reader, Writer};
+use crate::torrent::{PeerEnd, Shared, Verdict};
 use crate::wire::{self, HANDSHAKE_LEN, MAX_FRAME, Message, Outgoing, UT_PEX_ID, WireError};
 
 /// Messages queued for one peer before it is considered stuck.
@@ -154,6 +154,8 @@ pub(crate) enum PeerError {
     Wire(#[from] WireError),
     #[error("timed out")]
     Timeout,
+    #[error("hung up on our handshake")]
+    HungUp,
     #[error("connected to ourselves")]
     SelfConnection,
     #[error("invalid {0}")]
@@ -163,18 +165,27 @@ pub(crate) enum PeerError {
 /// Connects to `addr` (giving up after `timeout`) and serves the connection until it ends or
 /// the torrent stops.
 pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, timeout: Duration) {
-    let opened = open(&shared.cfg, addr, timeout).await;
-    shared.tcp_finished(opened.is_ok());
-    let connected = match opened {
-        Ok((tcp, lease)) => {
-            let shaken = handshake(&shared.cfg, &shared.meta.info_hash, &shared.peer_id, tcp).await;
-            shared.handshake_finished();
-            shaken.map(|(tcp, peer_id, extensions)| (tcp, peer_id, lease, extensions))
-        }
-        Err(error) => Err(error),
-    };
-    let (tcp, peer_id, lease, extensions) = match connected {
-        Ok(ok) => ok,
+    let encrypted = shared.candidates().takes_encrypted(addr);
+    let mut shaking = false;
+    let connected = shared
+        .dialer
+        .connect(
+            addr,
+            timeout,
+            &shared.meta.info_hash,
+            &shared.peer_id,
+            encrypted,
+            |opened| {
+                shaking = opened;
+                shared.dial_finished(opened);
+            },
+        )
+        .await;
+    if shaking {
+        shared.handshake_finished();
+    }
+    let connected = match connected {
+        Ok(connected) => connected,
         Err(error) => {
             trace!(%addr, %error, "could not connect");
             let end = match error {
@@ -188,7 +199,8 @@ pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, tim
             return;
         }
     };
-    serve(&shared, tcp, addr, key, peer_id, lease, extensions, false).await;
+    shared.candidates().set_encrypted(addr, connected.encrypted);
+    serve(&shared, connected, addr, key, false).await;
 }
 
 /// Serves a connection a peer opened to us (see `torrentplayer_net::Network::incoming_peers`), after
@@ -197,9 +209,10 @@ pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, tim
 /// outgoing one, and closes when `lease` is revoked.
 pub(crate) async fn accept(
     shared: Arc<Shared>,
-    mut tcp: TcpStream,
+    mut stream: PeerStream,
     addr: SocketAddr,
     lease: Lease,
+    encrypted: bool,
     theirs: [u8; HANDSHAKE_LEN],
 ) {
     let Ok(peer_id) = wire::check_handshake(&theirs, &shared.meta.info_hash) else {
@@ -208,42 +221,40 @@ pub(crate) async fn accept(
     if peer_id == shared.peer_id || !shared.reserve_inbound(addr) {
         return;
     }
-    let ours = wire::handshake(&shared.meta.info_hash, &shared.peer_id);
-    let sent = tokio::time::timeout(shared.cfg.handshake_timeout, tcp.write_all(&ours)).await;
+    let mut ours = wire::handshake(&shared.meta.info_hash, &shared.peer_id);
+    let sent =
+        tokio::time::timeout(shared.cfg.handshake_timeout, stream.write.send(&mut ours)).await;
     shared.handshake_finished();
     if !matches!(sent, Ok(Ok(()))) || !lease.is_valid() {
         return;
     }
-    let key = shared.next_peer_key();
-    serve(
-        &shared,
-        tcp,
-        addr,
-        key,
+    let connected = Connected {
+        stream,
+        lease: Some(lease),
         peer_id,
-        Some(lease),
-        wire::supports_extensions(&theirs),
-        true,
-    )
-    .await;
+        extensions: wire::supports_extensions(&theirs),
+        encrypted,
+    };
+    let key = shared.next_peer_key();
+    serve(&shared, connected, addr, key, true).await;
 }
 
 /// Serves an established connection until it ends or the torrent stops. An `inbound` peer's
 /// address is not one to dial, so its end is not recorded among the candidates.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the facts of one connection, passed once from two call sites"
-)]
 async fn serve(
     shared: &Arc<Shared>,
-    tcp: TcpStream,
+    connected: Connected,
     addr: SocketAddr,
     key: PeerKey,
-    peer_id: [u8; 20],
-    mut lease: Option<Lease>,
-    extensions: bool,
     inbound: bool,
 ) {
+    let Connected {
+        stream,
+        mut lease,
+        peer_id,
+        extensions,
+        encrypted,
+    } = connected;
     let started = Instant::now();
     // Banned while this connection was being made.
     if shared.is_banned(addr.ip()) {
@@ -252,7 +263,7 @@ async fn serve(
         }
         return;
     }
-    debug!(%addr, peer = key, inbound, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
+    debug!(%addr, peer = key, inbound, encrypted, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
 
     let (tx, rx) = mpsc::channel(SEND_QUEUE);
     shared.peer_connected(key, addr);
@@ -298,7 +309,7 @@ async fn serve(
         interested: false,
         uploads: Uploads::new(),
     };
-    let (read, write) = tcp.into_split();
+    let PeerStream { read, write } = stream;
     let result = tokio::select! {
         () = shared.cancel.cancelled() => Ok(()),
         // The network mode changed or the kill switch engaged: this connection must close.
@@ -333,60 +344,9 @@ async fn serve(
     shared.request_replan(false);
 }
 
-/// Opens the TCP connection, giving up after `timeout`. Returns it and the network lease.
-pub(crate) async fn open(
-    cfg: &SwarmConfig,
-    addr: SocketAddr,
-    timeout: Duration,
-) -> Result<(TcpStream, Option<Lease>), PeerError> {
-    let (tcp, lease) = if let Some(network) = &cfg.network {
-        // A proxy makes its own connection to the peer after ours, so allow it twice as long.
-        let limit = if network.policy().protected {
-            timeout * 2
-        } else {
-            timeout
-        };
-        let (tcp, lease) = tokio::time::timeout(limit, network.connect(addr))
-            .await
-            .map_err(|_| PeerError::Timeout)??;
-        (tcp, Some(lease))
-    } else {
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| PeerError::Timeout)??;
-        (tcp, None)
-    };
-    tcp.set_nodelay(true)?;
-    Ok((tcp, lease))
-}
-
-/// Exchanges handshakes. Returns the connection, the peer's id, and whether the peer supports
-/// the extension protocol.
-pub(crate) async fn handshake(
-    cfg: &SwarmConfig,
-    info_hash: &[u8; 20],
-    our_id: &[u8; 20],
-    mut tcp: TcpStream,
-) -> Result<(TcpStream, [u8; 20], bool), PeerError> {
-    let ours = wire::handshake(info_hash, our_id);
-    let theirs = tokio::time::timeout(cfg.handshake_timeout, async {
-        tcp.write_all(&ours).await?;
-        let mut h = [0u8; HANDSHAKE_LEN];
-        tcp.read_exact(&mut h).await?;
-        Ok::<_, std::io::Error>(h)
-    })
-    .await
-    .map_err(|_| PeerError::Timeout)??;
-    let peer_id = wire::check_handshake(&theirs, info_hash)?;
-    if peer_id == *our_id {
-        return Err(PeerError::SelfConnection);
-    }
-    Ok((tcp, peer_id, wire::supports_extensions(&theirs)))
-}
-
 async fn write_loop(
     shared: &Shared,
-    mut write: OwnedWriteHalf,
+    mut write: Writer,
     mut rx: mpsc::Receiver<Outgoing>,
 ) -> Result<(), PeerError> {
     let mut out = Vec::with_capacity(4096);
@@ -410,7 +370,7 @@ async fn write_loop(
                 Err(_) => break,
             }
         }
-        write.write_all(&out).await?;
+        write.send(&mut out).await?;
         shared
             .uploaded
             .fetch_add(uploaded as u64, Ordering::Relaxed);
@@ -420,7 +380,7 @@ async fn write_loop(
 async fn read_loop(
     shared: &Arc<Shared>,
     key: PeerKey,
-    mut read: OwnedReadHalf,
+    mut read: Reader,
     conn: &mut Conn,
 ) -> Result<(), PeerError> {
     // A bitfield can exceed the normal frame limit for torrents with many pieces.

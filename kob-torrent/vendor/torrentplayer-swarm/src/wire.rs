@@ -25,6 +25,14 @@ const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v17:kob-torrent 0.1.0e";
 /// peers that send larger extension messages.
 pub(crate) const MAX_FRAME: usize = 256 * 1024;
 
+/// Length of what every handshake starts with.
+pub(crate) const PROTOCOL_LEN: usize = 20;
+
+/// Whether `bytes` begin a plain handshake.
+pub(crate) fn starts_handshake(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&19) && bytes.get(1..PROTOCOL_LEN) == Some(PROTOCOL)
+}
+
 /// Builds our handshake.
 pub(crate) fn handshake(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> [u8; HANDSHAKE_LEN] {
     let mut h = [0u8; HANDSHAKE_LEN];

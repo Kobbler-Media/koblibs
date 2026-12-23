@@ -25,7 +25,10 @@ getrandom = "0.4"
 librqbit = { version = "9.0.1", default-features = false, features = ["rust-tls"] }
 librqbit-core = { version = "9.0.1", default-features = false, features = ["sha1-ring"] }
 librqbit-dht = { path = "vendor/librqbit-dht" }
+librqbit-dualstack-sockets = "0.7.0"
 librqbit-upnp = "9.0.1"
+librqbit-utp = "0.7.0"
+num-bigint = "0.4"
 proptest = "1.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.228", features = ["derive"] }

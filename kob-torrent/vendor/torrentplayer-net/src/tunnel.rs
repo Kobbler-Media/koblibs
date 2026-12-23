@@ -694,6 +694,9 @@ fn interface_options(loopback_only: bool) -> tokio_wireguard::interface::Options
     // A peer sends at most one window per round trip: 64 KiB is 0.3 MB/s from another continent.
     // Pages are only taken as data arrives, so idle peers cost nothing.
     options.tcp.recv_buffer_size = 1 << 20;
+    // One uTP socket carries every peer reached that way.
+    options.udp.recv_buffer_size = 1 << 20;
+    options.udp.send_buffer_size = 256 * 1024;
     options.tcp.send_buffer_size = 256 * 1024;
     options.tcp.timeout = Some(Duration::from_secs(120));
     options.tcp.keep_alive = Some(Duration::from_secs(30));

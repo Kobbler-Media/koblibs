@@ -24,22 +24,26 @@ mod bencode;
 mod bits;
 mod dht;
 mod dht_transport;
+mod dial;
 mod files;
 mod identity;
 mod limit;
 mod magnet;
 mod metadata;
 mod metainfo;
+mod mse;
 mod peer;
 mod pex;
 mod reader;
 mod reload;
 pub mod sched;
 mod store;
+mod stream;
 
 pub mod http_tracker;
 mod torrent;
 pub mod udp_tracker;
+mod utp;
 mod webseed;
 mod wire;
 
