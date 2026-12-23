@@ -429,6 +429,8 @@ pub struct GpuLock {
     /// (drain, up to a 900 s budget) that job N had already paid. Empty when
     /// nothing is queued, which is the pre-queue behaviour exactly.
     pending_demand: Arc<Mutex<Vec<ServiceKind>>>,
+    /// Services that stay loaded while idle. See [`Self::set_auto_evict`].
+    kept_loaded: Arc<Mutex<HashSet<ServiceKind>>>,
     /// Exclusive ("Beefy") mode: `Some(keep)` means one service owns the whole
     /// box and every other kind is refused admission until an operator clears it.
     ///
@@ -568,6 +570,7 @@ impl GpuLock {
             vacancy: Arc::new(Notify::new()),
             evict_cooldown: Arc::new(Mutex::new(HashMap::new())),
             pending_demand: Arc::new(Mutex::new(Vec::new())),
+            kept_loaded: Arc::new(Mutex::new(HashSet::new())),
             exclusive: Arc::new(Mutex::new(None)),
             busy: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -1181,6 +1184,23 @@ impl GpuLock {
     /// candidate list to decide what to keep warm.
     pub fn engine_config(&self, kind: ServiceKind) -> Option<EngineDesc> {
         self.placer.engine(kind)
+    }
+
+    /// Whether the queue's planner may unload this service just for being idle. On
+    /// by default. Off keeps it loaded until a service named in its
+    /// `evictable_by` needs the card; eviction itself is unaffected.
+    pub fn set_auto_evict(&self, kind: ServiceKind, on: bool) {
+        let mut kept = self.kept_loaded.lock().unwrap();
+        if on {
+            kept.remove(&kind);
+        } else {
+            kept.insert(kind);
+        }
+    }
+
+    /// See [`Self::set_auto_evict`].
+    pub fn auto_evict(&self, kind: ServiceKind) -> bool {
+        !self.kept_loaded.lock().unwrap().contains(&kind)
     }
 
     /// Live guard count for a service (0 = warm but idle, or absent).
@@ -2456,6 +2476,17 @@ mod tests {
                 .iter()
                 .any(|(k, _)| *k == ServiceKind::Llm)
         );
+    }
+
+    #[test]
+    fn auto_evict_is_on_until_switched_off() {
+        let g = GpuLock::new();
+        assert!(g.auto_evict(ServiceKind::Flito));
+        g.set_auto_evict(ServiceKind::Flito, false);
+        assert!(!g.auto_evict(ServiceKind::Flito));
+        assert!(g.auto_evict(ServiceKind::Krea2));
+        g.set_auto_evict(ServiceKind::Flito, true);
+        assert!(g.auto_evict(ServiceKind::Flito));
     }
 
     /// A resident koblem never placed (observed, no guard) whose server reports a

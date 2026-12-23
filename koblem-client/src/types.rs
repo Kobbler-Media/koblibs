@@ -862,11 +862,15 @@ pub struct GpuEngineConfig {
     pub home_gpu: String,
     #[serde(default)]
     pub candidate_gpus: Vec<String>,
-    /// Services allowed to evict THIS one. Empty = never auto-evicted.
+    /// Services allowed to evict THIS one. Empty = nothing may.
     #[serde(default)]
     pub evictable_by: Vec<String>,
     #[serde(default)]
     pub relocatable: bool,
+    /// Unload it once it has sat idle with nothing in the queue wanting it. Off =
+    /// it stays loaded until a service in `evictable_by` needs the card.
+    #[serde(default = "default_true")]
+    pub auto_evict: bool,
     /// Reserved for future conditional eviction rules — stored and round-tripped
     /// through the settings UI, not yet interpreted.
     #[serde(default)]
