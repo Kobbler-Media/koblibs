@@ -78,3 +78,7 @@ kobload"): a turn of the loop receives or sends up to 64 packets instead of one,
 for 4 MiB buffers, and smoltcp keeps 32 out-of-order ranges per connection instead of 4.
 torrentplayer-net gives each connection a 1 MiB receive window; its
 `distant_peers_are_not_held_to_a_small_window_each` test took 7.4 s before and needs 2.5 s.
+
+Small writes (`src/tcp.rs`, marked "Added for kobload"): Nagle's algorithm is off. With it, each block
+request waited a round trip for the one before to be acknowledged; torrentplayer-net's
+`a_small_request_does_not_wait_for_the_one_before_it` test covers it.

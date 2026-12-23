@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kobbler-Media <dev@kobbler.invalid>
+Date: Wed, 23 Dec 2026 14:57:03 +1100
+Subject: [PATCH] Small writes leave the tunnel at once
+
+---
+ crates/torrentplayer-net/src/tunnel.rs  | 41 +++++++++++++++++++++++++
+ vendor/tokio-wireguard/TORRENTPLAYER.md |  4 +++
+ vendor/tokio-wireguard/src/tcp.rs       |  3 ++
+ 3 files changed, 48 insertions(+)
+
+diff --git a/crates/torrentplayer-net/src/tunnel.rs b/crates/torrentplayer-net/src/tunnel.rs
+index 53bf9e0..f3ada33 100644
+--- a/crates/torrentplayer-net/src/tunnel.rs
++++ b/crates/torrentplayer-net/src/tunnel.rs
+@@ -530,6 +530,7 @@ impl Tunnel {
+             }
+         };
+         let (client, mut relay) = tokio::try_join!(client.connect(listener.local_addr()?), accept)?;
++        relay.set_nodelay(true)?;
+         let session = self.clone();
+         tokio::spawn(async move {
+             let revoked = async {
+@@ -1511,6 +1512,46 @@ mod tests {
+         server.close();
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn a_small_request_does_not_wait_for_the_one_before_it() {
++        let (server, mut config) = pair();
++        let target = config.peers[0].endpoint.parse().unwrap();
++        let endpoint = distant(target, Duration::from_millis(100)).await;
++        config.peers[0].endpoint = endpoint.to_string();
++        let listener = tokio_wireguard::TcpListener::bind("10.44.0.1:8080", &server)
++            .await
++            .unwrap();
++        let net = Network::start(
++            NetworkConfig {
++                mode: crate::NetworkMode::WireGuard(config),
++                allow_ipv6: false,
++                hold: None,
++            },
++            test_options(),
++        )
++        .await
++        .unwrap();
++        net.settled(Duration::from_secs(3)).await;
++        let arrivals = tokio::spawn(async move {
++            let (mut stream, _) = listener.accept().await.unwrap();
++            let mut request = [0; 17];
++            stream.read_exact(&mut request).await.unwrap();
++            let first = tokio::time::Instant::now();
++            stream.read_exact(&mut request).await.unwrap();
++            first.elapsed()
++        });
++        let target = "10.44.0.1:8080".parse().unwrap();
++        let (mut stream, _lease) = net.connect(target).await.unwrap();
++        stream.set_nodelay(true).unwrap();
++        stream.write_all(&[1; 17]).await.unwrap();
++        tokio::time::sleep(Duration::from_millis(20)).await;
++        stream.write_all(&[2; 17]).await.unwrap();
++        let apart = arrivals.await.unwrap();
++        assert!(apart < Duration::from_millis(100), "{apart:?}");
++        net.shutdown();
++        server.close();
++    }
++
+     /// Answers every DNS query on the test server with 10.44.0.1.
+     async fn dns_server(server: &Interface) -> tokio::task::JoinHandle<()> {
+         let dns = tokio_wireguard::UdpSocket::bind("10.44.0.1:53", server)
+diff --git a/vendor/tokio-wireguard/TORRENTPLAYER.md b/vendor/tokio-wireguard/TORRENTPLAYER.md
+index e1d4fe8..a09cb78 100644
+--- a/vendor/tokio-wireguard/TORRENTPLAYER.md
++++ b/vendor/tokio-wireguard/TORRENTPLAYER.md
+@@ -78,3 +78,7 @@ kobload"): a turn of the loop receives or sends up to 64 packets instead of one,
+ for 4 MiB buffers, and smoltcp keeps 32 out-of-order ranges per connection instead of 4.
+ torrentplayer-net gives each connection a 1 MiB receive window; its
+ `distant_peers_are_not_held_to_a_small_window_each` test took 7.4 s before and needs 2.5 s.
++
++Small writes (`src/tcp.rs`, marked "Added for kobload"): Nagle's algorithm is off. With it, each block
++request waited a round trip for the one before to be acknowledged; torrentplayer-net's
++`a_small_request_does_not_wait_for_the_one_before_it` test covers it.
+diff --git a/vendor/tokio-wireguard/src/tcp.rs b/vendor/tokio-wireguard/src/tcp.rs
+index 82081ee..4191404 100644
+--- a/vendor/tokio-wireguard/src/tcp.rs
++++ b/vendor/tokio-wireguard/src/tcp.rs
+@@ -304,6 +304,9 @@ impl TcpListener {
+         };
+         socket.set_timeout(options.timeout.map(duration));
+         socket.set_keep_alive(options.keep_alive.map(duration));
++        // Added for kobload: Nagle's algorithm holds a small write until the one before it is
++        // acknowledged, a round trip for each block request.
++        socket.set_nagle_enabled(false);
+         socket
+     }
+ 
+-- 
+2.56.1
+

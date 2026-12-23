@@ -530,6 +530,7 @@ impl Tunnel {
             }
         };
         let (client, mut relay) = tokio::try_join!(client.connect(listener.local_addr()?), accept)?;
+        relay.set_nodelay(true)?;
         let session = self.clone();
         tokio::spawn(async move {
             let revoked = async {
@@ -1507,6 +1508,46 @@ mod tests {
         }
         let took = started.elapsed();
         assert!(took < Duration::from_millis(2500), "{took:?}");
+        net.shutdown();
+        server.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_small_request_does_not_wait_for_the_one_before_it() {
+        let (server, mut config) = pair();
+        let target = config.peers[0].endpoint.parse().unwrap();
+        let endpoint = distant(target, Duration::from_millis(100)).await;
+        config.peers[0].endpoint = endpoint.to_string();
+        let listener = tokio_wireguard::TcpListener::bind("10.44.0.1:8080", &server)
+            .await
+            .unwrap();
+        let net = Network::start(
+            NetworkConfig {
+                mode: crate::NetworkMode::WireGuard(config),
+                allow_ipv6: false,
+                hold: None,
+            },
+            test_options(),
+        )
+        .await
+        .unwrap();
+        net.settled(Duration::from_secs(3)).await;
+        let arrivals = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 17];
+            stream.read_exact(&mut request).await.unwrap();
+            let first = tokio::time::Instant::now();
+            stream.read_exact(&mut request).await.unwrap();
+            first.elapsed()
+        });
+        let target = "10.44.0.1:8080".parse().unwrap();
+        let (mut stream, _lease) = net.connect(target).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.write_all(&[1; 17]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stream.write_all(&[2; 17]).await.unwrap();
+        let apart = arrivals.await.unwrap();
+        assert!(apart < Duration::from_millis(100), "{apart:?}");
         net.shutdown();
         server.close();
     }

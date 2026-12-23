@@ -304,6 +304,9 @@ impl TcpListener {
         };
         socket.set_timeout(options.timeout.map(duration));
         socket.set_keep_alive(options.keep_alive.map(duration));
+        // Added for kobload: Nagle's algorithm holds a small write until the one before it is
+        // acknowledged, a round trip for each block request.
+        socket.set_nagle_enabled(false);
         socket
     }
 
