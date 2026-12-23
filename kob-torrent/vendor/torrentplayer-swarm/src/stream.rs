@@ -19,10 +19,12 @@ pub(crate) type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 pub(crate) struct PeerStream {
     pub(crate) read: Reader,
     pub(crate) write: Writer,
+    /// What carries it, for the log.
+    pub(crate) over: &'static str,
 }
 
 impl PeerStream {
-    pub(crate) fn new(read: BoxRead, write: BoxWrite) -> Self {
+    pub(crate) fn new(over: &'static str, read: BoxRead, write: BoxWrite) -> Self {
         Self {
             read: Reader {
                 inner: read,
@@ -33,6 +35,7 @@ impl PeerStream {
                 inner: write,
                 cipher: None,
             },
+            over,
         }
     }
 }
@@ -40,7 +43,7 @@ impl PeerStream {
 impl From<TcpStream> for PeerStream {
     fn from(tcp: TcpStream) -> Self {
         let (read, write) = tcp.into_split();
-        Self::new(Box::new(read), Box::new(write))
+        Self::new("tcp", Box::new(read), Box::new(write))
     }
 }
 

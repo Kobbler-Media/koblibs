@@ -250,7 +250,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(1024);
         let stream = |end| {
             let (read, write) = tokio::io::split(end);
-            PeerStream::new(Box::new(read), Box::new(write))
+            PeerStream::new("pipe", Box::new(read), Box::new(write))
         };
         (stream(a), stream(b))
     }

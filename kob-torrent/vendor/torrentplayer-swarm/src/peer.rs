@@ -263,7 +263,7 @@ async fn serve(
         }
         return;
     }
-    debug!(%addr, peer = key, inbound, encrypted, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
+    debug!(%addr, peer = key, inbound, over = stream.over, encrypted, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
 
     let (tx, rx) = mpsc::channel(SEND_QUEUE);
     shared.peer_connected(key, addr);
@@ -309,7 +309,7 @@ async fn serve(
         interested: false,
         uploads: Uploads::new(),
     };
-    let PeerStream { read, write } = stream;
+    let PeerStream { read, write, .. } = stream;
     let result = tokio::select! {
         () = shared.cancel.cancelled() => Ok(()),
         // The network mode changed or the kill switch engaged: this connection must close.

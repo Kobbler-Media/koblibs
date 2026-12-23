@@ -133,7 +133,7 @@ fn start(udp: DatagramSocket, lease: Option<Lease>) -> io::Result<(Dial, DropGua
         Box::pin(async move {
             let stream = socket.connect(addr).await.map_err(io::Error::other)?;
             let (read, write) = stream.split();
-            Ok(PeerStream::new(Box::new(read), Box::new(write)))
+            Ok(PeerStream::new("utp", Box::new(read), Box::new(write)))
         })
     };
     Ok((Arc::new(dial), cancel.drop_guard()))

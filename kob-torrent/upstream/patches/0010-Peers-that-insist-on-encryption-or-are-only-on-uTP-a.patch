@@ -12,12 +12,12 @@ Subject: [PATCH] Peers that insist on encryption, or are only on uTP, are
  crates/torrentplayer-swarm/src/metadata.rs |  42 ++-
  crates/torrentplayer-swarm/src/mse.rs      | 299 +++++++++++++++++++++
  crates/torrentplayer-swarm/src/peer.rs     | 150 ++++-------
- crates/torrentplayer-swarm/src/stream.rs   | 117 ++++++++
+ crates/torrentplayer-swarm/src/stream.rs   | 120 +++++++++
  crates/torrentplayer-swarm/src/torrent.rs  |  63 ++++-
  crates/torrentplayer-swarm/src/utp.rs      | 241 +++++++++++++++++
  crates/torrentplayer-swarm/src/wire.rs     |   8 +
  crates/torrentplayer-swarm/tests/reach.rs  | 252 +++++++++++++++++
- 12 files changed, 1250 insertions(+), 119 deletions(-)
+ 12 files changed, 1253 insertions(+), 119 deletions(-)
  create mode 100644 crates/torrentplayer-swarm/src/dial.rs
  create mode 100644 crates/torrentplayer-swarm/src/mse.rs
  create mode 100644 crates/torrentplayer-swarm/src/stream.rs
@@ -378,7 +378,7 @@ index 86f04ba..b1d35d2 100644
      }
 diff --git a/crates/torrentplayer-swarm/src/mse.rs b/crates/torrentplayer-swarm/src/mse.rs
 new file mode 100644
-index 0000000..4d28234
+index 0000000..184627b
 --- /dev/null
 +++ b/crates/torrentplayer-swarm/src/mse.rs
 @@ -0,0 +1,299 @@
@@ -634,7 +634,7 @@ index 0000000..4d28234
 +        let (a, b) = tokio::io::duplex(1024);
 +        let stream = |end| {
 +            let (read, write) = tokio::io::split(end);
-+            PeerStream::new(Box::new(read), Box::new(write))
++            PeerStream::new("pipe", Box::new(read), Box::new(write))
 +        };
 +        (stream(a), stream(b))
 +    }
@@ -682,7 +682,7 @@ index 0000000..4d28234
 +    }
 +}
 diff --git a/crates/torrentplayer-swarm/src/peer.rs b/crates/torrentplayer-swarm/src/peer.rs
-index 5dfdfd4..2cef96b 100644
+index 5dfdfd4..19fc449 100644
 --- a/crates/torrentplayer-swarm/src/peer.rs
 +++ b/crates/torrentplayer-swarm/src/peer.rs
 @@ -9,17 +9,17 @@ use std::sync::{Arc, Mutex, PoisonError};
@@ -845,7 +845,7 @@ index 5dfdfd4..2cef96b 100644
          return;
      }
 -    debug!(%addr, peer = key, inbound, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
-+    debug!(%addr, peer = key, inbound, encrypted, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
++    debug!(%addr, peer = key, inbound, over = stream.over, encrypted, client = %String::from_utf8_lossy(&peer_id[..8]), "peer connected");
  
      let (tx, rx) = mpsc::channel(SEND_QUEUE);
      shared.peer_connected(key, addr);
@@ -854,7 +854,7 @@ index 5dfdfd4..2cef96b 100644
          uploads: Uploads::new(),
      };
 -    let (read, write) = tcp.into_split();
-+    let PeerStream { read, write } = stream;
++    let PeerStream { read, write, .. } = stream;
      let result = tokio::select! {
          () = shared.cancel.cancelled() => Ok(()),
          // The network mode changed or the kill switch engaged: this connection must close.
@@ -940,10 +940,10 @@ index 5dfdfd4..2cef96b 100644
      // A bitfield can exceed the normal frame limit for torrents with many pieces.
 diff --git a/crates/torrentplayer-swarm/src/stream.rs b/crates/torrentplayer-swarm/src/stream.rs
 new file mode 100644
-index 0000000..ff5dc26
+index 0000000..4ab79ca
 --- /dev/null
 +++ b/crates/torrentplayer-swarm/src/stream.rs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,120 @@
 +// SPDX-License-Identifier: MIT OR Apache-2.0
 +
 +//! One connection to a peer, whatever carries it (TCP or uTP) and whether or not it is
@@ -965,10 +965,12 @@ index 0000000..ff5dc26
 +pub(crate) struct PeerStream {
 +    pub(crate) read: Reader,
 +    pub(crate) write: Writer,
++    /// What carries it, for the log.
++    pub(crate) over: &'static str,
 +}
 +
 +impl PeerStream {
-+    pub(crate) fn new(read: BoxRead, write: BoxWrite) -> Self {
++    pub(crate) fn new(over: &'static str, read: BoxRead, write: BoxWrite) -> Self {
 +        Self {
 +            read: Reader {
 +                inner: read,
@@ -979,6 +981,7 @@ index 0000000..ff5dc26
 +                inner: write,
 +                cipher: None,
 +            },
++            over,
 +        }
 +    }
 +}
@@ -986,7 +989,7 @@ index 0000000..ff5dc26
 +impl From<TcpStream> for PeerStream {
 +    fn from(tcp: TcpStream) -> Self {
 +        let (read, write) = tcp.into_split();
-+        Self::new(Box::new(read), Box::new(write))
++        Self::new("tcp", Box::new(read), Box::new(write))
 +    }
 +}
 +
@@ -1255,7 +1258,7 @@ index a9d9580..dc5dcd3 100644
          c.handshaking = c.handshaking.saturating_sub(1);
 diff --git a/crates/torrentplayer-swarm/src/utp.rs b/crates/torrentplayer-swarm/src/utp.rs
 new file mode 100644
-index 0000000..f3b60b1
+index 0000000..9acbaa2
 --- /dev/null
 +++ b/crates/torrentplayer-swarm/src/utp.rs
 @@ -0,0 +1,241 @@
@@ -1394,7 +1397,7 @@ index 0000000..f3b60b1
 +        Box::pin(async move {
 +            let stream = socket.connect(addr).await.map_err(io::Error::other)?;
 +            let (read, write) = stream.split();
-+            Ok(PeerStream::new(Box::new(read), Box::new(write)))
++            Ok(PeerStream::new("utp", Box::new(read), Box::new(write)))
 +        })
 +    };
 +    Ok((Arc::new(dial), cancel.drop_guard()))
