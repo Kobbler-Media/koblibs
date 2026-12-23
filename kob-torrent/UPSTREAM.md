@@ -20,6 +20,14 @@ The workspace `Cargo.toml` is ours. It carries upstream's dependency versions fo
 and points at the vendored librqbit crates by path: `[patch.crates-io]` has no effect when another
 workspace depends on this one.
 
+## Patches (`upstream/patches/`)
+
+| # | Change | Why upstream alone is not enough |
+|---|---|---|
+| 1 | `Metainfo::from_bytes` refuses a private torrent | Upstream ignores the flag and would announce itself, and look for peers on the DHT |
+
+Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
+
 ## Sync
 
 1. Rebase the patches onto upstream's head; drop a patch once upstream does what it does.

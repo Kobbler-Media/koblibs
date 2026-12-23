@@ -22,6 +22,9 @@ pub enum MetainfoError {
     /// total length).
     #[error("the .torrent file is invalid: {0}")]
     Invalid(String),
+    /// The torrent is private (BEP 27): its tracker decides which clients may join.
+    #[error("the torrent is private")]
+    Private,
 }
 
 /// One file inside a torrent.
@@ -92,6 +95,9 @@ impl Metainfo {
             .data
             .validate()
             .map_err(|e| MetainfoError::Invalid(format!("{e:#}")))?;
+        if info.info().private {
+            return Err(MetainfoError::Private);
+        }
         let lengths = info.lengths();
         let piece_len = lengths.default_piece_length();
         let total_len = lengths.total_length();
@@ -347,6 +353,22 @@ mod tests {
         assert_eq!(m.files.len(), 1);
         assert_eq!(m.files[0].offset, 0);
         assert_eq!(m.info_hash_hex().len(), 40);
+    }
+
+    #[test]
+    fn refuses_private_torrents() {
+        let t = torrent(10, 16_384, "");
+        let with_flag = |flag: &[u8]| {
+            let mut t = t[..t.len() - 2].to_vec();
+            t.extend_from_slice(flag);
+            t.extend_from_slice(b"ee");
+            Metainfo::from_bytes(&t)
+        };
+        assert!(matches!(
+            with_flag(b"7:privatei1e"),
+            Err(MetainfoError::Private)
+        ));
+        assert!(with_flag(b"7:privatei0e").is_ok());
     }
 
     #[test]

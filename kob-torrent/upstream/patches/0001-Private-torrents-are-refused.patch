@@ -1,0 +1,59 @@
+From f11799edeb3112e57ae172a512a0cc359339a587 Mon Sep 17 00:00:00 2001
+From: Kobbler-Media <dev@kobbler.invalid>
+Date: Wed, 23 Dec 2026 12:58:50 +1100
+Subject: [PATCH] Private torrents are refused
+
+---
+ crates/torrentplayer-swarm/src/metainfo.rs | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/crates/torrentplayer-swarm/src/metainfo.rs b/crates/torrentplayer-swarm/src/metainfo.rs
+index c34a71e..287dfa6 100644
+--- a/crates/torrentplayer-swarm/src/metainfo.rs
++++ b/crates/torrentplayer-swarm/src/metainfo.rs
+@@ -22,6 +22,9 @@ pub enum MetainfoError {
+     /// total length).
+     #[error("the .torrent file is invalid: {0}")]
+     Invalid(String),
++    /// The torrent is private (BEP 27): its tracker decides which clients may join.
++    #[error("the torrent is private")]
++    Private,
+ }
+ 
+ /// One file inside a torrent.
+@@ -92,6 +95,9 @@ impl Metainfo {
+             .data
+             .validate()
+             .map_err(|e| MetainfoError::Invalid(format!("{e:#}")))?;
++        if info.info().private {
++            return Err(MetainfoError::Private);
++        }
+         let lengths = info.lengths();
+         let piece_len = lengths.default_piece_length();
+         let total_len = lengths.total_length();
+@@ -349,6 +355,22 @@ mod tests {
+         assert_eq!(m.info_hash_hex().len(), 40);
+     }
+ 
++    #[test]
++    fn refuses_private_torrents() {
++        let t = torrent(10, 16_384, "");
++        let with_flag = |flag: &[u8]| {
++            let mut t = t[..t.len() - 2].to_vec();
++            t.extend_from_slice(flag);
++            t.extend_from_slice(b"ee");
++            Metainfo::from_bytes(&t)
++        };
++        assert!(matches!(
++            with_flag(b"7:privatei1e"),
++            Err(MetainfoError::Private)
++        ));
++        assert!(with_flag(b"7:privatei0e").is_ok());
++    }
++
+     #[test]
+     fn keeps_only_supported_tracker_schemes() {
+         let extra = "8:announce30:udp://tracker.example:1337/ann13:announce-listll25:http://a.example/announceel19:wss://b.example/annee";
+-- 
+2.56.1
+
