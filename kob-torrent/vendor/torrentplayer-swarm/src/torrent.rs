@@ -880,6 +880,8 @@ pub(crate) struct Candidates {
     queues: [VecDeque<SocketAddr>; 3],
     /// Every address learned.
     known: HashMap<SocketAddr, Known>,
+    /// Attempts per [`network`] since a connection into it last worked.
+    wasted: HashMap<IpAddr, u32>,
     /// Peers being connected to or connected.
     active: HashSet<SocketAddr>,
     /// Addresses of peers that sent bad data: never dialed, and refused when they connect.
@@ -964,11 +966,18 @@ impl Candidates {
         }
     }
 
-    /// Takes the next address to dial and counts the attempt. Returns it and whether this is
+    /// Takes the next address to dial, from the network that wasted the fewest attempts, and counts the attempt. Returns it and whether this is
     /// the first attempt at it (a probe, with a short timeout).
     fn next(&mut self) -> Option<(SocketAddr, bool)> {
         let (addr, known) = loop {
-            let addr = self.queues.iter_mut().find_map(VecDeque::pop_front)?;
+            let wasted = &self.wasted;
+            let addr = self.queues.iter_mut().find_map(|queue| {
+                let tries = |(_, addr): &(usize, &SocketAddr)| {
+                    wasted.get(&network(addr.ip())).copied().unwrap_or(0)
+                };
+                let (index, _) = queue.iter().enumerate().min_by_key(tries)?;
+                queue.remove(index)
+            })?;
             let known = self.known.get_mut(&addr);
             if !self.banned_ips.contains(&addr.ip()) {
                 break (addr, known);
@@ -987,6 +996,7 @@ impl Candidates {
         }
         self.connecting += 1;
         self.active.insert(addr);
+        *self.wasted.entry(network(addr.ip())).or_default() += 1;
         Some((addr, first))
     }
 
@@ -1004,6 +1014,7 @@ impl Candidates {
             PeerEnd::Closed { worked: true } => {
                 known.failures = 0;
                 known.worked = true;
+                self.wasted.remove(&network(addr.ip()));
                 known.retry_at = Some(now + RECONNECT_AFTER);
             }
             PeerEnd::Closed { worked: false } | PeerEnd::Unreachable => {
@@ -1012,6 +1023,16 @@ impl Candidates {
                     .then(|| now + retry_delay(known.failures, thin));
             }
         }
+    }
+}
+
+/// The network `ip` is counted with when choosing whom to dial. Swarms are flooded with addresses
+/// that accept and hang up, hundreds from a few providers; the first byte of an IPv4 address is
+/// coarse enough to group a provider's ranges.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => IpAddr::from([ip.octets()[0], 0, 0, 0]),
+        IpAddr::V6(ip) => IpAddr::from([ip.segments()[0], ip.segments()[1], 0, 0, 0, 0, 0, 0]),
     }
 }
 
@@ -2012,6 +2033,31 @@ mod tests {
         s.update(t0 + Duration::from_secs(2), 1000);
         let bps = s.bps.unwrap();
         assert!(bps > 800.0 && bps < 1000.0, "{bps}");
+    }
+
+    #[test]
+    fn a_network_of_dead_addresses_does_not_hold_up_the_rest() {
+        let mut c = Candidates::default();
+        let dead = |i: u8| SocketAddr::from(([114, 220 + i % 8, i, 1], 20000));
+        let peer = |i: u8| SocketAddr::from(([60 + i, 0, 0, 1], 6881));
+        for i in 0..200 {
+            assert!(c.offer(dead(i), false));
+        }
+        for i in 0..5 {
+            assert!(c.offer(peer(i), false));
+        }
+        let first: Vec<_> = (0..6).map(|_| take(&mut c)).collect();
+        assert_eq!(first[0], dead(0));
+        assert_eq!(first[1..], [peer(0), peer(1), peer(2), peer(3), peer(4)]);
+        // A network with a working peer is no longer held back for its other addresses.
+        c.finished(
+            dead(0),
+            PeerEnd::Closed { worked: true },
+            false,
+            Instant::now(),
+        );
+        assert!(c.offer(SocketAddr::from(([60, 0, 0, 2], 6881)), false));
+        assert_eq!(take(&mut c), dead(1));
     }
 
     #[test]
