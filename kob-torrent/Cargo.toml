@@ -82,3 +82,6 @@ publish = false
 [dependencies]
 torrentplayer-net.workspace = true
 torrentplayer-swarm.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
