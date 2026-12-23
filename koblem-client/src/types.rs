@@ -52,6 +52,11 @@ pub struct ImageToRigRequest {
     /// seen from the side has that side taken for its front.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing: Option<Facing>,
+    /// Something to be held in a hand. The model comes in one piece whatever
+    /// `rig` says, with an empty node `Grip` where it is held; laying that over
+    /// a character's `Grip Right` or `Grip Left` puts the thing into the hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// `Viewer` is towards whoever looks at the image, the others are its sides.
@@ -99,6 +104,7 @@ impl Default for ImageToRigRequest {
             generate_lods: true,
             parts: Vec::new(),
             facing: None,
+            held: false,
         }
     }
 }
@@ -123,6 +129,63 @@ pub struct ImageToRigResponse {
     pub worker_wall_seconds: Option<f64>,
     #[serde(default)]
     pub metadata: Value,
+}
+
+/// How a clip begins and ends. `Rest` comes out of the model's rest pose and
+/// goes back to it, for a clip played once; `Loop` repeats without a jump. Both
+/// stay on the spot. `Free` is the movement as the network made it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipEnds {
+    #[default]
+    Rest,
+    Loop,
+    Free,
+}
+
+/// One movement of about two seconds, described the way a caption would:
+/// "a person bends over and then straightens up".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Motion {
+    pub prompt: String,
+    #[serde(default)]
+    pub ends: ClipEnds,
+}
+
+/// Body of `POST /api/v1/3d/animate`: clips for a rigged model that
+/// `/api/v1/3d/generate` made. The answer is a GLB with the model's own nodes
+/// and the clips but no mesh, so they play on the model and on its LODs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnimateModelRequest {
+    pub generation_id: String,
+    /// Clips by name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub animations: std::collections::BTreeMap<String, Motion>,
+    /// A player's own words, such as "do a silly dance". The LLM turns them into
+    /// one more clip and names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// What the model is, for the LLM: "a red dragon".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Also return `Hold Right` and `Hold Left`, which bring one arm into a pose
+    /// for carrying something and move nothing else.
+    #[serde(default)]
+    pub hold_poses: bool,
+    /// Another seed gives another take on the same words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+/// One entry of the answer's `x-clips` header, a JSON array.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipInfo {
+    pub name: String,
+    pub seconds: f64,
+    pub loops: bool,
+    /// Hardly moves, even after more tries.
+    pub still: bool,
 }
 
 /// Health/capabilities used by the 3D page before enabling Submit.
@@ -6928,6 +6991,36 @@ mod tests {
             assert_eq!(req.facing, Some(facing));
             assert_eq!(serde_json::to_value(&req).unwrap()["facing"], name);
         }
+    }
+
+    #[test]
+    fn held_is_only_on_the_wire_when_asked_for() {
+        let bare = serde_json::to_value(ImageToRigRequest::default()).unwrap();
+        assert!(bare.get("held").is_none());
+        let sword: ImageToRigRequest = serde_json::from_value(json!({"held": true})).unwrap();
+        assert!(sword.held);
+        assert_eq!(serde_json::to_value(&sword).unwrap()["held"], true);
+    }
+
+    #[test]
+    fn a_motion_is_played_once_unless_it_says_otherwise() {
+        let req: AnimateModelRequest = serde_json::from_value(json!({
+            "generation_id": "g",
+            "animations": {
+                "bow": {"prompt": "a person bends over"},
+                "dance": {"prompt": "a person dances", "ends": "loop"},
+            },
+        }))
+        .unwrap();
+        assert_eq!(req.animations["bow"].ends, ClipEnds::Rest);
+        assert_eq!(req.animations["dance"].ends, ClipEnds::Loop);
+        assert!(!req.hold_poses && req.text.is_none());
+        assert!(
+            serde_json::from_value::<AnimateModelRequest>(json!({
+                "generation_id": "g", "animation": {}
+            }))
+            .is_err()
+        );
     }
 
     // ── SamplingConfig ──────────────────────────────────────────────
