@@ -31,7 +31,7 @@ workspace depends on this one.
 | 5 | `Swarm::scrape`: seeder counts for many torrents in one packet per tracker | Search results carry stale counts; upstream has no scrape |
 | 6, 7 | The WireGuard tunnel moves packets in bursts, with 1 MiB windows, 4 MiB socket buffers and 32 out-of-order ranges per connection, and holds no small write back | Each peer was held to 64 KiB per round trip, and eight connections together to 1.3 MB/s where the kernel tunnel does 10; each block request waited a round trip for the last |
 | 8 | smoltcp 0.14 instead of 0.11, TCP timestamps, and a send queue that pushes back instead of dropping | 0.11 never sent selective acknowledgements on connections it opened, so each lost packet stalled that peer; seeks took twice as long as through the kernel tunnel |
-| 7 | Whom to dial next comes from the network that wasted the fewest attempts | Swarms are flooded with hundreds of addresses that accept and hang up; playback waited while they were tried in order |
+| 9 | Whom to dial next comes from the network that wasted the fewest attempts | Swarms are flooded with hundreds of addresses that accept and hang up; playback waited while they were tried in order |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 

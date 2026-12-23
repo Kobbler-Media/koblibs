@@ -58,6 +58,7 @@ async fn main() {
     config.enable_dht = true;
     config.enable_web_seeds = false;
     config.peer_limit = 80;
+    config.max_connecting = 48;
     let swarm = Swarm::start(config).await.unwrap();
     for path in args {
         let meta = Metainfo::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
