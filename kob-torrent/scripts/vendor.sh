@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 pin=$(awk '/^Pin:/{print $2}' "$here/UPSTREAM.md")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git clone -q https://github.com/torrentplayer/torrentplayer.git "$work/up"
+git clone -q "${UPSTREAM_REPO:-https://github.com/torrentplayer/torrentplayer.git}" "$work/up"
 git -C "$work/up" checkout -q "$pin"
 patches=("$here"/upstream/patches/*.patch)
 if ((${#patches[@]})); then

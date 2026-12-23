@@ -291,19 +291,19 @@ impl Smoothed {
 /// The engine: shared settings and tracker clients for all torrents.
 #[derive(Clone)]
 pub struct Swarm {
-    cfg: Arc<SwarmConfig>,
+    pub(crate) cfg: Arc<SwarmConfig>,
     limiter: Option<Arc<RateLimiter>>,
     upload_limiter: Arc<RateLimiter>,
     upload_slots: Arc<Semaphore>,
     /// Memory for partially downloaded pieces, shared by all torrents.
     piece_budget: Arc<PieceBudget>,
-    peer_id: [u8; 20],
-    key: u32,
-    http: reqwest::Client,
+    pub(crate) peer_id: [u8; 20],
+    pub(crate) key: u32,
+    pub(crate) http: reqwest::Client,
     /// For web seeds: only public destinations, checked redirects.
     web: reqwest::Client,
     announce_tasks: TaskTracker,
-    dht: Option<Arc<DhtNode>>,
+    pub(crate) dht: Option<Arc<DhtNode>>,
     torrents: Registry,
     /// Checks the pieces kept from earlier sessions, for every torrent.
     rechecker: Arc<Rechecker>,
@@ -484,7 +484,7 @@ impl Swarm {
 
         let announcer = self.cfg.enable_trackers.then(|| Announcer {
             shared: Arc::downgrade(&shared),
-            urls: tracker_urls(&meta, self.cfg.allow_local_trackers),
+            urls: allowed_trackers(&meta.trackers, self.cfg.allow_local_trackers),
             http: self.http.clone(),
             cfg: Arc::clone(&self.cfg),
             tasks: self.announce_tasks.clone(),
@@ -1903,11 +1903,11 @@ impl Shared {
     }
 }
 
-/// The trackers of `meta` to announce to: HTTP ones on the user's own network (a literal
+/// The `trackers` that may be announced to: HTTP ones on the user's own network (a literal
 /// non-public address or a `localhost` name) only if `allow_local`. Names are checked when
-/// they are resolved (see [`tracker_client`]). UDP trackers are not checked here.
-fn tracker_urls(meta: &Metainfo, allow_local: bool) -> Vec<url::Url> {
-    meta.trackers
+/// they are resolved (see [`tracker_client`]), and UDP trackers when they are announced to.
+pub(crate) fn allowed_trackers(trackers: &[url::Url], allow_local: bool) -> Vec<url::Url> {
+    trackers
         .iter()
         .filter(|u| {
             !matches!(u.scheme(), "http" | "https") || allow_local || crate::webseed::url_allowed(u)
@@ -1919,7 +1919,7 @@ fn tracker_urls(meta: &Metainfo, allow_local: bool) -> Vec<url::Url> {
 /// The HTTP client for trackers. Their URLs come from magnet links and torrent files, so unless
 /// [`SwarmConfig::allow_local_trackers`], as for web seeds: only public destinations, through
 /// the network manager's public-only bridge (or, without one, a resolver that drops non-public
-/// addresses), with checked redirects. Literal addresses are checked by [`tracker_urls`].
+/// addresses), with checked redirects. Literal addresses are checked by [`allowed_trackers`].
 fn tracker_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
     let allow_local = cfg.allow_local_trackers;
     let http = reqwest::Client::builder()

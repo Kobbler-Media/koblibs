@@ -162,7 +162,7 @@ impl Announcer {
             };
             let answer = tokio::select! {
                 () = leave.cancelled() => break,
-                answer = self.announce(&url, &request) => answer,
+                answer = announce(&self.cfg, &self.http, &url, &request) => answer,
             };
             let wait = match answer {
                 Ok(answer) => {
@@ -192,22 +192,8 @@ impl Announcer {
                 event: TrackerEvent::Stopped,
                 ..self.shared.upgrade().map_or(told, |s| s.announce_request())
             };
-            let goodbye = self.announce(&url, &request);
+            let goodbye = announce(&self.cfg, &self.http, &url, &request);
             let _ = tokio::time::timeout(GOODBYE_TIMEOUT, goodbye).await;
-        }
-    }
-
-    async fn announce(&self, url: &Url, request: &AnnounceRequest) -> Result<Announced, String> {
-        if url.scheme() == "udp" {
-            udp_tracker::announce(
-                self.cfg.network.as_ref(),
-                url,
-                request,
-                self.cfg.allow_local_trackers,
-            )
-            .await
-        } else {
-            http_tracker::announce(&self.http, url, request, self.cfg.allow_local_trackers).await
         }
     }
 
@@ -225,5 +211,20 @@ impl Announcer {
             }
             done.await;
         }
+    }
+}
+
+/// Announces to the UDP or HTTP tracker at `url` over the engine's network.
+pub(crate) async fn announce(
+    cfg: &SwarmConfig,
+    http: &reqwest::Client,
+    url: &Url,
+    request: &AnnounceRequest,
+) -> Result<Announced, String> {
+    let allow_local = cfg.allow_local_trackers;
+    if url.scheme() == "udp" {
+        udp_tracker::announce(cfg.network.as_ref(), url, request, allow_local).await
+    } else {
+        http_tracker::announce(http, url, request, allow_local).await
     }
 }

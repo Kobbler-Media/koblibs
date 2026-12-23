@@ -19,7 +19,7 @@ use tracing::{debug, trace};
 
 use crate::metainfo::BLOCK_LEN;
 use crate::sched::PeerKey;
-use crate::torrent::{PeerEnd, Shared, Verdict};
+use crate::torrent::{PeerEnd, Shared, SwarmConfig, Verdict};
 use crate::wire::{self, HANDSHAKE_LEN, MAX_FRAME, Message, Outgoing, UT_PEX_ID, WireError};
 
 /// Messages queued for one peer before it is considered stuck.
@@ -145,7 +145,7 @@ impl Drop for Conn {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum PeerError {
+pub(crate) enum PeerError {
     #[error("i/o: {0}")]
     Io(#[from] std::io::Error),
     #[error("network: {0}")]
@@ -163,11 +163,11 @@ enum PeerError {
 /// Connects to `addr` (giving up after `timeout`) and serves the connection until it ends or
 /// the torrent stops.
 pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, timeout: Duration) {
-    let opened = open(&shared, addr, timeout).await;
+    let opened = open(&shared.cfg, addr, timeout).await;
     shared.tcp_finished(opened.is_ok());
     let connected = match opened {
         Ok((tcp, lease)) => {
-            let shaken = handshake(&shared, tcp).await;
+            let shaken = handshake(&shared.cfg, &shared.meta.info_hash, &shared.peer_id, tcp).await;
             shared.handshake_finished();
             shaken.map(|(tcp, peer_id, extensions)| (tcp, peer_id, lease, extensions))
         }
@@ -334,12 +334,12 @@ async fn serve(
 }
 
 /// Opens the TCP connection, giving up after `timeout`. Returns it and the network lease.
-async fn open(
-    shared: &Shared,
+pub(crate) async fn open(
+    cfg: &SwarmConfig,
     addr: SocketAddr,
     timeout: Duration,
 ) -> Result<(TcpStream, Option<Lease>), PeerError> {
-    let (tcp, lease) = if let Some(network) = &shared.cfg.network {
+    let (tcp, lease) = if let Some(network) = &cfg.network {
         // A proxy makes its own connection to the peer after ours, so allow it twice as long.
         let limit = if network.policy().protected {
             timeout * 2
@@ -362,12 +362,13 @@ async fn open(
 
 /// Exchanges handshakes. Returns the connection, the peer's id, and whether the peer supports
 /// the extension protocol.
-async fn handshake(
-    shared: &Shared,
+pub(crate) async fn handshake(
+    cfg: &SwarmConfig,
+    info_hash: &[u8; 20],
+    our_id: &[u8; 20],
     mut tcp: TcpStream,
 ) -> Result<(TcpStream, [u8; 20], bool), PeerError> {
-    let cfg = &shared.cfg;
-    let ours = wire::handshake(&shared.meta.info_hash, &shared.peer_id);
+    let ours = wire::handshake(info_hash, our_id);
     let theirs = tokio::time::timeout(cfg.handshake_timeout, async {
         tcp.write_all(&ours).await?;
         let mut h = [0u8; HANDSHAKE_LEN];
@@ -376,8 +377,8 @@ async fn handshake(
     })
     .await
     .map_err(|_| PeerError::Timeout)??;
-    let peer_id = wire::check_handshake(&theirs, &shared.meta.info_hash)?;
-    if peer_id == shared.peer_id {
+    let peer_id = wire::check_handshake(&theirs, info_hash)?;
+    if peer_id == *our_id {
         return Err(PeerError::SelfConnection);
     }
     Ok((tcp, peer_id, wire::supports_extensions(&theirs)))

@@ -1,0 +1,897 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kobbler-Media <dev@kobbler.invalid>
+Date: Wed, 23 Dec 2026 13:15:33 +1100
+Subject: [PATCH] Magnet links are resolved from the swarm
+
+---
+ crates/torrentplayer-swarm/src/announce.rs    |  33 +-
+ crates/torrentplayer-swarm/src/dht.rs         |  26 +-
+ crates/torrentplayer-swarm/src/lib.rs         |   4 +
+ crates/torrentplayer-swarm/src/magnet.rs      | 151 ++++++++
+ crates/torrentplayer-swarm/src/metadata.rs    | 338 ++++++++++++++++++
+ crates/torrentplayer-swarm/src/peer.rs        |  27 +-
+ crates/torrentplayer-swarm/src/torrent.rs     |  22 +-
+ .../torrentplayer-swarm/tests/local_swarm.rs  |  73 +++-
+ 8 files changed, 629 insertions(+), 45 deletions(-)
+ create mode 100644 crates/torrentplayer-swarm/src/magnet.rs
+ create mode 100644 crates/torrentplayer-swarm/src/metadata.rs
+
+diff --git a/crates/torrentplayer-swarm/src/announce.rs b/crates/torrentplayer-swarm/src/announce.rs
+index 1d30cb1..b259d59 100644
+--- a/crates/torrentplayer-swarm/src/announce.rs
++++ b/crates/torrentplayer-swarm/src/announce.rs
+@@ -162,7 +162,7 @@ impl Announcer {
+             };
+             let answer = tokio::select! {
+                 () = leave.cancelled() => break,
+-                answer = self.announce(&url, &request) => answer,
++                answer = announce(&self.cfg, &self.http, &url, &request) => answer,
+             };
+             let wait = match answer {
+                 Ok(answer) => {
+@@ -192,25 +192,11 @@ impl Announcer {
+                 event: TrackerEvent::Stopped,
+                 ..self.shared.upgrade().map_or(told, |s| s.announce_request())
+             };
+-            let goodbye = self.announce(&url, &request);
++            let goodbye = announce(&self.cfg, &self.http, &url, &request);
+             let _ = tokio::time::timeout(GOODBYE_TIMEOUT, goodbye).await;
+         }
+     }
+ 
+-    async fn announce(&self, url: &Url, request: &AnnounceRequest) -> Result<Announced, String> {
+-        if url.scheme() == "udp" {
+-            udp_tracker::announce(
+-                self.cfg.network.as_ref(),
+-                url,
+-                request,
+-                self.cfg.allow_local_trackers,
+-            )
+-            .await
+-        } else {
+-            http_tracker::announce(&self.http, url, request, self.cfg.allow_local_trackers).await
+-        }
+-    }
+-
+     /// Waits until every piece is stored.
+     async fn completed(&self) {
+         let Some(piece_done) = self.shared.upgrade().map(|s| Arc::clone(&s.piece_done)) else {
+@@ -227,3 +213,18 @@ impl Announcer {
+         }
+     }
+ }
++
++/// Announces to the UDP or HTTP tracker at `url` over the engine's network.
++pub(crate) async fn announce(
++    cfg: &SwarmConfig,
++    http: &reqwest::Client,
++    url: &Url,
++    request: &AnnounceRequest,
++) -> Result<Announced, String> {
++    let allow_local = cfg.allow_local_trackers;
++    if url.scheme() == "udp" {
++        udp_tracker::announce(cfg.network.as_ref(), url, request, allow_local).await
++    } else {
++        http_tracker::announce(http, url, request, allow_local).await
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/dht.rs b/crates/torrentplayer-swarm/src/dht.rs
+index 5e3628a..a220e30 100644
+--- a/crates/torrentplayer-swarm/src/dht.rs
++++ b/crates/torrentplayer-swarm/src/dht.rs
+@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
+ use futures_util::StreamExt as _;
+ use librqbit_dht::{Dht, DhtBuilder, DhtConfig, Id20};
+ use serde::{Deserialize, Serialize};
+-use tokio::sync::{Mutex, watch};
++use tokio::sync::{Mutex, mpsc, watch};
+ use tokio_util::sync::CancellationToken;
+ use torrentplayer_net::Policy;
+ use tracing::{debug, info, warn};
+@@ -86,6 +86,24 @@ impl DhtNode {
+         }
+     }
+ 
++    /// Sends the peers one lookup finds to `tx`.
++    pub(crate) async fn find_peers(
++        &self,
++        policy: Option<&watch::Receiver<Policy>>,
++        info_hash: [u8; 20],
++        tx: &mpsc::Sender<SocketAddr>,
++    ) {
++        let Some(dht) = self.get(policy).await else {
++            return;
++        };
++        let mut peers = dht.get_peers_once(Id20::new(info_hash), None);
++        while let Some(peer) = peers.next().await {
++            if usable(peer) && tx.send(peer).await.is_err() {
++                return;
++            }
++        }
++    }
++
+     /// The running node, starting it if needed. `None` if it cannot start, or if `policy` does
+     /// not allow it: checked under the same lock as [`DhtNode::stop`], so a mode change that
+     /// stops the node cannot be overtaken by a start that checked the policy just before it.
+@@ -934,12 +952,12 @@ mod tests {
+     /// with every reply and recording the queries it gets.
+     async fn recording_responder() -> (
+         SocketAddr,
+-        tokio::sync::mpsc::UnboundedReceiver<Query>,
++        mpsc::UnboundedReceiver<Query>,
+         tokio::task::JoinHandle<()>,
+     ) {
+         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+         let contact = socket.local_addr().unwrap();
+-        let (tx, queries) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, queries) = mpsc::unbounded_channel();
+         let responder = tokio::spawn(async move {
+             let mut buf = [0; 1500];
+             while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+@@ -984,7 +1002,7 @@ mod tests {
+     async fn lookup_queries(
+         node: &Dht,
+         announce: Option<u16>,
+-        queries: &mut tokio::sync::mpsc::UnboundedReceiver<Query>,
++        queries: &mut mpsc::UnboundedReceiver<Query>,
+     ) -> Vec<Query> {
+         // Queries sent before this lookup (the node's bootstrap, under the earlier mode) may
+         // still be on their way: let them arrive, then drop them.
+diff --git a/crates/torrentplayer-swarm/src/lib.rs b/crates/torrentplayer-swarm/src/lib.rs
+index 23cf36c..0ac6ef5 100644
+--- a/crates/torrentplayer-swarm/src/lib.rs
++++ b/crates/torrentplayer-swarm/src/lib.rs
+@@ -27,6 +27,8 @@ mod dht_transport;
+ mod files;
+ mod identity;
+ mod limit;
++mod magnet;
++mod metadata;
+ mod metainfo;
+ mod peer;
+ mod pex;
+@@ -43,6 +45,8 @@ mod wire;
+ 
+ pub use announce::{AnnounceRequest, Announced, TrackerEvent};
+ pub use dht::bootstrap_peers as dht_bootstrap_peers;
++pub use magnet::{Magnet, MagnetError};
++pub use metadata::{MetadataError, Resolved};
+ pub use metainfo::{
+     BLOCK_LEN, MAX_PIECE_LEN, MAX_WEB_SEEDS, MetaFile, Metainfo, MetainfoError, check_lengths,
+ };
+diff --git a/crates/torrentplayer-swarm/src/magnet.rs b/crates/torrentplayer-swarm/src/magnet.rs
+new file mode 100644
+index 0000000..94e8fde
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/magnet.rs
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! Magnet links (BEP 9).
++
++use std::net::SocketAddr;
++
++use url::Url;
++
++/// Most trackers and peers kept from a link, each.
++const MAX_LISTED: usize = 64;
++
++/// A magnet link to a v1 torrent.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Magnet {
++    /// The torrent's info hash.
++    pub info_hash: [u8; 20],
++    /// The display name it suggests.
++    pub name: Option<String>,
++    /// Announce URLs (http, https, udp), deduplicated.
++    pub trackers: Vec<Url>,
++    /// Peers it names (`x.pe`), as addresses.
++    pub peers: Vec<SocketAddr>,
++}
++
++/// Why a magnet link cannot be used.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
++pub enum MagnetError {
++    /// Not a `magnet:` URL.
++    #[error("not a magnet link")]
++    NotMagnet,
++    /// No (valid) `urn:btih:` topic: v2-only torrents are not supported.
++    #[error("the magnet link has no usable info hash")]
++    NoInfoHash,
++}
++
++impl Magnet {
++    /// Parses a `magnet:` link.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if it is not one, or names no v1 torrent.
++    pub fn parse(link: &str) -> Result<Self, MagnetError> {
++        let url = Url::parse(link.trim()).map_err(|_| MagnetError::NotMagnet)?;
++        if url.scheme() != "magnet" {
++            return Err(MagnetError::NotMagnet);
++        }
++        let mut info_hash = None;
++        let mut name = None;
++        let mut trackers: Vec<Url> = Vec::new();
++        let mut peers = Vec::new();
++        for (key, value) in url.query_pairs() {
++            // Repeated keys may be numbered: `tr.1`.
++            match key.split_once('.').map_or(&*key, |(k, _)| k) {
++                "xt" => {
++                    let hash = value.strip_prefix("urn:btih:").and_then(parse_hash);
++                    info_hash = info_hash.or(hash);
++                }
++                "dn" if !value.is_empty() => name = Some(value.into_owned()),
++                "tr" => {
++                    if let Ok(tracker) = Url::parse(&value)
++                        && matches!(tracker.scheme(), "http" | "https" | "udp")
++                        && trackers.len() < MAX_LISTED
++                        && !trackers.contains(&tracker)
++                    {
++                        trackers.push(tracker);
++                    }
++                }
++                "x" if key == "x.pe" && peers.len() < MAX_LISTED => {
++                    peers.extend(value.parse::<SocketAddr>());
++                }
++                _ => {}
++            }
++        }
++        Ok(Self {
++            info_hash: info_hash.ok_or(MagnetError::NoInfoHash)?,
++            name,
++            trackers,
++            peers,
++        })
++    }
++}
++
++/// 40 hex digits, or 32 base32 ones in old links.
++fn parse_hash(text: &str) -> Option<[u8; 20]> {
++    let bits = match text.len() {
++        40 => 4,
++        32 => 5,
++        _ => return None,
++    };
++    let mut hash = [0; 20];
++    let (mut pending, mut count, mut at) = (0_u32, 0, 0);
++    for c in text.chars() {
++        let digit = if bits == 4 {
++            c.to_digit(16)?
++        } else {
++            match c.to_ascii_uppercase() {
++                c @ 'A'..='Z' => u32::from(c) - u32::from('A'),
++                c @ '2'..='7' => u32::from(c) - u32::from('2') + 26,
++                _ => return None,
++            }
++        };
++        pending = pending << bits | digit;
++        count += bits;
++        if count >= 8 {
++            count -= 8;
++            hash[at] = (pending >> count & 0xff) as u8;
++            at += 1;
++        }
++    }
++    Some(hash)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_hashes_names_trackers_and_peers() {
++        let hex = Magnet::parse(
++            "magnet:?xt=urn:btih:0123456789ABCDEF0123456789abcdef01234567&dn=Big+Buck%20Bunny\
++             &tr=udp%3A%2F%2Ft.example%3A6969&tr.1=http://h.example/announce&tr=wss://no.example\
++             &tr=udp://t.example:6969&x.pe=8.8.8.8:51413&x.pe=host.example:1",
++        )
++        .unwrap();
++        assert_eq!(hex.info_hash[..4], [0x01, 0x23, 0x45, 0x67]);
++        assert_eq!(hex.info_hash[19], 0x67);
++        assert_eq!(hex.name.as_deref(), Some("Big Buck Bunny"));
++        let trackers: Vec<&str> = hex.trackers.iter().map(Url::as_str).collect();
++        assert_eq!(
++            trackers,
++            ["udp://t.example:6969", "http://h.example/announce"]
++        );
++        assert_eq!(hex.peers, ["8.8.8.8:51413".parse().unwrap()]);
++
++        let base32 = Magnet::parse("magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH").unwrap();
++        assert_eq!(base32.info_hash, hex.info_hash);
++    }
++
++    #[test]
++    fn refuses_what_names_no_v1_torrent() {
++        for (link, error) in [
++            ("https://example.org/a.torrent", MagnetError::NotMagnet),
++            ("nonsense", MagnetError::NotMagnet),
++            ("magnet:?dn=x", MagnetError::NoInfoHash),
++            ("magnet:?xt=urn:btih:zz", MagnetError::NoInfoHash),
++            ("magnet:?xt=urn:btmh:1220aa", MagnetError::NoInfoHash),
++        ] {
++            assert_eq!(Magnet::parse(link), Err(error), "{link}");
++        }
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/metadata.rs b/crates/torrentplayer-swarm/src/metadata.rs
+new file mode 100644
+index 0000000..273a26c
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/metadata.rs
+@@ -0,0 +1,338 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! Fetches the metadata of a magnet link from its swarm (BEP 9), over the engine's own network
++//! path. Many peers are asked at once: most addresses in a public swarm do not answer, and the
++//! first complete answer that matches the info hash wins.
++
++use std::collections::{HashSet, VecDeque};
++use std::net::SocketAddr;
++use std::sync::Arc;
++use std::time::Duration;
++
++use bytes::{Buf as _, BytesMut};
++use sha1::Digest as _;
++use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
++use tokio::net::TcpStream;
++use tokio::sync::mpsc;
++use tokio::task::JoinSet;
++use torrentplayer_net::Network;
++
++use crate::announce::AnnounceRequest;
++use crate::bencode::{self, Value};
++use crate::magnet::Magnet;
++use crate::metainfo::{Metainfo, MetainfoError};
++use crate::peer::{self, PeerError};
++use crate::torrent::{Swarm, SwarmConfig, allowed_trackers};
++use crate::wire::{self, MAX_FRAME, Message};
++
++/// Metadata travels in pieces of this size.
++const METADATA_PIECE: usize = 16 * 1024;
++/// Largest metadata accepted: piece hashes for about 400,000 pieces.
++const MAX_METADATA: usize = 8 * 1024 * 1024;
++/// Peers asked at once, and at most per fetch.
++const MAX_AT_ONCE: usize = 48;
++const MAX_PEERS: usize = 1000;
++/// Longest one peer may take after connecting.
++const PEER_TIMEOUT: Duration = Duration::from_secs(20);
++/// Requests in flight to one peer.
++const REQUESTS: usize = 16;
++/// The extended message id we ask peers to send metadata with.
++const UT_METADATA_ID: u8 = 2;
++const EXTENDED_HANDSHAKE: &[u8] = b"d1:md11:ut_metadatai2ee1:v17:kob-torrent 0.1.0e";
++
++/// Why a magnet link's metadata could not be fetched.
++#[derive(Debug, thiserror::Error)]
++pub enum MetadataError {
++    /// Every source of peers is exhausted and none of them had it.
++    #[error("no peer had the torrent's metadata")]
++    NoPeers,
++    /// It took too long.
++    #[error("timed out fetching the torrent's metadata")]
++    Timeout,
++    /// The metadata is authentic but unusable.
++    #[error(transparent)]
++    Metainfo(#[from] MetainfoError),
++}
++
++/// A magnet link's torrent.
++#[derive(Debug, Clone)]
++pub struct Resolved {
++    /// The `.torrent` file, to keep for a later [`Metainfo::from_bytes`].
++    pub torrent: Vec<u8>,
++    /// What it says.
++    pub meta: Metainfo,
++    /// Peers found meanwhile, for [`Swarm::add`], with the one that answered first.
++    pub peers: Vec<SocketAddr>,
++}
++
++impl Swarm {
++    /// Fetches the metadata of `magnet` from peers its link, its trackers and the DHT name
++    /// (the last two as configured), within `deadline`.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if no peer has it in time, or the torrent is refused (private).
++    pub async fn fetch_metadata(
++        &self,
++        magnet: &Magnet,
++        deadline: Duration,
++    ) -> Result<Resolved, MetadataError> {
++        let (info, peers) = tokio::time::timeout(deadline, self.ask_swarm(magnet))
++            .await
++            .map_err(|_| MetadataError::Timeout)?
++            .ok_or(MetadataError::NoPeers)?;
++        let torrent = torrent_file(&info, magnet);
++        let meta = Metainfo::from_bytes(&torrent)?;
++        Ok(Resolved {
++            torrent,
++            meta,
++            peers,
++        })
++    }
++
++    async fn ask_swarm(&self, magnet: &Magnet) -> Option<(Vec<u8>, Vec<SocketAddr>)> {
++        let (tx, mut rx) = mpsc::channel(256);
++        // Both sets abort their tasks when dropped.
++        let _sources = self.find_peers(magnet, &tx);
++        drop(tx);
++        let mut searching = true;
++        let mut asked: JoinSet<(SocketAddr, Result<Vec<u8>, PeerError>)> = JoinSet::new();
++        let mut waiting: VecDeque<SocketAddr> = magnet.peers.iter().copied().collect();
++        let mut known: HashSet<SocketAddr> = waiting.iter().copied().collect();
++        loop {
++            while asked.len() < MAX_AT_ONCE
++                && let Some(addr) = waiting.pop_front()
++            {
++                let cfg = Arc::clone(&self.cfg);
++                let (info_hash, peer_id) = (magnet.info_hash, self.peer_id);
++                asked.spawn(async move { (addr, ask(&cfg, addr, info_hash, peer_id).await) });
++            }
++            tokio::select! {
++                peer = rx.recv(), if searching => match peer {
++                    Some(peer) => {
++                        if known.len() < MAX_PEERS && known.insert(peer) {
++                            waiting.push_back(peer);
++                        }
++                    }
++                    None => searching = false,
++                },
++                Some(done) = asked.join_next() => match done {
++                    Ok((addr, Ok(info))) => {
++                        known.remove(&addr);
++                        let peers = std::iter::once(addr).chain(known).collect();
++                        return Some((info, peers));
++                    }
++                    Ok((addr, Err(error))) => {
++                        tracing::trace!(%addr, %error, "no metadata from peer");
++                    }
++                    Err(error) => tracing::debug!(%error, "metadata task failed"),
++                },
++                else => return None,
++            }
++        }
++    }
++
++    /// Asks the trackers and the DHT for peers, all at once.
++    fn find_peers(&self, magnet: &Magnet, tx: &mpsc::Sender<SocketAddr>) -> JoinSet<()> {
++        let mut sources = JoinSet::new();
++        if self.cfg.enable_trackers {
++            let request = AnnounceRequest {
++                peer_id: self.peer_id,
++                key: self.key,
++                ..AnnounceRequest::lookup(magnet.info_hash)
++            };
++            for url in allowed_trackers(&magnet.trackers, self.cfg.allow_local_trackers) {
++                let (cfg, http, tx) = (Arc::clone(&self.cfg), self.http.clone(), tx.clone());
++                sources.spawn(async move {
++                    match crate::announce::announce(&cfg, &http, &url, &request).await {
++                        Ok(answer) => {
++                            for peer in answer.peers {
++                                let _ = tx.send(peer).await;
++                            }
++                        }
++                        Err(error) => tracing::debug!(%error, "metadata announce failed"),
++                    }
++                });
++            }
++        }
++        if let Some(node) = &self.dht {
++            let (node, info_hash, tx) = (Arc::clone(node), magnet.info_hash, tx.clone());
++            let policy = self.cfg.network.as_ref().map(Network::subscribe);
++            sources.spawn(async move { node.find_peers(policy.as_ref(), info_hash, &tx).await });
++        }
++        sources
++    }
++}
++
++/// A `.torrent` file around a raw info dictionary.
++fn torrent_file(info: &[u8], magnet: &Magnet) -> Vec<u8> {
++    let mut out = b"d".to_vec();
++    if !magnet.trackers.is_empty() {
++        out.extend_from_slice(b"13:announce-listl");
++        for tracker in &magnet.trackers {
++            let tracker = tracker.as_str();
++            out.extend_from_slice(format!("l{}:{tracker}e", tracker.len()).as_bytes());
++        }
++        out.push(b'e');
++    }
++    out.extend_from_slice(b"4:info");
++    out.extend_from_slice(info);
++    out.push(b'e');
++    out
++}
++
++/// Fetches the info dictionary from one peer; what it returns matches `info_hash`.
++async fn ask(
++    cfg: &SwarmConfig,
++    addr: SocketAddr,
++    info_hash: [u8; 20],
++    peer_id: [u8; 20],
++) -> Result<Vec<u8>, PeerError> {
++    let (tcp, mut lease) = peer::open(cfg, addr, cfg.connect_timeout).await?;
++    let (tcp, _, extensions) = peer::handshake(cfg, &info_hash, &peer_id, tcp).await?;
++    if !extensions {
++        return Err(PeerError::Invalid("peer without extensions"));
++    }
++    let info = tokio::select! {
++        info = tokio::time::timeout(PEER_TIMEOUT, download(tcp)) => {
++            info.map_err(|_| PeerError::Timeout)??
++        }
++        // The network mode changed or the kill switch engaged.
++        () = async {
++            match lease.as_mut() {
++                Some(lease) => lease.revoked().await,
++                None => std::future::pending().await,
++            }
++        } => return Err(PeerError::Timeout),
++    };
++    if sha1::Sha1::digest(&info).as_slice() != info_hash {
++        return Err(PeerError::Invalid("metadata"));
++    }
++    Ok(info)
++}
++
++/// Metadata being put together.
++struct Transfer {
++    /// The id the peer wants our requests sent with.
++    id: u8,
++    pieces: Vec<Option<Vec<u8>>>,
++    size: usize,
++    next: usize,
++}
++
++impl Transfer {
++    /// From the peer's extended handshake.
++    fn start(payload: &[u8]) -> Option<Self> {
++        let hello = bencode::decode(payload).ok()?;
++        let int = |value: Option<&Value<'_>>| match value {
++            Some(Value::Int(i)) => usize::try_from(*i).ok(),
++            _ => None,
++        };
++        let id = int(hello.get(b"m")?.get(b"ut_metadata"))?;
++        let size = int(hello.get(b"metadata_size"))?;
++        if size == 0 || size > MAX_METADATA {
++            return None;
++        }
++        Some(Self {
++            id: u8::try_from(id).ok().filter(|id| *id != 0)?,
++            pieces: vec![None; size.div_ceil(METADATA_PIECE)],
++            size,
++            next: 0,
++        })
++    }
++
++    /// Appends a request for the next piece, if any is left to ask for.
++    fn request(&mut self, out: &mut Vec<u8>) {
++        if self.next < self.pieces.len() {
++            let body = format!("d8:msg_typei0e5:piecei{}ee", self.next);
++            extended(self.id, body.as_bytes(), out);
++            self.next += 1;
++        }
++    }
++
++    /// Takes a metadata message; `false` if the peer refused or broke the protocol.
++    fn receive(&mut self, payload: &[u8]) -> bool {
++        let Ok((message, used)) = bencode::decode_prefix(payload) else {
++            return false;
++        };
++        let (Some(Value::Int(1)), Some(Value::Int(piece))) =
++            (message.get(b"msg_type"), message.get(b"piece"))
++        else {
++            // A request (0) is not answered; a refusal (2) ends it.
++            return message.get(b"msg_type") == Some(&Value::Int(0));
++        };
++        let Ok(piece) = usize::try_from(*piece) else {
++            return false;
++        };
++        let data = &payload[used..];
++        let expected = self
++            .size
++            .saturating_sub(piece.saturating_mul(METADATA_PIECE))
++            .min(METADATA_PIECE);
++        let Some(slot) = self
++            .pieces
++            .get_mut(piece)
++            .filter(|_| data.len() == expected)
++        else {
++            return false;
++        };
++        *slot = Some(data.to_vec());
++        true
++    }
++
++    fn finished(&self) -> Option<Vec<u8>> {
++        let pieces: Option<Vec<&[u8]>> = self.pieces.iter().map(Option::as_deref).collect();
++        pieces.map(|p| p.concat())
++    }
++}
++
++fn extended(id: u8, payload: &[u8], out: &mut Vec<u8>) {
++    let len = u32::try_from(payload.len() + 2).unwrap_or(0);
++    out.extend_from_slice(&len.to_be_bytes());
++    out.extend_from_slice(&[20, id]);
++    out.extend_from_slice(payload);
++}
++
++async fn download(mut tcp: TcpStream) -> Result<Vec<u8>, PeerError> {
++    let mut out = Vec::new();
++    extended(0, EXTENDED_HANDSHAKE, &mut out);
++    tcp.write_all(&out).await?;
++    let mut buf = BytesMut::with_capacity(32 * 1024);
++    let mut transfer: Option<Transfer> = None;
++    loop {
++        out.clear();
++        while let Some((frame, used)) = wire::split_frame(&buf, MAX_FRAME)? {
++            match (wire::parse(frame)?, &mut transfer) {
++                (Message::Extended { id: 0, payload }, None) => {
++                    let mut started =
++                        Transfer::start(payload).ok_or(PeerError::Invalid("metadata offer"))?;
++                    for _ in 0..REQUESTS {
++                        started.request(&mut out);
++                    }
++                    transfer = Some(started);
++                }
++                (
++                    Message::Extended {
++                        id: UT_METADATA_ID,
++                        payload,
++                    },
++                    Some(transfer),
++                ) => {
++                    if !transfer.receive(payload) {
++                        return Err(PeerError::Invalid("metadata message"));
++                    }
++                    if let Some(info) = transfer.finished() {
++                        return Ok(info);
++                    }
++                    transfer.request(&mut out);
++                }
++                _ => {}
++            }
++            buf.advance(used);
++        }
++        tcp.write_all(&out).await?;
++        if tcp.read_buf(&mut buf).await? == 0 {
++            return Err(PeerError::Invalid("connection: closed early"));
++        }
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/peer.rs b/crates/torrentplayer-swarm/src/peer.rs
+index 74c0b2d..5dfdfd4 100644
+--- a/crates/torrentplayer-swarm/src/peer.rs
++++ b/crates/torrentplayer-swarm/src/peer.rs
+@@ -19,7 +19,7 @@ use tracing::{debug, trace};
+ 
+ use crate::metainfo::BLOCK_LEN;
+ use crate::sched::PeerKey;
+-use crate::torrent::{PeerEnd, Shared, Verdict};
++use crate::torrent::{PeerEnd, Shared, SwarmConfig, Verdict};
+ use crate::wire::{self, HANDSHAKE_LEN, MAX_FRAME, Message, Outgoing, UT_PEX_ID, WireError};
+ 
+ /// Messages queued for one peer before it is considered stuck.
+@@ -145,7 +145,7 @@ impl Drop for Conn {
+ }
+ 
+ #[derive(Debug, thiserror::Error)]
+-enum PeerError {
++pub(crate) enum PeerError {
+     #[error("i/o: {0}")]
+     Io(#[from] std::io::Error),
+     #[error("network: {0}")]
+@@ -163,11 +163,11 @@ enum PeerError {
+ /// Connects to `addr` (giving up after `timeout`) and serves the connection until it ends or
+ /// the torrent stops.
+ pub(crate) async fn run(shared: Arc<Shared>, addr: SocketAddr, key: PeerKey, timeout: Duration) {
+-    let opened = open(&shared, addr, timeout).await;
++    let opened = open(&shared.cfg, addr, timeout).await;
+     shared.tcp_finished(opened.is_ok());
+     let connected = match opened {
+         Ok((tcp, lease)) => {
+-            let shaken = handshake(&shared, tcp).await;
++            let shaken = handshake(&shared.cfg, &shared.meta.info_hash, &shared.peer_id, tcp).await;
+             shared.handshake_finished();
+             shaken.map(|(tcp, peer_id, extensions)| (tcp, peer_id, lease, extensions))
+         }
+@@ -334,12 +334,12 @@ async fn serve(
+ }
+ 
+ /// Opens the TCP connection, giving up after `timeout`. Returns it and the network lease.
+-async fn open(
+-    shared: &Shared,
++pub(crate) async fn open(
++    cfg: &SwarmConfig,
+     addr: SocketAddr,
+     timeout: Duration,
+ ) -> Result<(TcpStream, Option<Lease>), PeerError> {
+-    let (tcp, lease) = if let Some(network) = &shared.cfg.network {
++    let (tcp, lease) = if let Some(network) = &cfg.network {
+         // A proxy makes its own connection to the peer after ours, so allow it twice as long.
+         let limit = if network.policy().protected {
+             timeout * 2
+@@ -362,12 +362,13 @@ async fn open(
+ 
+ /// Exchanges handshakes. Returns the connection, the peer's id, and whether the peer supports
+ /// the extension protocol.
+-async fn handshake(
+-    shared: &Shared,
++pub(crate) async fn handshake(
++    cfg: &SwarmConfig,
++    info_hash: &[u8; 20],
++    our_id: &[u8; 20],
+     mut tcp: TcpStream,
+ ) -> Result<(TcpStream, [u8; 20], bool), PeerError> {
+-    let cfg = &shared.cfg;
+-    let ours = wire::handshake(&shared.meta.info_hash, &shared.peer_id);
++    let ours = wire::handshake(info_hash, our_id);
+     let theirs = tokio::time::timeout(cfg.handshake_timeout, async {
+         tcp.write_all(&ours).await?;
+         let mut h = [0u8; HANDSHAKE_LEN];
+@@ -376,8 +377,8 @@ async fn handshake(
+     })
+     .await
+     .map_err(|_| PeerError::Timeout)??;
+-    let peer_id = wire::check_handshake(&theirs, &shared.meta.info_hash)?;
+-    if peer_id == shared.peer_id {
++    let peer_id = wire::check_handshake(&theirs, info_hash)?;
++    if peer_id == *our_id {
+         return Err(PeerError::SelfConnection);
+     }
+     Ok((tcp, peer_id, wire::supports_extensions(&theirs)))
+diff --git a/crates/torrentplayer-swarm/src/torrent.rs b/crates/torrentplayer-swarm/src/torrent.rs
+index 9c756be..e169066 100644
+--- a/crates/torrentplayer-swarm/src/torrent.rs
++++ b/crates/torrentplayer-swarm/src/torrent.rs
+@@ -291,19 +291,19 @@ impl Smoothed {
+ /// The engine: shared settings and tracker clients for all torrents.
+ #[derive(Clone)]
+ pub struct Swarm {
+-    cfg: Arc<SwarmConfig>,
++    pub(crate) cfg: Arc<SwarmConfig>,
+     limiter: Option<Arc<RateLimiter>>,
+     upload_limiter: Arc<RateLimiter>,
+     upload_slots: Arc<Semaphore>,
+     /// Memory for partially downloaded pieces, shared by all torrents.
+     piece_budget: Arc<PieceBudget>,
+-    peer_id: [u8; 20],
+-    key: u32,
+-    http: reqwest::Client,
++    pub(crate) peer_id: [u8; 20],
++    pub(crate) key: u32,
++    pub(crate) http: reqwest::Client,
+     /// For web seeds: only public destinations, checked redirects.
+     web: reqwest::Client,
+     announce_tasks: TaskTracker,
+-    dht: Option<Arc<DhtNode>>,
++    pub(crate) dht: Option<Arc<DhtNode>>,
+     torrents: Registry,
+     /// Checks the pieces kept from earlier sessions, for every torrent.
+     rechecker: Arc<Rechecker>,
+@@ -484,7 +484,7 @@ impl Swarm {
+ 
+         let announcer = self.cfg.enable_trackers.then(|| Announcer {
+             shared: Arc::downgrade(&shared),
+-            urls: tracker_urls(&meta, self.cfg.allow_local_trackers),
++            urls: allowed_trackers(&meta.trackers, self.cfg.allow_local_trackers),
+             http: self.http.clone(),
+             cfg: Arc::clone(&self.cfg),
+             tasks: self.announce_tasks.clone(),
+@@ -1903,11 +1903,11 @@ impl Shared {
+     }
+ }
+ 
+-/// The trackers of `meta` to announce to: HTTP ones on the user's own network (a literal
++/// The `trackers` that may be announced to: HTTP ones on the user's own network (a literal
+ /// non-public address or a `localhost` name) only if `allow_local`. Names are checked when
+-/// they are resolved (see [`tracker_client`]). UDP trackers are not checked here.
+-fn tracker_urls(meta: &Metainfo, allow_local: bool) -> Vec<url::Url> {
+-    meta.trackers
++/// they are resolved (see [`tracker_client`]), and UDP trackers when they are announced to.
++pub(crate) fn allowed_trackers(trackers: &[url::Url], allow_local: bool) -> Vec<url::Url> {
++    trackers
+         .iter()
+         .filter(|u| {
+             !matches!(u.scheme(), "http" | "https") || allow_local || crate::webseed::url_allowed(u)
+@@ -1919,7 +1919,7 @@ fn tracker_urls(meta: &Metainfo, allow_local: bool) -> Vec<url::Url> {
+ /// The HTTP client for trackers. Their URLs come from magnet links and torrent files, so unless
+ /// [`SwarmConfig::allow_local_trackers`], as for web seeds: only public destinations, through
+ /// the network manager's public-only bridge (or, without one, a resolver that drops non-public
+-/// addresses), with checked redirects. Literal addresses are checked by [`tracker_urls`].
++/// addresses), with checked redirects. Literal addresses are checked by [`allowed_trackers`].
+ fn tracker_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
+     let allow_local = cfg.allow_local_trackers;
+     let http = reqwest::Client::builder()
+diff --git a/crates/torrentplayer-swarm/tests/local_swarm.rs b/crates/torrentplayer-swarm/tests/local_swarm.rs
+index a2e448a..a3937fd 100644
+--- a/crates/torrentplayer-swarm/tests/local_swarm.rs
++++ b/crates/torrentplayer-swarm/tests/local_swarm.rs
+@@ -20,7 +20,7 @@ use librqbit::{
+ };
+ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+ use tokio::net::TcpListener;
+-use torrentplayer_swarm::{Metainfo, Swarm, SwarmConfig, Torrent};
++use torrentplayer_swarm::{Magnet, MetadataError, Metainfo, Swarm, SwarmConfig, Torrent};
+ 
+ const PIECE: u32 = 256 * 1024;
+ const LEN: usize = 24 * 1024 * 1024;
+@@ -568,3 +568,74 @@ async fn a_deselected_file_stops_downloading() {
+     assert!(at < LEN as u64);
+     f.swarm.shutdown();
+ }
++
++/// Accepts one connection and offers metadata that is not the torrent's.
++async fn lying_peer(info_hash: [u8; 20]) -> SocketAddr {
++    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    tokio::spawn(async move {
++        let (mut stream, _) = listener.accept().await.unwrap();
++        let mut hello = [0; 68];
++        stream.read_exact(&mut hello).await.unwrap();
++        hello[28..48].copy_from_slice(&info_hash);
++        hello[48..].copy_from_slice(b"-TT0001-lyinglyinglyi");
++        stream.write_all(&hello).await.unwrap();
++        for body in [
++            &b"\0d1:md11:ut_metadatai9ee13:metadata_sizei4ee"[..],
++            &b"\x02d8:msg_typei1e5:piecei0e10:total_sizei4eed0:e"[..],
++        ] {
++            stream.write_all(&frame(20, body)).await.unwrap();
++        }
++        let _ = stream.read_to_end(&mut Vec::new()).await;
++    });
++    addr
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_magnet_link_is_resolved_from_peers_and_plays() {
++    let f = fixture(None).await;
++    let meta = f.torrent.meta();
++    let liar = lying_peer(meta.info_hash).await;
++    let magnet = Magnet::parse(&format!(
++        "magnet:?xt=urn:btih:{}&tr=udp://tracker.example:6969&x.pe={liar}&x.pe=127.0.0.1:1&x.pe={}",
++        meta.info_hash_hex(),
++        f.seeder_addr
++    ))
++    .unwrap();
++    let dir = tempfile::tempdir().unwrap();
++    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
++    cfg.enable_trackers = false;
++    let swarm = Swarm::start(cfg).await.unwrap();
++    let found = swarm
++        .fetch_metadata(&magnet, Duration::from_secs(10))
++        .await
++        .unwrap();
++    assert_eq!(found.meta.info_hash, meta.info_hash);
++    assert_eq!(found.meta.files, meta.files);
++    assert_eq!(found.meta.trackers, magnet.trackers);
++    assert_eq!(found.peers[0], f.seeder_addr);
++    let again = Metainfo::from_bytes(&found.torrent).unwrap();
++    assert_eq!(again.info_hash, meta.info_hash);
++
++    let torrent = swarm.add(found.meta, found.peers).unwrap();
++    read_whole_file(&torrent, &f.data).await;
++    swarm.shutdown();
++    f.swarm.shutdown();
++}
++
++#[tokio::test]
++async fn a_magnet_link_nobody_answers_ends() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
++    cfg.enable_trackers = false;
++    let swarm = Swarm::start(cfg).await.unwrap();
++    let magnet = Magnet::parse(
++        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&x.pe=127.0.0.1:1",
++    )
++    .unwrap();
++    let error = swarm
++        .fetch_metadata(&magnet, Duration::from_secs(5))
++        .await
++        .unwrap_err();
++    assert!(matches!(error, MetadataError::NoPeers), "{error}");
++}
+-- 
+2.56.1
+

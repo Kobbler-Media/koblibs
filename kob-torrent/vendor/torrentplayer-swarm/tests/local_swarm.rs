@@ -20,7 +20,7 @@ use librqbit::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use torrentplayer_swarm::{Metainfo, Swarm, SwarmConfig, Torrent};
+use torrentplayer_swarm::{Magnet, MetadataError, Metainfo, Swarm, SwarmConfig, Torrent};
 
 const PIECE: u32 = 256 * 1024;
 const LEN: usize = 24 * 1024 * 1024;
@@ -567,4 +567,75 @@ async fn a_deselected_file_stops_downloading() {
     assert_eq!(f.torrent.stats().downloaded_bytes, at);
     assert!(at < LEN as u64);
     f.swarm.shutdown();
+}
+
+/// Accepts one connection and offers metadata that is not the torrent's.
+async fn lying_peer(info_hash: [u8; 20]) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut hello = [0; 68];
+        stream.read_exact(&mut hello).await.unwrap();
+        hello[28..48].copy_from_slice(&info_hash);
+        hello[48..].copy_from_slice(b"-TT0001-lyinglyinglyi");
+        stream.write_all(&hello).await.unwrap();
+        for body in [
+            &b"\0d1:md11:ut_metadatai9ee13:metadata_sizei4ee"[..],
+            &b"\x02d8:msg_typei1e5:piecei0e10:total_sizei4eed0:e"[..],
+        ] {
+            stream.write_all(&frame(20, body)).await.unwrap();
+        }
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_magnet_link_is_resolved_from_peers_and_plays() {
+    let f = fixture(None).await;
+    let meta = f.torrent.meta();
+    let liar = lying_peer(meta.info_hash).await;
+    let magnet = Magnet::parse(&format!(
+        "magnet:?xt=urn:btih:{}&tr=udp://tracker.example:6969&x.pe={liar}&x.pe=127.0.0.1:1&x.pe={}",
+        meta.info_hash_hex(),
+        f.seeder_addr
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
+    cfg.enable_trackers = false;
+    let swarm = Swarm::start(cfg).await.unwrap();
+    let found = swarm
+        .fetch_metadata(&magnet, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(found.meta.info_hash, meta.info_hash);
+    assert_eq!(found.meta.files, meta.files);
+    assert_eq!(found.meta.trackers, magnet.trackers);
+    assert_eq!(found.peers[0], f.seeder_addr);
+    let again = Metainfo::from_bytes(&found.torrent).unwrap();
+    assert_eq!(again.info_hash, meta.info_hash);
+
+    let torrent = swarm.add(found.meta, found.peers).unwrap();
+    read_whole_file(&torrent, &f.data).await;
+    swarm.shutdown();
+    f.swarm.shutdown();
+}
+
+#[tokio::test]
+async fn a_magnet_link_nobody_answers_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
+    cfg.enable_trackers = false;
+    let swarm = Swarm::start(cfg).await.unwrap();
+    let magnet = Magnet::parse(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&x.pe=127.0.0.1:1",
+    )
+    .unwrap();
+    let error = swarm
+        .fetch_metadata(&magnet, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MetadataError::NoPeers), "{error}");
 }

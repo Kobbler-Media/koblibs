@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use librqbit_dht::{Dht, DhtBuilder, DhtConfig, Id20};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use torrentplayer_net::Policy;
 use tracing::{debug, info, warn};
@@ -83,6 +83,24 @@ impl DhtNode {
                 })
             }),
             reachable: AtomicBool::new(false),
+        }
+    }
+
+    /// Sends the peers one lookup finds to `tx`.
+    pub(crate) async fn find_peers(
+        &self,
+        policy: Option<&watch::Receiver<Policy>>,
+        info_hash: [u8; 20],
+        tx: &mpsc::Sender<SocketAddr>,
+    ) {
+        let Some(dht) = self.get(policy).await else {
+            return;
+        };
+        let mut peers = dht.get_peers_once(Id20::new(info_hash), None);
+        while let Some(peer) = peers.next().await {
+            if usable(peer) && tx.send(peer).await.is_err() {
+                return;
+            }
         }
     }
 
@@ -934,12 +952,12 @@ mod tests {
     /// with every reply and recording the queries it gets.
     async fn recording_responder() -> (
         SocketAddr,
-        tokio::sync::mpsc::UnboundedReceiver<Query>,
+        mpsc::UnboundedReceiver<Query>,
         tokio::task::JoinHandle<()>,
     ) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let contact = socket.local_addr().unwrap();
-        let (tx, queries) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, queries) = mpsc::unbounded_channel();
         let responder = tokio::spawn(async move {
             let mut buf = [0; 1500];
             while let Ok((len, from)) = socket.recv_from(&mut buf).await {
@@ -984,7 +1002,7 @@ mod tests {
     async fn lookup_queries(
         node: &Dht,
         announce: Option<u16>,
-        queries: &mut tokio::sync::mpsc::UnboundedReceiver<Query>,
+        queries: &mut mpsc::UnboundedReceiver<Query>,
     ) -> Vec<Query> {
         // Queries sent before this lookup (the node's bootstrap, under the earlier mode) may
         // still be on their way: let them arrive, then drop them.
