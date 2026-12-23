@@ -331,10 +331,7 @@ impl Interface {
                 })
                 .await;
 
-                recv_streak = match selected {
-                    Select::Recv => recv_streak.saturating_add(1),
-                    _ => 0,
-                };
+                recv_streak = 0;
                 match selected {
                     Select::Poll => {
                         let wait = sockets.with(|s| {
@@ -397,14 +394,29 @@ impl Interface {
                         sockets.close();
                         poll.as_mut().reset(time::Instant::now());
                     }
+                    // Modified for kobload: a turn moves a burst of packets, not one. The turn
+                    // itself (selection, stack poll, yield) costs more than a packet does.
                     Select::Recv => {
-                        if let Some(packet) = tunnel.recv().await {
-                            device.enqueue_received(packet);
+                        let mut enqueued = false;
+                        for _ in 0..RECV_BURST {
+                            if let Some(packet) = tunnel.recv().await {
+                                device.enqueue_received(packet);
+                                enqueued = true;
+                            }
+                            if tunnel.drained() || device.received_backlog() >= RECV_BACKLOG {
+                                break;
+                            }
+                        }
+                        recv_streak = RECV_BURST;
+                        if enqueued {
                             poll.as_mut().reset(time::Instant::now());
                         }
                     }
                     Select::Send => {
-                        if let Some(packet) = device.dequeue_sent() {
+                        for _ in 0..RECV_BURST {
+                            let Some(packet) = device.dequeue_sent() else {
+                                break;
+                            };
                             tunnel.send(packet, |_| true).await;
                         }
                     }

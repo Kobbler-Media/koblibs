@@ -673,7 +673,7 @@ async fn endpoint_addresses(endpoint: &str) -> Result<Vec<SocketAddr>, NetError>
     Ok(addresses)
 }
 
-/// The tunnel's TCP settings. A listener keeps a socket with full buffers (80 KiB) ready for
+/// The tunnel's TCP settings. A listener keeps a socket with full buffers ready for
 /// each pending connection, so its backlog is 16 rather than 128. A connection whose peer
 /// stops acknowledging for 2 minutes is aborted (keep-alives every 30 s cover idle ones),
 /// since smoltcp otherwise keeps it, and the relay holding it, open forever.
@@ -690,6 +690,10 @@ fn interface_options(loopback_only: bool) -> tokio_wireguard::interface::Options
     options.bind_address = loopback_only.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
     options.poll_interval = Duration::from_secs(1);
     options.tcp.backlog = 16;
+    // A peer sends at most one window per round trip: 64 KiB is 0.3 MB/s from another continent.
+    // Pages are only taken as data arrives, so idle peers cost nothing.
+    options.tcp.recv_buffer_size = 1 << 20;
+    options.tcp.send_buffer_size = 256 * 1024;
     options.tcp.timeout = Some(Duration::from_secs(120));
     options.tcp.keep_alive = Some(Duration::from_secs(30));
     options
@@ -833,6 +837,7 @@ mod tests {
     fn loopback_wireguard() -> tokio_wireguard::interface::Options {
         let mut options = tokio_wireguard::interface::Options::default();
         options.bind_address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        options.tcp.send_buffer_size = 1 << 20;
         options
     }
 
@@ -1406,6 +1411,104 @@ mod tests {
             }
         });
         (endpoint, traffic)
+    }
+
+    /// A UDP relay that holds every packet for `delay`, as a distant server would.
+    async fn distant(server: SocketAddr, delay: Duration) -> SocketAddr {
+        type Held = (tokio::time::Instant, Vec<u8>);
+        let outside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        for socket in [&outside, &inside] {
+            let _ = socket2::SockRef::from(socket.as_ref()).set_recv_buffer_size(4 << 20);
+        }
+        inside.connect(server).await.unwrap();
+        let endpoint = outside.local_addr().unwrap();
+        let client = Arc::new(Mutex::new(None));
+        let (up, mut going_up) = tokio::sync::mpsc::unbounded_channel::<Held>();
+        let (down, mut going_down) = tokio::sync::mpsc::unbounded_channel::<Held>();
+        let (from, to, seen) = (outside.clone(), inside.clone(), client.clone());
+        tokio::spawn(async move {
+            let mut packet = [0; 2048];
+            while let Ok((n, source)) = from.recv_from(&mut packet).await {
+                *seen.lock().unwrap() = Some(source);
+                let _ = up.send((tokio::time::Instant::now() + delay, packet[..n].to_vec()));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((due, packet)) = going_up.recv().await {
+                tokio::time::sleep_until(due).await;
+                let _ = to.send(&packet).await;
+            }
+        });
+        tokio::spawn(async move {
+            let mut packet = [0; 2048];
+            while let Ok(n) = inside.recv(&mut packet).await {
+                let _ = down.send((tokio::time::Instant::now() + delay, packet[..n].to_vec()));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((due, packet)) = going_down.recv().await {
+                tokio::time::sleep_until(due).await;
+                let client = *client.lock().unwrap();
+                if let Some(client) = client {
+                    let _ = outside.send_to(&packet, client).await;
+                }
+            }
+        });
+        endpoint
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn distant_peers_are_not_held_to_a_small_window_each() {
+        const PEERS: usize = 4;
+        const BYTES: usize = 2 << 20;
+        let (server, mut config) = pair();
+        let target = config.peers[0].endpoint.parse().unwrap();
+        let endpoint = distant(target, Duration::from_millis(75)).await;
+        config.peers[0].endpoint = endpoint.to_string();
+        let listener = tokio_wireguard::TcpListener::bind("10.44.0.1:8080", &server)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    stream.write_all(&vec![0x5a; BYTES]).await.unwrap();
+                    finish(stream).await;
+                });
+            }
+        });
+        let net = Network::start(
+            NetworkConfig {
+                mode: crate::NetworkMode::WireGuard(config),
+                allow_ipv6: false,
+                hold: None,
+            },
+            test_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            net.settled(Duration::from_secs(3)).await.state,
+            ConnectionState::Connected
+        );
+        let started = tokio::time::Instant::now();
+        let downloads = (0..PEERS).map(|_| {
+            let net = net.clone();
+            tokio::spawn(async move {
+                let target = "10.44.0.1:8080".parse().unwrap();
+                let (mut stream, _lease) = net.connect(target).await.unwrap();
+                let mut bytes = vec![0; BYTES];
+                stream.read_exact(&mut bytes).await.unwrap();
+                assert!(bytes.iter().all(|b| *b == 0x5a));
+            })
+        });
+        for download in downloads.collect::<Vec<_>>() {
+            download.await.unwrap();
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+        net.shutdown();
+        server.close();
     }
 
     /// Answers every DNS query on the test server with 10.44.0.1.

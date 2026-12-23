@@ -18,6 +18,8 @@ use tokio::net::UdpSocket;
 
 use super::random::Lfsr24;
 
+const SOCKET_BUFFER: usize = 4 << 20;
+
 pub struct Tunnel {
     address: crate::config::Address,
     keypair: (StaticSecret, PublicKey),
@@ -28,6 +30,8 @@ pub struct Tunnel {
     socket: UdpSocket,
     /// Added for TorrentPlayer: whether `socket` is an IPv4 socket (see `new`).
     ipv4: bool,
+    /// Added for kobload: whether `recv` last found the socket empty.
+    drained: bool,
 }
 
 pub trait IntoPacket<'a> {
@@ -73,6 +77,10 @@ impl Tunnel {
         }
         #[cfg(not(windows))]
         socket.set_reuse_address(true)?;
+        // Added for kobload: every connection shares this socket, and the default 208 KiB
+        // overflows when many peers send at once. The system may grant less.
+        socket.set_recv_buffer_size(SOCKET_BUFFER).ok();
+        socket.set_send_buffer_size(SOCKET_BUFFER).ok();
         socket.bind(&address)?;
 
         let socket = UdpSocket::from_std(socket.into())?;
@@ -87,6 +95,7 @@ impl Tunnel {
             buffers: (vec![0; u16::MAX as usize], vec![0; u16::MAX as usize]),
             socket,
             ipv4,
+            drained: true,
         };
 
         for peer_config in peer_configs {
@@ -133,6 +142,11 @@ impl Tunnel {
         }
     }
 
+    /// Added for kobload: see `Tunnel::drained`.
+    pub fn drained(&self) -> bool {
+        self.drained
+    }
+
     pub fn socket(&self) -> &UdpSocket {
         &self.socket
     }
@@ -145,10 +159,13 @@ impl Tunnel {
             buffers,
             socket,
             rate_limiter,
+            drained,
             ..
         } = self;
 
-        let (len, source) = socket.try_recv_from(&mut buffers.0).ok()?;
+        let received = socket.try_recv_from(&mut buffers.0);
+        *drained = received.is_err();
+        let (len, source) = received.ok()?;
         let packet = Tunn::parse_incoming_packet(&buffers.0[..len]).ok()?;
         // Modified for TorrentPlayer: a handshake initiation passes the rate limiter (its MAC
         // and, under load, the cookie that proves the source address) before the

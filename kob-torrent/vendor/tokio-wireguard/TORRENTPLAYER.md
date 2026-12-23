@@ -72,3 +72,9 @@ trigger a firewall prompt. An IPv4 address gets an IPv4 (`AF_INET`) socket, and 
 reach IPv6 endpoints). Binding the dual-stack socket to the IPv4-mapped address instead worked
 on Linux and Windows, but macOS and the BSDs pass no IPv4 traffic through such a socket, so no
 handshake ever completed there.
+
+Throughput (`src/interface.rs`, `src/interface/tunnel.rs`, `Cargo.toml`, marked "Added/Modified for
+kobload"): a turn of the loop receives or sends up to 64 packets instead of one, the UDP socket asks
+for 4 MiB buffers, and smoltcp keeps 32 out-of-order ranges per connection instead of 4.
+torrentplayer-net gives each connection a 1 MiB receive window; its
+`distant_peers_are_not_held_to_a_small_window_each` test took 7.4 s before and needs 2.5 s.

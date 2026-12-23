@@ -77,6 +77,7 @@ features = [
     "socket-tcp",
     "socket-udp",
     "async",
+    "assembler-max-segment-count-32",
 ]
 default-features = false
 

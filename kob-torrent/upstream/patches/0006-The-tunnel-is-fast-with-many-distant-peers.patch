@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kobbler-Media <dev@kobbler.invalid>
+Date: Wed, 23 Dec 2026 14:17:00 +1100
+Subject: [PATCH] The tunnel is fast with many distant peers
+
+---
+ crates/torrentplayer-net/src/tunnel.rs        | 105 +++++++++++++++++-
+ vendor/tokio-wireguard/Cargo.toml             |   1 +
+ vendor/tokio-wireguard/TORRENTPLAYER.md       |   6 +
+ vendor/tokio-wireguard/src/interface.rs       |  26 +++--
+ .../tokio-wireguard/src/interface/tunnel.rs   |  19 +++-
+ 5 files changed, 148 insertions(+), 9 deletions(-)
+
+diff --git a/crates/torrentplayer-net/src/tunnel.rs b/crates/torrentplayer-net/src/tunnel.rs
+index cc12446..53bf9e0 100644
+--- a/crates/torrentplayer-net/src/tunnel.rs
++++ b/crates/torrentplayer-net/src/tunnel.rs
+@@ -673,7 +673,7 @@ async fn endpoint_addresses(endpoint: &str) -> Result<Vec<SocketAddr>, NetError>
+     Ok(addresses)
+ }
+ 
+-/// The tunnel's TCP settings. A listener keeps a socket with full buffers (80 KiB) ready for
++/// The tunnel's TCP settings. A listener keeps a socket with full buffers ready for
+ /// each pending connection, so its backlog is 16 rather than 128. A connection whose peer
+ /// stops acknowledging for 2 minutes is aborted (keep-alives every 30 s cover idle ones),
+ /// since smoltcp otherwise keeps it, and the relay holding it, open forever.
+@@ -690,6 +690,10 @@ fn interface_options(loopback_only: bool) -> tokio_wireguard::interface::Options
+     options.bind_address = loopback_only.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+     options.poll_interval = Duration::from_secs(1);
+     options.tcp.backlog = 16;
++    // A peer sends at most one window per round trip: 64 KiB is 0.3 MB/s from another continent.
++    // Pages are only taken as data arrives, so idle peers cost nothing.
++    options.tcp.recv_buffer_size = 1 << 20;
++    options.tcp.send_buffer_size = 256 * 1024;
+     options.tcp.timeout = Some(Duration::from_secs(120));
+     options.tcp.keep_alive = Some(Duration::from_secs(30));
+     options
+@@ -833,6 +837,7 @@ mod tests {
+     fn loopback_wireguard() -> tokio_wireguard::interface::Options {
+         let mut options = tokio_wireguard::interface::Options::default();
+         options.bind_address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
++        options.tcp.send_buffer_size = 1 << 20;
+         options
+     }
+ 
+@@ -1408,6 +1413,104 @@ mod tests {
+         (endpoint, traffic)
+     }
+ 
++    /// A UDP relay that holds every packet for `delay`, as a distant server would.
++    async fn distant(server: SocketAddr, delay: Duration) -> SocketAddr {
++        type Held = (tokio::time::Instant, Vec<u8>);
++        let outside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
++        let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
++        for socket in [&outside, &inside] {
++            let _ = socket2::SockRef::from(socket.as_ref()).set_recv_buffer_size(4 << 20);
++        }
++        inside.connect(server).await.unwrap();
++        let endpoint = outside.local_addr().unwrap();
++        let client = Arc::new(Mutex::new(None));
++        let (up, mut going_up) = tokio::sync::mpsc::unbounded_channel::<Held>();
++        let (down, mut going_down) = tokio::sync::mpsc::unbounded_channel::<Held>();
++        let (from, to, seen) = (outside.clone(), inside.clone(), client.clone());
++        tokio::spawn(async move {
++            let mut packet = [0; 2048];
++            while let Ok((n, source)) = from.recv_from(&mut packet).await {
++                *seen.lock().unwrap() = Some(source);
++                let _ = up.send((tokio::time::Instant::now() + delay, packet[..n].to_vec()));
++            }
++        });
++        tokio::spawn(async move {
++            while let Some((due, packet)) = going_up.recv().await {
++                tokio::time::sleep_until(due).await;
++                let _ = to.send(&packet).await;
++            }
++        });
++        tokio::spawn(async move {
++            let mut packet = [0; 2048];
++            while let Ok(n) = inside.recv(&mut packet).await {
++                let _ = down.send((tokio::time::Instant::now() + delay, packet[..n].to_vec()));
++            }
++        });
++        tokio::spawn(async move {
++            while let Some((due, packet)) = going_down.recv().await {
++                tokio::time::sleep_until(due).await;
++                let client = *client.lock().unwrap();
++                if let Some(client) = client {
++                    let _ = outside.send_to(&packet, client).await;
++                }
++            }
++        });
++        endpoint
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn distant_peers_are_not_held_to_a_small_window_each() {
++        const PEERS: usize = 4;
++        const BYTES: usize = 2 << 20;
++        let (server, mut config) = pair();
++        let target = config.peers[0].endpoint.parse().unwrap();
++        let endpoint = distant(target, Duration::from_millis(75)).await;
++        config.peers[0].endpoint = endpoint.to_string();
++        let listener = tokio_wireguard::TcpListener::bind("10.44.0.1:8080", &server)
++            .await
++            .unwrap();
++        tokio::spawn(async move {
++            while let Ok((mut stream, _)) = listener.accept().await {
++                tokio::spawn(async move {
++                    stream.write_all(&vec![0x5a; BYTES]).await.unwrap();
++                    finish(stream).await;
++                });
++            }
++        });
++        let net = Network::start(
++            NetworkConfig {
++                mode: crate::NetworkMode::WireGuard(config),
++                allow_ipv6: false,
++                hold: None,
++            },
++            test_options(),
++        )
++        .await
++        .unwrap();
++        assert_eq!(
++            net.settled(Duration::from_secs(3)).await.state,
++            ConnectionState::Connected
++        );
++        let started = tokio::time::Instant::now();
++        let downloads = (0..PEERS).map(|_| {
++            let net = net.clone();
++            tokio::spawn(async move {
++                let target = "10.44.0.1:8080".parse().unwrap();
++                let (mut stream, _lease) = net.connect(target).await.unwrap();
++                let mut bytes = vec![0; BYTES];
++                stream.read_exact(&mut bytes).await.unwrap();
++                assert!(bytes.iter().all(|b| *b == 0x5a));
++            })
++        });
++        for download in downloads.collect::<Vec<_>>() {
++            download.await.unwrap();
++        }
++        let took = started.elapsed();
++        assert!(took < Duration::from_millis(2500), "{took:?}");
++        net.shutdown();
++        server.close();
++    }
++
+     /// Answers every DNS query on the test server with 10.44.0.1.
+     async fn dns_server(server: &Interface) -> tokio::task::JoinHandle<()> {
+         let dns = tokio_wireguard::UdpSocket::bind("10.44.0.1:53", server)
+diff --git a/vendor/tokio-wireguard/Cargo.toml b/vendor/tokio-wireguard/Cargo.toml
+index a6a908d..56a3fe7 100644
+--- a/vendor/tokio-wireguard/Cargo.toml
++++ b/vendor/tokio-wireguard/Cargo.toml
+@@ -77,6 +77,7 @@ features = [
+     "socket-tcp",
+     "socket-udp",
+     "async",
++    "assembler-max-segment-count-32",
+ ]
+ default-features = false
+ 
+diff --git a/vendor/tokio-wireguard/TORRENTPLAYER.md b/vendor/tokio-wireguard/TORRENTPLAYER.md
+index bcbe3fb..e1d4fe8 100644
+--- a/vendor/tokio-wireguard/TORRENTPLAYER.md
++++ b/vendor/tokio-wireguard/TORRENTPLAYER.md
+@@ -72,3 +72,9 @@ trigger a firewall prompt. An IPv4 address gets an IPv4 (`AF_INET`) socket, and
+ reach IPv6 endpoints). Binding the dual-stack socket to the IPv4-mapped address instead worked
+ on Linux and Windows, but macOS and the BSDs pass no IPv4 traffic through such a socket, so no
+ handshake ever completed there.
++
++Throughput (`src/interface.rs`, `src/interface/tunnel.rs`, `Cargo.toml`, marked "Added/Modified for
++kobload"): a turn of the loop receives or sends up to 64 packets instead of one, the UDP socket asks
++for 4 MiB buffers, and smoltcp keeps 32 out-of-order ranges per connection instead of 4.
++torrentplayer-net gives each connection a 1 MiB receive window; its
++`distant_peers_are_not_held_to_a_small_window_each` test took 7.4 s before and needs 2.5 s.
+diff --git a/vendor/tokio-wireguard/src/interface.rs b/vendor/tokio-wireguard/src/interface.rs
+index 9c3498e..7a87a24 100644
+--- a/vendor/tokio-wireguard/src/interface.rs
++++ b/vendor/tokio-wireguard/src/interface.rs
+@@ -331,10 +331,7 @@ impl Interface {
+                 })
+                 .await;
+ 
+-                recv_streak = match selected {
+-                    Select::Recv => recv_streak.saturating_add(1),
+-                    _ => 0,
+-                };
++                recv_streak = 0;
+                 match selected {
+                     Select::Poll => {
+                         let wait = sockets.with(|s| {
+@@ -397,14 +394,29 @@ impl Interface {
+                         sockets.close();
+                         poll.as_mut().reset(time::Instant::now());
+                     }
++                    // Modified for kobload: a turn moves a burst of packets, not one. The turn
++                    // itself (selection, stack poll, yield) costs more than a packet does.
+                     Select::Recv => {
+-                        if let Some(packet) = tunnel.recv().await {
+-                            device.enqueue_received(packet);
++                        let mut enqueued = false;
++                        for _ in 0..RECV_BURST {
++                            if let Some(packet) = tunnel.recv().await {
++                                device.enqueue_received(packet);
++                                enqueued = true;
++                            }
++                            if tunnel.drained() || device.received_backlog() >= RECV_BACKLOG {
++                                break;
++                            }
++                        }
++                        recv_streak = RECV_BURST;
++                        if enqueued {
+                             poll.as_mut().reset(time::Instant::now());
+                         }
+                     }
+                     Select::Send => {
+-                        if let Some(packet) = device.dequeue_sent() {
++                        for _ in 0..RECV_BURST {
++                            let Some(packet) = device.dequeue_sent() else {
++                                break;
++                            };
+                             tunnel.send(packet, |_| true).await;
+                         }
+                     }
+diff --git a/vendor/tokio-wireguard/src/interface/tunnel.rs b/vendor/tokio-wireguard/src/interface/tunnel.rs
+index 627409b..95b48b3 100644
+--- a/vendor/tokio-wireguard/src/interface/tunnel.rs
++++ b/vendor/tokio-wireguard/src/interface/tunnel.rs
+@@ -18,6 +18,8 @@ use tokio::net::UdpSocket;
+ 
+ use super::random::Lfsr24;
+ 
++const SOCKET_BUFFER: usize = 4 << 20;
++
+ pub struct Tunnel {
+     address: crate::config::Address,
+     keypair: (StaticSecret, PublicKey),
+@@ -28,6 +30,8 @@ pub struct Tunnel {
+     socket: UdpSocket,
+     /// Added for TorrentPlayer: whether `socket` is an IPv4 socket (see `new`).
+     ipv4: bool,
++    /// Added for kobload: whether `recv` last found the socket empty.
++    drained: bool,
+ }
+ 
+ pub trait IntoPacket<'a> {
+@@ -73,6 +77,10 @@ impl Tunnel {
+         }
+         #[cfg(not(windows))]
+         socket.set_reuse_address(true)?;
++        // Added for kobload: every connection shares this socket, and the default 208 KiB
++        // overflows when many peers send at once. The system may grant less.
++        socket.set_recv_buffer_size(SOCKET_BUFFER).ok();
++        socket.set_send_buffer_size(SOCKET_BUFFER).ok();
+         socket.bind(&address)?;
+ 
+         let socket = UdpSocket::from_std(socket.into())?;
+@@ -87,6 +95,7 @@ impl Tunnel {
+             buffers: (vec![0; u16::MAX as usize], vec![0; u16::MAX as usize]),
+             socket,
+             ipv4,
++            drained: true,
+         };
+ 
+         for peer_config in peer_configs {
+@@ -133,6 +142,11 @@ impl Tunnel {
+         }
+     }
+ 
++    /// Added for kobload: see `Tunnel::drained`.
++    pub fn drained(&self) -> bool {
++        self.drained
++    }
++
+     pub fn socket(&self) -> &UdpSocket {
+         &self.socket
+     }
+@@ -145,10 +159,13 @@ impl Tunnel {
+             buffers,
+             socket,
+             rate_limiter,
++            drained,
+             ..
+         } = self;
+ 
+-        let (len, source) = socket.try_recv_from(&mut buffers.0).ok()?;
++        let received = socket.try_recv_from(&mut buffers.0);
++        *drained = received.is_err();
++        let (len, source) = received.ok()?;
+         let packet = Tunn::parse_incoming_packet(&buffers.0[..len]).ok()?;
+         // Modified for TorrentPlayer: a handshake initiation passes the rate limiter (its MAC
+         // and, under load, the cookie that proves the source address) before the
+-- 
+2.56.1
+

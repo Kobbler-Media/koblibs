@@ -29,6 +29,7 @@ workspace depends on this one.
 | 3 | Our own tracker announcer (`started`, `completed`, `stopped`, true `left`) and client identity | librqbit's never sends `completed` or `stopped` over HTTP and counts a finished torrent as missing after a restart; we must not pass as TorrentPlayer |
 | 4 | `Magnet` and `Swarm::fetch_metadata` (BEP 9) on the engine's own network path | Upstream resolves magnets with a full librqbit session beside the engine |
 | 5 | `Swarm::scrape`: seeder counts for many torrents in one packet per tracker | Search results carry stale counts; upstream has no scrape |
+| 6 | The WireGuard tunnel moves packets in bursts, with 1 MiB windows, 4 MiB socket buffers and 32 out-of-order ranges per connection | Each peer was held to 64 KiB per round trip, and eight connections together to 1.3 MB/s where the kernel tunnel does 10 |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 
