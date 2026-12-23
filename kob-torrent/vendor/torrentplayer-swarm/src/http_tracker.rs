@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! One-shot HTTP tracker announces (BEP 3, compact peers per BEP 23 and BEP 7) through
+//! HTTP tracker announces (BEP 3, compact peers per BEP 23 and BEP 7) through
 //! TorrentPlayer's network manager.
 //!
 //! librqbit can reach HTTP trackers only through a `socks5://` proxy URL, so its HTTP client
@@ -21,6 +21,7 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use torrentplayer_net::{Network, is_public_ip};
 use url::Url;
 
+use crate::announce::{AnnounceRequest, Announced, MAX_INTERVAL, MIN_INTERVAL, TrackerEvent};
 use crate::bencode::{self, Value};
 
 /// Largest response read: far more than 200 compact peers.
@@ -53,21 +54,21 @@ pub async fn announce_all(
     let Ok(client) = client(network, allow_local) else {
         return Vec::new();
     };
-    let peer_id = crate::torrent::generate_peer_id();
+    let request = AnnounceRequest::lookup(info_hash);
     let mut announces = trackers
         .iter()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         // Literal addresses and `localhost` here; other names when the bridge resolves them.
         .filter(|u| allow_local || crate::webseed::url_allowed(u))
         .take(MAX_AT_ONCE)
-        .map(|url| announce(&client, announce_url(url, &info_hash, &peer_id)))
+        .map(|url| announce(&client, url, &request, allow_local))
         .collect::<FuturesUnordered<_>>();
     let mut peers: Vec<SocketAddr> = Vec::new();
     let gather = async {
         while let Some(result) = announces.next().await {
             match result {
                 Ok(found) => {
-                    for addr in found {
+                    for addr in found.peers {
                         if !peers.contains(&addr) && peers.len() < MAX_PEERS {
                             peers.push(addr);
                         }
@@ -91,7 +92,7 @@ pub async fn announce_all(
 /// through the ordinary bridge.
 fn client(network: &Network, allow_local: bool) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder()
-        .user_agent(concat!("TorrentPlayer/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::identity::USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none());
@@ -107,21 +108,34 @@ fn client(network: &Network, allow_local: bool) -> Result<reqwest::Client, Strin
 }
 
 /// `url` with the announce parameters added to its query.
-fn announce_url(url: &Url, info_hash: &[u8; 20], peer_id: &[u8; 20]) -> String {
+fn announce_url(url: &Url, request: &AnnounceRequest) -> String {
     let mut out = url.as_str().to_owned();
     if let Some(fragment) = out.find('#') {
         out.truncate(fragment);
     }
     out.push(if url.query().is_some() { '&' } else { '?' });
     out.push_str("info_hash=");
-    percent_encode(&mut out, info_hash);
+    percent_encode(&mut out, &request.info_hash);
     out.push_str("&peer_id=");
-    percent_encode(&mut out, peer_id);
-    // Nothing downloaded yet; `left` large, as for UDP trackers, so seeders are returned.
+    percent_encode(&mut out, &request.peer_id);
+    let AnnounceRequest {
+        key,
+        port,
+        uploaded,
+        downloaded,
+        left,
+        ..
+    } = request;
+    let (numwant, event) = match request.event {
+        TrackerEvent::None => (MAX_PEERS, ""),
+        TrackerEvent::Started => (MAX_PEERS, "&event=started"),
+        TrackerEvent::Completed => (MAX_PEERS, "&event=completed"),
+        TrackerEvent::Stopped => (0, "&event=stopped"),
+    };
     let _ = write!(
         out,
-        "&port=6881&uploaded=0&downloaded=0&left={}&compact=1&numwant=50&event=started",
-        u64::MAX / 2
+        "&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&key={key:08x}\
+         &compact=1&numwant={numwant}{event}"
     );
     out
 }
@@ -136,9 +150,16 @@ fn percent_encode(out: &mut String, bytes: &[u8]) {
     }
 }
 
-async fn announce(client: &reqwest::Client, url: String) -> Result<Vec<SocketAddr>, String> {
+/// Announces to the HTTP tracker at `url` with `client`, which decides what it may reach. Peers
+/// on the user's own network are dropped, and the interval clamped, unless `allow_local`.
+pub(crate) async fn announce(
+    client: &reqwest::Client,
+    url: &Url,
+    request: &AnnounceRequest,
+    allow_local: bool,
+) -> Result<Announced, String> {
     let mut response = client
-        .get(url)
+        .get(announce_url(url, request))
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
@@ -156,11 +177,11 @@ async fn announce(client: &reqwest::Client, url: String) -> Result<Vec<SocketAdd
         }
         body.extend_from_slice(&chunk);
     }
-    parse_response(&body)
+    parse_response(&body, allow_local)
 }
 
-/// The public peers in a tracker's bencoded answer.
-fn parse_response(body: &[u8]) -> Result<Vec<SocketAddr>, String> {
+/// The peers and interval in a tracker's bencoded answer.
+fn parse_response(body: &[u8], allow_local: bool) -> Result<Announced, String> {
     let value = bencode::decode(body).map_err(|e| format!("malformed answer: {e}"))?;
     if !matches!(value, Value::Dict(_)) {
         return Err("malformed answer".into());
@@ -208,9 +229,23 @@ fn parse_response(body: &[u8]) -> Result<Vec<SocketAddr>, String> {
             ));
         }
     }
-    peers.retain(|p| p.port() != 0 && is_public_ip(p.ip()));
+    peers.retain(|p| p.port() != 0 && (allow_local || is_public_ip(p.ip())));
     peers.truncate(MAX_PEERS);
-    Ok(peers)
+    let seconds = |key: &[u8]| match value.get(key) {
+        Some(Value::Int(seconds)) => u64::try_from(*seconds).ok().map(Duration::from_secs),
+        _ => None,
+    };
+    let least = if allow_local {
+        Duration::from_secs(1)
+    } else {
+        MIN_INTERVAL
+    };
+    // The minimum where there is one: more peers sooner matters more here than elsewhere.
+    let interval = seconds(b"min interval")
+        .or_else(|| seconds(b"interval"))
+        .unwrap_or(Duration::from_secs(30 * 60))
+        .clamp(least, MAX_INTERVAL);
+    Ok(Announced { peers, interval })
 }
 
 #[cfg(test)]
@@ -220,17 +255,26 @@ mod tests {
     #[test]
     fn builds_announce_urls() {
         let url = Url::parse("http://tracker.example:6969/announce?key=a#frag").unwrap();
-        let built = announce_url(&url, &[0x20; 20], b"-TP0100-abcdefghijkl");
+        let mut request = AnnounceRequest::lookup([0x20; 20]);
+        request.peer_id = *b"-KB0100-abcdefghijkl";
+        request.left = 7;
+        let built = announce_url(&url, &request);
         assert!(
             built.starts_with("http://tracker.example:6969/announce?key=a&info_hash=%20%20"),
             "{built}"
         );
-        assert!(built.contains("&peer_id=-TP0100-abcdefghijkl&port=6881"));
+        assert!(built.contains("&peer_id=-KB0100-abcdefghijkl&port=6881"));
         assert!(built.contains("&compact=1"));
+        assert!(built.contains("&left=7&"));
+        assert!(built.ends_with("&numwant=200&event=started"));
         assert!(!built.contains('#'));
+        request.event = TrackerEvent::None;
+        assert!(announce_url(&url, &request).ends_with("&numwant=200"));
+        request.event = TrackerEvent::Stopped;
+        assert!(announce_url(&url, &request).ends_with("&numwant=0&event=stopped"));
         let plain = Url::parse("https://t.example/ann").unwrap();
         assert!(
-            announce_url(&plain, &[0; 20], &[0; 20])
+            announce_url(&plain, &AnnounceRequest::lookup([0; 20]))
                 .starts_with("https://t.example/ann?info_hash=%00")
         );
     }
@@ -249,7 +293,8 @@ mod tests {
         v6[17] = 80;
         body.extend_from_slice(&v6);
         body.push(b'e');
-        let peers = parse_response(&body).unwrap();
+        let Announced { peers, interval } = parse_response(&body, false).unwrap();
+        assert_eq!(interval, Duration::from_secs(1800));
         assert_eq!(
             peers,
             vec![
@@ -260,14 +305,14 @@ mod tests {
 
         let list = b"d5:peersld2:ip7:8.8.8.84:porti51413eed2:ip9:127.0.0.14:porti1eeee";
         assert_eq!(
-            parse_response(list).unwrap(),
+            parse_response(list, false).unwrap().peers,
             vec!["8.8.8.8:51413".parse::<SocketAddr>().unwrap()]
         );
         assert!(
-            parse_response(b"d14:failure reason5:nope!e")
+            parse_response(b"d14:failure reason5:nope!e", false)
                 .unwrap_err()
                 .contains("nope!")
         );
-        assert!(parse_response(b"not bencode").is_err());
+        assert!(parse_response(b"not bencode", false).is_err());
     }
 }

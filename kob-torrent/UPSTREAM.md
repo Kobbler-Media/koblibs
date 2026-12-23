@@ -13,7 +13,7 @@ Upstream: https://github.com/torrentplayer/torrentplayer (MIT OR Apache-2.0)
 |---|---|
 | `torrentplayer-swarm` | The streaming-first engine: scheduler, peers, piece store, readers |
 | `torrentplayer-net` | Direct, SOCKS5 and in-process WireGuard networking with a kill switch |
-| `librqbit-dht`, `librqbit-tracker-comms` | librqbit 9.0.1 (Apache-2.0) with TorrentPlayer's changes, listed in each `TORRENTPLAYER.md` |
+| `librqbit-dht` | librqbit 9.0.1 (Apache-2.0) with TorrentPlayer's changes, listed in its `TORRENTPLAYER.md` |
 | `tokio-wireguard` | 0.1.3 (MIT OR Apache-2.0) with TorrentPlayer's changes, listed in its `TORRENTPLAYER.md` |
 
 The workspace `Cargo.toml` is ours. It carries upstream's dependency versions for these crates only,
@@ -26,6 +26,7 @@ workspace depends on this one.
 |---|---|---|
 | 1 | `Metainfo::from_bytes` refuses a private torrent | Upstream ignores the flag and would announce itself, and look for peers on the DHT |
 | 2 | Pieces are written in place into the torrent's real files, and `Torrent::file_path` says where | Upstream keeps an append-only piece cache; a finished download would need a second copy to import |
+| 3 | Our own tracker announcer (`started`, `completed`, `stopped`, true `left`) and client identity | librqbit's never sends `completed` or `stopped` over HTTP and counts a finished torrent as missing after a restart; we must not pass as TorrentPlayer |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 

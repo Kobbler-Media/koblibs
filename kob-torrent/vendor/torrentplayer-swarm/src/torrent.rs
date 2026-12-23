@@ -11,19 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt as _;
-use futures_util::stream::BoxStream;
-use librqbit_core::hash_id::Id20;
-use librqbit_tracker_comms::{
-    TorrentStatsProvider, TrackerComms, TrackerCommsStats, TrackerCommsStatsState, UdpTrackerClient,
-};
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use torrentplayer_net::{IncomingPeer, IncomingPeers, Network, Policy};
 use tracing::{debug, info, trace};
 
+use crate::announce::{AnnounceRequest, Announcer, Announces, TrackerEvent};
 use crate::dht::DhtNode;
+use crate::identity::{USER_AGENT, generate_peer_id};
 use crate::limit::RateLimiter;
 use crate::metainfo::{BLOCK_LEN, Metainfo};
 use crate::reader::FileReader;
@@ -137,7 +134,7 @@ pub struct SwarmConfig {
     /// Allow web seeds on loopback and private addresses. Only for tests and benchmarks: a
     /// torrent could otherwise make TorrentPlayer send requests to the user's own network.
     pub allow_local_web_seeds: bool,
-    /// Announce to HTTP trackers on loopback and private addresses (and follow redirects
+    /// Announce to trackers on loopback and private addresses (and follow redirects
     /// there). Only for tests and benchmarks with a local tracker: a magnet link could
     /// otherwise make TorrentPlayer send requests to the user's own network.
     pub allow_local_trackers: bool,
@@ -301,10 +298,11 @@ pub struct Swarm {
     /// Memory for partially downloaded pieces, shared by all torrents.
     piece_budget: Arc<PieceBudget>,
     peer_id: [u8; 20],
+    key: u32,
     http: reqwest::Client,
     /// For web seeds: only public destinations, checked redirects.
     web: reqwest::Client,
-    udp: Option<UdpTrackerClient>,
+    announce_tasks: TaskTracker,
     dht: Option<Arc<DhtNode>>,
     torrents: Registry,
     /// Checks the pieces kept from earlier sessions, for every torrent.
@@ -361,15 +359,6 @@ impl Swarm {
                 cancel.clone(),
             ));
         }
-        let udp = if cfg.enable_trackers {
-            Some(
-                UdpTrackerClient::new(cancel.clone(), None)
-                    .await
-                    .map_err(|e| SwarmError::Trackers(format!("{e:#}")))?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
             // Always present, so the limit can be set later (see `Swarm::set_download_limit`).
             limiter: Some(Arc::new(
@@ -384,9 +373,10 @@ impl Swarm {
             piece_budget: PieceBudget::new(cfg.scheduler.max_in_progress_bytes),
             cfg: Arc::new(cfg),
             peer_id: generate_peer_id(),
+            key: getrandom::u32().unwrap_or_default(),
             http,
             web,
-            udp,
+            announce_tasks: TaskTracker::new(),
             dht,
             torrents,
             rechecker: Rechecker::new(),
@@ -437,6 +427,7 @@ impl Swarm {
             paused: AtomicBool::new(false),
             selected: Mutex::new(Vec::new()),
             peer_id: self.peer_id,
+            key: self.key,
             piece_done: Arc::new(Notify::new()),
             wake: Notify::new(),
             seek_pending: AtomicBool::new(false),
@@ -491,22 +482,14 @@ impl Swarm {
             }
         }
 
-        let trackers = if self.cfg.enable_trackers
-            && let Some(udp) = &self.udp
-        {
-            Some(Trackers {
-                info_hash: Id20::new(meta.info_hash),
-                peer_id: Id20::new(self.peer_id),
-                urls: tracker_urls(&meta, self.cfg.allow_local_trackers),
-                shared: Arc::downgrade(&shared),
-                port: self.cfg.announce_port,
-                http: self.http.clone(),
-                udp: udp.clone(),
-            })
-        } else {
-            None
-        };
-        tokio::spawn(drive(Arc::clone(&shared), trackers));
+        let announcer = self.cfg.enable_trackers.then(|| Announcer {
+            shared: Arc::downgrade(&shared),
+            urls: tracker_urls(&meta, self.cfg.allow_local_trackers),
+            http: self.http.clone(),
+            cfg: Arc::clone(&self.cfg),
+            tasks: self.announce_tasks.clone(),
+        });
+        tokio::spawn(drive(Arc::clone(&shared), announcer));
         info!(torrent = %meta.info_hash_hex(), "torrent added");
         Ok(Torrent { shared })
     }
@@ -553,10 +536,16 @@ impl Swarm {
     /// wait with a timeout. Dropping the future stops waiting, not a flush already started:
     /// the worker owns the engine until it finishes. An interrupted flush leaves the cache
     /// subject to the usual crash recovery checks on the next start.
+    ///
+    /// Also gives the trackers a few seconds to hear that the torrents stopped, so shut the
+    /// network down only afterwards.
     pub async fn shutdown_async(&self) {
         self.cancel.cancel();
+        self.announce_tasks.close();
         let swarm = self.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || swarm.shutdown()).await {
+        let flush = tokio::task::spawn_blocking(move || swarm.shutdown());
+        let (flushed, ()) = tokio::join!(flush, self.announce_tasks.wait());
+        if let Err(error) = flushed {
             tracing::warn!(%error, "piece cache shutdown worker failed");
         }
     }
@@ -1160,6 +1149,8 @@ pub(crate) struct Shared {
     /// without forgetting the others.
     selected: Mutex<Vec<(u64, u64)>>,
     pub(crate) peer_id: [u8; 20],
+    /// Tells trackers we are the same client when our address changes.
+    key: u32,
     /// Notified (all waiters) whenever a piece is verified.
     pub(crate) piece_done: Arc<Notify>,
     /// Wakes the driver early (a seek, a new reader, a released request).
@@ -1551,124 +1542,6 @@ fn block_digests(data: &[u8]) -> Vec<BlockDigest> {
         .collect()
 }
 
-/// What is needed to (re)start tracker announces for a torrent.
-struct Trackers {
-    info_hash: Id20,
-    peer_id: Id20,
-    urls: HashSet<url::Url>,
-    shared: Weak<Shared>,
-    port: u16,
-    http: reqwest::Client,
-    udp: UdpTrackerClient,
-}
-
-impl Trackers {
-    /// Starts announcing under `policy`: not at all while traffic is blocked or trackers are
-    /// off. Protected modes use TorrentPlayer's own scoped UDP client through the WireGuard
-    /// tunnel or the proxy relay; native unbound UDP is never used (see [`crate::udp_tracker`]).
-    fn start(&self, policy: Option<Policy>) -> Option<BoxStream<'static, SocketAddr>> {
-        if policy.is_some_and(|p| !p.traffic_allowed || !p.trackers_allowed) {
-            return None;
-        }
-        let udp_allowed = policy.is_none_or(|p| p.udp_allowed);
-        let port = self
-            .shared
-            .upgrade()
-            .and_then(|s| s.incoming_port())
-            .unwrap_or(self.port);
-        let urls = self
-            .urls
-            .iter()
-            .filter(|u| udp_allowed || u.scheme() != "udp")
-            .cloned()
-            .collect::<HashSet<_>>();
-        let comms = TrackerComms::start(
-            self.info_hash,
-            self.peer_id,
-            urls,
-            Box::new(TrackerStats(self.shared.clone())),
-            None,
-            port,
-            self.http.clone(),
-            self.udp.clone(),
-        );
-        let bound_udp = !udp_allowed && policy.is_some_and(|p| p.bound_udp_allowed);
-        let own: Vec<url::Url> = if bound_udp {
-            self.urls
-                .iter()
-                .filter(|u| u.scheme() == "udp")
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let shared = self.shared.upgrade();
-        let (Some(shared), false) = (shared, own.is_empty()) else {
-            return comms;
-        };
-        let request = crate::udp_tracker::AnnounceRequest {
-            info_hash: self.info_hash.0,
-            peer_id: self.peer_id.0,
-            left: shared.meta.total_len,
-            port,
-            started: true,
-        };
-        let (tx, rx) = mpsc::channel(256);
-        for url in own {
-            tokio::spawn(announce_udp(
-                url,
-                shared.cfg.network.clone(),
-                request,
-                tx.clone(),
-            ));
-        }
-        let own = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|addr| (addr, rx))
-        })
-        .boxed();
-        Some(match comms {
-            Some(comms) => futures_util::stream::select(comms, own).boxed(),
-            None => own,
-        })
-    }
-}
-
-/// Announces to one UDP tracker until the receiver is dropped (the stream is replaced when the
-/// network mode changes), at the tracker's interval, backing off after failures.
-async fn announce_udp(
-    url: url::Url,
-    network: Option<Network>,
-    mut request: crate::udp_tracker::AnnounceRequest,
-    tx: mpsc::Sender<SocketAddr>,
-) {
-    let mut backoff = Duration::from_secs(30);
-    loop {
-        let wait = match crate::udp_tracker::announce(network.as_ref(), &url, &request).await {
-            Ok(announced) => {
-                debug!(peers = announced.peers.len(), "UDP tracker answered");
-                for addr in announced.peers {
-                    if tx.send(addr).await.is_err() {
-                        return;
-                    }
-                }
-                request.started = false;
-                backoff = Duration::from_secs(30);
-                announced.interval
-            }
-            Err(error) => {
-                debug!(%error, "UDP tracker announce failed");
-                let wait = backoff;
-                backoff = (backoff * 2).min(crate::udp_tracker::MAX_INTERVAL);
-                wait
-            }
-        };
-        tokio::select! {
-            () = tx.closed() => return,
-            () = tokio::time::sleep(wait) => {}
-        }
-    }
-}
-
 /// Waits for the next policy change. A dropped network counts as blocked.
 async fn next_policy(rx: &mut Option<watch::Receiver<Policy>>, last: Option<Policy>) -> Policy {
     let Some(receiver) = rx.as_mut() else {
@@ -1694,25 +1567,20 @@ async fn next_policy(rx: &mut Option<watch::Receiver<Policy>>, last: Option<Poli
     }
 }
 
-/// Starts announcing to `trackers` under `policy` (see [`Trackers::start`]), unless the torrent
-/// is paused. Dropping the stream stops the announces.
-fn announce(
-    trackers: Option<&Trackers>,
-    policy: Option<Policy>,
-    paused: bool,
-) -> Option<BoxStream<'static, SocketAddr>> {
-    trackers.filter(|_| !paused)?.start(policy)
-}
-
 /// The per-torrent driver: re-plans, refills queues, handles timeouts, and connects peers.
-async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
+#[allow(clippy::too_many_lines)]
+async fn drive(shared: Arc<Shared>, trackers: Option<Announcer>) {
     // Every TICK, or IDLE_TICK while there is nothing to download.
     let mut next_tick = tokio::time::Instant::now();
     let mut ticks: u32 = 0;
     let mut policy_rx = shared.cfg.network.as_ref().map(Network::subscribe);
     let mut policy = policy_rx.as_mut().map(|rx| *rx.borrow_and_update());
     let mut paused = shared.paused.load(Ordering::Relaxed);
-    let mut announces = announce(trackers.as_ref(), policy, paused);
+    let announce = |policy, paused: bool| {
+        let trackers = trackers.as_ref().filter(|_| !paused)?;
+        Some(trackers.start(policy))
+    };
+    let mut announces: Option<Announces> = announce(policy, paused);
     loop {
         let mut ticked = false;
         tokio::select! {
@@ -1722,9 +1590,9 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
                 ticked = true;
             }
             () = shared.wake.notified() => {}
-            Some(addr) = async {
+            addr = async {
                 match announces.as_mut() {
-                    Some(t) => t.next().await,
+                    Some(announces) => announces.next().await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -1734,8 +1602,8 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
                 if Some(now) != policy {
                     let resumed = now.traffic_allowed
                         && policy.is_some_and(|p| !p.traffic_allowed || p.epoch != now.epoch);
-                    // Restart (or stop) announcing so tracker traffic follows the new mode.
-                    announces = announce(trackers.as_ref(), Some(now), paused);
+                    // Without a goodbye: it would leave through the new mode.
+                    announces = announce(Some(now), paused);
                     if resumed {
                         shared.requeue_known();
                     }
@@ -1748,7 +1616,10 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
         // announces it again (`started`) at once.
         if shared.paused.load(Ordering::Relaxed) != paused {
             paused = !paused;
-            announces = announce(trackers.as_ref(), policy, paused);
+            if let Some(announces) = announces.take() {
+                announces.leave();
+            }
+            announces = announce(policy, paused);
         }
 
         let now = Instant::now();
@@ -1808,6 +1679,9 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
             }
             connect_more(&shared, keys.len());
         }
+    }
+    if let Some(announces) = announces {
+        announces.leave();
     }
     // Peer tasks watch the same token and exit. Readers and stream handles may keep this
     // torrent's state alive a while longer, so its partial pieces give their memory back to
@@ -1975,6 +1849,28 @@ impl Shared {
         self.next_peer.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) fn missing_bytes(&self) -> u64 {
+        (0..)
+            .zip(self.sched().have_all())
+            .filter(|(_, have)| !have)
+            .map(|(piece, _)| u64::from(self.meta.piece_size(piece)))
+            .sum()
+    }
+
+    /// The torrent's current numbers for a tracker.
+    pub(crate) fn announce_request(&self) -> AnnounceRequest {
+        AnnounceRequest {
+            info_hash: self.meta.info_hash,
+            peer_id: self.peer_id,
+            key: self.key,
+            port: self.incoming_port().unwrap_or(self.cfg.announce_port),
+            uploaded: self.uploaded.load(Ordering::Relaxed),
+            downloaded: self.downloaded.load(Ordering::Relaxed),
+            left: self.missing_bytes(),
+            event: TrackerEvent::None,
+        }
+    }
+
     /// The listening port to announce, while this engine accepts incoming peers.
     fn incoming_port(&self) -> Option<u16> {
         if !self.cfg.accept_incoming {
@@ -2007,26 +1903,10 @@ impl Shared {
     }
 }
 
-struct TrackerStats(Weak<Shared>);
-
-impl TorrentStatsProvider for TrackerStats {
-    fn get(&self) -> TrackerCommsStats {
-        let Some(shared) = self.0.upgrade() else {
-            return TrackerCommsStats::default();
-        };
-        TrackerCommsStats {
-            uploaded_bytes: shared.uploaded.load(Ordering::Relaxed),
-            downloaded_bytes: shared.downloaded.load(Ordering::Relaxed),
-            total_bytes: shared.meta.total_len,
-            torrent_state: TrackerCommsStatsState::Live,
-        }
-    }
-}
-
 /// The trackers of `meta` to announce to: HTTP ones on the user's own network (a literal
 /// non-public address or a `localhost` name) only if `allow_local`. Names are checked when
 /// they are resolved (see [`tracker_client`]). UDP trackers are not checked here.
-fn tracker_urls(meta: &Metainfo, allow_local: bool) -> HashSet<url::Url> {
+fn tracker_urls(meta: &Metainfo, allow_local: bool) -> Vec<url::Url> {
     meta.trackers
         .iter()
         .filter(|u| {
@@ -2043,7 +1923,7 @@ fn tracker_urls(meta: &Metainfo, allow_local: bool) -> HashSet<url::Url> {
 fn tracker_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
     let allow_local = cfg.allow_local_trackers;
     let http = reqwest::Client::builder()
-        .user_agent(concat!("TorrentPlayer/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(crate::webseed::redirect_policy(allow_local));
@@ -2062,7 +1942,7 @@ fn tracker_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
 /// one, a resolver that drops non-public addresses), with checked redirects.
 fn web_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
     let mut web = reqwest::Client::builder()
-        .user_agent(concat!("TorrentPlayer/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(crate::webseed::READ_TIMEOUT)
         .redirect(crate::webseed::redirect_policy(cfg.allow_local_web_seeds));
@@ -2074,19 +1954,6 @@ fn web_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
     }
     .map_err(|e| SwarmError::WebSeeds(e.to_string()))?;
     web.build().map_err(|e| SwarmError::WebSeeds(e.to_string()))
-}
-
-/// An Azureus-style peer id: `-TP0100-` followed by 12 random alphanumerics.
-pub(crate) fn generate_peer_id() -> [u8; 20] {
-    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut id = *b"-TP0100-000000000000";
-    let mut random = [0u8; 12];
-    // Falling back to a fixed suffix only weakens peer-id uniqueness, not security.
-    let _ = getrandom::fill(&mut random);
-    for (slot, r) in id[8..].iter_mut().zip(random) {
-        *slot = ALPHABET[usize::from(r) % ALPHABET.len()];
-    }
-    id
 }
 
 #[cfg(test)]

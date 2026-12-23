@@ -19,11 +19,13 @@
 
 #![forbid(unsafe_code)]
 
+mod announce;
 mod bencode;
 mod bits;
 mod dht;
 mod dht_transport;
 mod files;
+mod identity;
 mod limit;
 mod metainfo;
 mod peer;
@@ -39,6 +41,7 @@ pub mod udp_tracker;
 mod webseed;
 mod wire;
 
+pub use announce::{AnnounceRequest, Announced, TrackerEvent};
 pub use dht::bootstrap_peers as dht_bootstrap_peers;
 pub use metainfo::{
     BLOCK_LEN, MAX_PIECE_LEN, MAX_WEB_SEEDS, MetaFile, Metainfo, MetainfoError, check_lengths,

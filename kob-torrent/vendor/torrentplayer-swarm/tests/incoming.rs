@@ -596,6 +596,82 @@ async fn wait_for_announces(announces: &Mutex<Vec<String>>, at_least: usize, wha
     .unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
+/// Waits for an announce of `event` after the first `skip` ones and returns its request line.
+async fn wait_for_event(announces: &Mutex<Vec<String>>, skip: usize, event: &str) -> String {
+    let wanted = format!("event={event}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let seen = announces.lock().unwrap().clone();
+            if let Some(line) = seen.into_iter().skip(skip).find(|l| l.contains(&wanted)) {
+                return line;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {event}: {:?}", announces.lock().unwrap()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trackers_hear_when_a_download_completes_and_when_it_leaves() {
+    let (tracker, announces) = http_tracker().await;
+    let (bytes, data, _seed_dir) = torrent(vec![format!(
+        "http://127.0.0.1:{}/announce",
+        tracker.port()
+    )])
+    .await;
+    let meta = Metainfo::from_bytes(&bytes).unwrap();
+    let net = Network::start(NetworkConfig::default(), fast_options())
+        .await
+        .unwrap();
+    let port = free_port();
+    net.set_incoming(incoming(port));
+    let (first, dir) = swarm(&net, 40).await;
+    wait_for_incoming(&net, |s| matches!(s, IncomingStatus::Listening { .. })).await;
+    let torrent = first.add(meta.clone(), Vec::new()).unwrap();
+    let started = wait_for_event(&announces, 0, "started").await;
+    assert!(started.contains(&format!("left={LEN}&")), "{started}");
+
+    torrent.select_file(0).unwrap();
+    let (stream, _) = connect_as_peer(port, meta.info_hash).await.unwrap();
+    let seeder = tokio::spawn(seed(stream, Arc::new(data)));
+    let completed = wait_for_event(&announces, 1, "completed").await;
+    assert!(completed.contains("left=0&"), "{completed}");
+    assert!(
+        completed.contains(&format!("downloaded={LEN}&")),
+        "{completed}"
+    );
+
+    // Shutting down waits for the goodbye.
+    first.shutdown_async().await;
+    assert!(
+        announces
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("event=stopped")
+    );
+    let _ = seeder.await;
+
+    // The next session starts as a seeder, and completes nothing.
+    let seen = announces.lock().unwrap().len();
+    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
+    cfg.allow_local_trackers = true;
+    let second = Swarm::start(cfg).await.unwrap();
+    let torrent = second.add(meta, Vec::new()).unwrap();
+    let started = wait_for_event(&announces, seen, "started").await;
+    assert!(started.contains("left=0&"), "{started}");
+    torrent.stop();
+    wait_for_event(&announces, seen, "stopped").await;
+    assert!(
+        !announces.lock().unwrap()[seen..]
+            .iter()
+            .any(|l| l.contains("event=completed"))
+    );
+    net.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_torrent_stops_announcing_and_announces_again_on_resume() {
     let (tracker, announces) = http_tracker_every(1).await;

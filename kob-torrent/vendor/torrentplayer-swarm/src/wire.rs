@@ -19,7 +19,7 @@ const EXTENSION_BIT: u8 = 0x10;
 /// peer-exchange messages to TorrentPlayer with this id.
 pub(crate) const UT_PEX_ID: u8 = 1;
 /// TorrentPlayer's extended handshake: it accepts `ut_pex` (and sends no extended messages itself).
-const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v13:TorrentPlayere";
+const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v17:kob-torrent 0.1.0e";
 
 /// Largest frame accepted besides a bitfield: a 16 KiB block plus headers, with headroom for
 /// peers that send larger extension messages.

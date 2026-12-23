@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [".", "vendor/torrentplayer-swarm", "vendor/torrentplayer-net"]
-exclude = ["vendor/librqbit-dht", "vendor/librqbit-tracker-comms", "vendor/tokio-wireguard"]
+exclude = ["vendor/librqbit-dht", "vendor/tokio-wireguard"]
 
 # Inherited by the vendored crates only.
 [workspace.package]
@@ -25,7 +25,6 @@ getrandom = "0.4"
 librqbit = { version = "9.0.1", default-features = false, features = ["rust-tls"] }
 librqbit-core = { version = "9.0.1", default-features = false, features = ["sha1-ring"] }
 librqbit-dht = { path = "vendor/librqbit-dht" }
-librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
 librqbit-upnp = "9.0.1"
 proptest = "1.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

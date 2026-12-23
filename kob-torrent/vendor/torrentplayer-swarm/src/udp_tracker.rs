@@ -17,6 +17,8 @@ use tokio::net::UdpSocket;
 use torrentplayer_net::{Network, is_public_ip};
 use url::Url;
 
+use crate::announce::{AnnounceRequest, Announced, MAX_INTERVAL, MIN_INTERVAL};
+
 /// BEP 15's protocol id, sent with every connect request.
 const PROTOCOL_ID: u64 = 0x0417_2710_1980;
 const ACTION_CONNECT: u32 = 0;
@@ -32,37 +34,9 @@ const MAX_PEERS: usize = 200;
 const BOOTSTRAP_PEERS: usize = 20;
 /// Longest error message kept from a tracker.
 const MAX_ERROR_CHARS: usize = 200;
-/// Re-announce interval bounds, whatever the tracker asks for.
-pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(60);
-pub(crate) const MAX_INTERVAL: Duration = Duration::from_secs(30 * 60);
-
-/// What to announce.
-#[derive(Debug, Clone, Copy)]
-pub struct AnnounceRequest {
-    /// The torrent's info hash.
-    pub info_hash: [u8; 20],
-    /// Our peer id.
-    pub peer_id: [u8; 20],
-    /// Bytes still missing.
-    pub left: u64,
-    /// The port announced: the listening port while incoming connections are accepted, otherwise
-    /// a placeholder (trackers reject port 0), as for HTTP trackers (see
-    /// [`SwarmConfig::announce_port`](crate::SwarmConfig::announce_port)).
-    pub port: u16,
-    /// Whether this is the first announce (`started`).
-    pub started: bool,
-}
-
-/// A tracker's answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Announced {
-    /// Peers, public addresses only.
-    pub peers: Vec<SocketAddr>,
-    /// When to announce again, clamped to `MIN_INTERVAL..=MAX_INTERVAL`.
-    pub interval: Duration,
-}
-
 /// Announces to the UDP tracker at `url` (`udp://host:port/...`), through `network` if given.
+///
+/// `allow_local` also lets it reach a tracker on the user's own network: only for tests.
 ///
 /// # Errors
 ///
@@ -72,6 +46,7 @@ pub async fn announce(
     network: Option<&Network>,
     url: &Url,
     request: &AnnounceRequest,
+    allow_local: bool,
 ) -> Result<Announced, String> {
     if url.scheme() != "udp" {
         return Err("not a UDP tracker".into());
@@ -84,21 +59,18 @@ pub async fn announce(
             return Err("trackers are disabled in this mode".into());
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
-            if !is_public_ip(ip) {
+            if !allow_local && !is_public_ip(ip) {
                 return Err("the tracker is on the local network".into());
             }
-        } else if host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-            || host
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-                .ends_with(".localhost")
-        {
+        } else if !allow_local && is_localhost(host) {
             return Err("the tracker is on the local network".into());
         }
         // Retain address-family preference and retries for ordinary scoped resolution.
         // Only SOCKS5 remote DNS needs a domain-addressed relay request.
         match network.resolve_host(host, port).await {
-            Ok(addresses) => return announce_addresses(Some(network), addresses, request).await,
+            Ok(addresses) => {
+                return announce_addresses(Some(network), addresses, request, allow_local).await;
+            }
             Err(torrentplayer_net::NetError::Unsupported(_)) => {}
             Err(error) => return Err(format!("cannot resolve the tracker: {error}")),
         }
@@ -118,18 +90,26 @@ pub async fn announce(
             .map_err(|e| format!("cannot resolve the tracker: {e}"))?
             .collect(),
     };
-    announce_addresses(None, addrs, request).await
+    announce_addresses(None, addrs, request, allow_local).await
+}
+
+fn is_localhost(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 async fn announce_addresses(
     network: Option<&Network>,
     addrs: Vec<SocketAddr>,
     request: &AnnounceRequest,
+    allow_local: bool,
 ) -> Result<Announced, String> {
     let mut last = String::from("the tracker has no public address");
     // IPv4 first: most trackers and VPN tunnels have it.
-    let mut candidates: Vec<SocketAddr> =
-        addrs.into_iter().filter(|a| is_public_ip(a.ip())).collect();
+    let mut candidates: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| allow_local || is_public_ip(a.ip()))
+        .collect();
     candidates.sort_by_key(SocketAddr::is_ipv6);
     for target in candidates.into_iter().take(2) {
         match announce_to(network, target, request).await {
@@ -151,18 +131,12 @@ pub async fn announce_all(
     deadline: Duration,
 ) -> Vec<SocketAddr> {
     const MAX_AT_ONCE: usize = 8;
-    let request = AnnounceRequest {
-        info_hash,
-        peer_id: crate::torrent::generate_peer_id(),
-        left: u64::MAX / 2,
-        port: 6881,
-        started: true,
-    };
+    let request = AnnounceRequest::lookup(info_hash);
     let announces = trackers
         .iter()
         .filter(|u| u.scheme() == "udp")
         .take(MAX_AT_ONCE)
-        .map(|url| announce(network, url, &request))
+        .map(|url| announce(network, url, &request, false))
         .collect::<FuturesUnordered<_>>();
     collect_peers(announces, deadline).await
 }
@@ -251,8 +225,7 @@ async fn announce_socket(
     let connection_id = parse_connect(&reply, tid)?;
 
     let tid = transaction_id()?;
-    let key = transaction_id()?;
-    let packet = announce_request(connection_id, tid, key, request);
+    let packet = announce_request(connection_id, tid, request);
     let (reply, _) = exchange(
         socket,
         &torrentplayer_net::socks5::Target::Addr(peer),
@@ -316,19 +289,19 @@ fn connect_request(tid: u32) -> [u8; 16] {
     p
 }
 
-fn announce_request(connection_id: u64, tid: u32, key: u32, r: &AnnounceRequest) -> Vec<u8> {
+fn announce_request(connection_id: u64, tid: u32, r: &AnnounceRequest) -> Vec<u8> {
     let mut p = Vec::with_capacity(98);
     p.extend_from_slice(&connection_id.to_be_bytes());
     p.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
     p.extend_from_slice(&tid.to_be_bytes());
     p.extend_from_slice(&r.info_hash);
     p.extend_from_slice(&r.peer_id);
-    p.extend_from_slice(&0u64.to_be_bytes()); // downloaded
+    p.extend_from_slice(&r.downloaded.to_be_bytes());
     p.extend_from_slice(&r.left.to_be_bytes());
-    p.extend_from_slice(&0u64.to_be_bytes()); // uploaded
-    p.extend_from_slice(&u32::from(r.started).wrapping_mul(2).to_be_bytes()); // 2 = started
+    p.extend_from_slice(&r.uploaded.to_be_bytes());
+    p.extend_from_slice(&(r.event as u32).to_be_bytes());
     p.extend_from_slice(&0u32.to_be_bytes()); // IP: the sender's
-    p.extend_from_slice(&key.to_be_bytes());
+    p.extend_from_slice(&r.key.to_be_bytes());
     p.extend_from_slice(&(-1i32).to_be_bytes()); // as many peers as the tracker likes
     p.extend_from_slice(&r.port.to_be_bytes());
     p
@@ -461,13 +434,12 @@ mod tests {
         net.settled(Duration::from_secs(3)).await;
         let url = Url::parse("udp://tracker.invalid:6969/announce").unwrap();
         let request = AnnounceRequest {
-            info_hash: [1; 20],
             peer_id: [2; 20],
             left: 1,
             port: 6881,
-            started: true,
+            ..AnnounceRequest::lookup([1; 20])
         };
-        let announced = announce(Some(&net), &url, &request).await.unwrap();
+        let announced = announce(Some(&net), &url, &request, false).await.unwrap();
         assert_eq!(announced.peers, vec!["9.9.9.9:6881".parse().unwrap()]);
         assert!(
             matches!(&proxy.targets()[0], Target::Domain(host, 6969) if host == "tracker.invalid")
@@ -480,7 +452,7 @@ mod tests {
         }
         net.apply(cfg).unwrap();
         net.settled(Duration::from_secs(3)).await;
-        assert!(announce(Some(&net), &url, &request).await.is_err());
+        assert!(announce(Some(&net), &url, &request, false).await.is_err());
         assert_eq!(
             proxy.targets().len(),
             2,
@@ -504,13 +476,12 @@ mod tests {
     #[test]
     fn announce_request_layout() {
         let r = AnnounceRequest {
-            info_hash: [1; 20],
             peer_id: [2; 20],
             left: 1000,
             port: 6881,
-            started: true,
+            ..AnnounceRequest::lookup([1; 20])
         };
-        let p = announce_request(5, 9, 3, &r);
+        let p = announce_request(5, 9, &r);
         assert_eq!(p.len(), 98);
         assert_eq!(u32_at(&p, 8), Some(ACTION_ANNOUNCE));
         assert_eq!(&p[16..36], &[1; 20]);
@@ -633,11 +604,10 @@ mod tests {
                 .unwrap();
         });
         let request = AnnounceRequest {
-            info_hash: [3; 20],
             peer_id: [4; 20],
             left: 1,
             port: 6881,
-            started: true,
+            ..AnnounceRequest::lookup([3; 20])
         };
         let announced = announce_to(None, addr, &request).await.unwrap();
         assert_eq!(announced.peers, vec!["8.8.4.4:6882".parse().unwrap()]);
@@ -648,19 +618,18 @@ mod tests {
     #[tokio::test]
     async fn refuses_trackers_on_the_local_network() {
         let request = AnnounceRequest {
-            info_hash: [0; 20],
             peer_id: [0; 20],
             left: 0,
             port: 1,
-            started: false,
+            ..AnnounceRequest::lookup([0; 20])
         };
         for url in ["udp://127.0.0.1:6969/announce", "udp://192.168.1.1:80"] {
-            let err = announce(None, &Url::parse(url).unwrap(), &request)
+            let err = announce(None, &Url::parse(url).unwrap(), &request, false)
                 .await
                 .unwrap_err();
             assert!(err.contains("public address"), "{url}: {err}");
         }
         let http = Url::parse("http://example.org/announce").unwrap();
-        assert!(announce(None, &http, &request).await.is_err());
+        assert!(announce(None, &http, &request, false).await.is_err());
     }
 }

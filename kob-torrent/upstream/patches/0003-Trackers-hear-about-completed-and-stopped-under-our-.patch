@@ -1,0 +1,1338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kobbler-Media <dev@kobbler.invalid>
+Date: Wed, 23 Dec 2026 13:11:25 +1100
+Subject: [PATCH] Trackers hear about completed and stopped, under our own name
+
+---
+ crates/torrentplayer-swarm/Cargo.toml         |   3 +-
+ crates/torrentplayer-swarm/src/announce.rs    | 229 +++++++++++++++
+ .../torrentplayer-swarm/src/http_tracker.rs   |  95 ++++--
+ crates/torrentplayer-swarm/src/identity.rs    |  22 ++
+ crates/torrentplayer-swarm/src/lib.rs         |   3 +
+ crates/torrentplayer-swarm/src/torrent.rs     | 271 +++++-------------
+ crates/torrentplayer-swarm/src/udp_tracker.rs | 107 +++----
+ crates/torrentplayer-swarm/src/wire.rs        |   2 +-
+ crates/torrentplayer-swarm/tests/incoming.rs  |  76 +++++
+ 9 files changed, 509 insertions(+), 299 deletions(-)
+ create mode 100644 crates/torrentplayer-swarm/src/announce.rs
+ create mode 100644 crates/torrentplayer-swarm/src/identity.rs
+
+diff --git a/crates/torrentplayer-swarm/Cargo.toml b/crates/torrentplayer-swarm/Cargo.toml
+index 014526d..bb9a192 100644
+--- a/crates/torrentplayer-swarm/Cargo.toml
++++ b/crates/torrentplayer-swarm/Cargo.toml
+@@ -15,7 +15,6 @@ futures-util.workspace = true
+ getrandom.workspace = true
+ librqbit-core.workspace = true
+ librqbit-dht.workspace = true
+-librqbit-tracker-comms.workspace = true
+ torrentplayer-net.workspace = true
+ reqwest.workspace = true
+ serde.workspace = true
+@@ -23,7 +22,7 @@ serde_json.workspace = true
+ sha1.workspace = true
+ thiserror.workspace = true
+ tokio = { workspace = true, features = ["io-util"] }
+-tokio-util.workspace = true
++tokio-util = { workspace = true, features = ["rt"] }
+ tracing.workspace = true
+ url.workspace = true
+ 
+diff --git a/crates/torrentplayer-swarm/src/announce.rs b/crates/torrentplayer-swarm/src/announce.rs
+new file mode 100644
+index 0000000..1d30cb1
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/announce.rs
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! Keeps a torrent's trackers told what it is doing, from `started` through `completed` to
++//! `stopped`, and passes on the peers they name.
++
++use std::net::SocketAddr;
++use std::sync::{Arc, Weak};
++use std::time::Duration;
++
++use tokio::sync::mpsc;
++use tokio::task::JoinSet;
++use tokio_util::sync::CancellationToken;
++use tokio_util::task::TaskTracker;
++use torrentplayer_net::Policy;
++use url::Url;
++
++use crate::torrent::{Shared, SwarmConfig};
++use crate::{http_tracker, udp_tracker};
++
++/// Re-announce interval bounds, whatever the tracker asks for.
++pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(60);
++pub(crate) const MAX_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
++/// Waits after failed announces: the first, doubling up to the last.
++const RETRY_FIRST: Duration = Duration::from_secs(10);
++const RETRY_LAST: Duration = Duration::from_secs(10 * 60);
++/// How long a tracker gets to hear that the torrent stopped.
++const GOODBYE_TIMEOUT: Duration = Duration::from_secs(3);
++
++/// What an announce is about. The values are BEP 15's.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TrackerEvent {
++    /// A regular update.
++    None = 0,
++    /// The last missing piece arrived in this session.
++    Completed = 1,
++    /// The first announce of a session.
++    Started = 2,
++    /// The torrent leaves the swarm.
++    Stopped = 3,
++}
++
++/// What to announce.
++#[derive(Debug, Clone, Copy)]
++pub struct AnnounceRequest {
++    /// The torrent's info hash.
++    pub info_hash: [u8; 20],
++    /// Our peer id.
++    pub peer_id: [u8; 20],
++    /// Tells the tracker we are the same client when our address changes.
++    pub key: u32,
++    /// The port announced: the listening port while incoming connections are accepted, otherwise
++    /// a placeholder (trackers reject port 0; see
++    /// [`SwarmConfig::announce_port`](crate::SwarmConfig::announce_port)).
++    pub port: u16,
++    /// Bytes uploaded in this session.
++    pub uploaded: u64,
++    /// Bytes downloaded in this session.
++    pub downloaded: u64,
++    /// Bytes still missing.
++    pub left: u64,
++    /// Why this is announced.
++    pub event: TrackerEvent,
++}
++
++impl AnnounceRequest {
++    /// For finding peers of a torrent whose size is not known yet: a large `left`, so trackers
++    /// return seeders.
++    pub(crate) fn lookup(info_hash: [u8; 20]) -> Self {
++        Self {
++            info_hash,
++            peer_id: crate::identity::generate_peer_id(),
++            key: 0,
++            port: 6881,
++            uploaded: 0,
++            downloaded: 0,
++            left: u64::MAX / 2,
++            event: TrackerEvent::Started,
++        }
++    }
++}
++
++/// A tracker's answer.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Announced {
++    /// The peers it named.
++    pub peers: Vec<SocketAddr>,
++    /// When to announce again.
++    pub interval: Duration,
++}
++
++/// What is needed to (re)start a torrent's announces.
++#[derive(Clone)]
++pub(crate) struct Announcer {
++    pub(crate) shared: Weak<Shared>,
++    pub(crate) urls: Vec<Url>,
++    pub(crate) http: reqwest::Client,
++    pub(crate) cfg: Arc<SwarmConfig>,
++    /// Holds every announce task of the engine, so shutting down can wait for goodbyes.
++    pub(crate) tasks: TaskTracker,
++}
++
++/// Running announces. Dropping them ends them without a goodbye.
++pub(crate) struct Announces {
++    peers: mpsc::Receiver<SocketAddr>,
++    tasks: JoinSet<()>,
++    leave: CancellationToken,
++}
++
++impl Announces {
++    /// The next peer a tracker names.
++    pub(crate) async fn next(&mut self) -> SocketAddr {
++        match self.peers.recv().await {
++            Some(peer) => peer,
++            None => std::future::pending().await,
++        }
++    }
++
++    /// Ends the announces, telling the trackers the torrent stopped.
++    pub(crate) fn leave(mut self) {
++        self.leave.cancel();
++        self.tasks.detach_all();
++    }
++}
++
++impl Announcer {
++    /// Starts announcing to each tracker `policy` allows: none while it blocks traffic or
++    /// trackers.
++    pub(crate) fn start(&self, policy: Option<Policy>) -> Announces {
++        let allowed = policy.is_none_or(|p| p.traffic_allowed && p.trackers_allowed);
++        let udp_allowed = policy.is_none_or(|p| p.udp_allowed || p.bound_udp_allowed);
++        let (tx, peers) = mpsc::channel(256);
++        let leave = CancellationToken::new();
++        let mut tasks = JoinSet::new();
++        for url in &self.urls {
++            if allowed && (udp_allowed || url.scheme() != "udp") {
++                tasks.spawn(self.tasks.track_future(self.clone().run(
++                    url.clone(),
++                    leave.clone(),
++                    tx.clone(),
++                )));
++            }
++        }
++        Announces {
++            peers,
++            tasks,
++            leave,
++        }
++    }
++
++    async fn run(self, url: Url, leave: CancellationToken, tx: mpsc::Sender<SocketAddr>) {
++        // What the tracker was told last.
++        let mut told: Option<AnnounceRequest> = None;
++        let mut retry = RETRY_FIRST;
++        while let Some(shared) = self.shared.upgrade() {
++            let mut request = shared.announce_request();
++            drop(shared);
++            let complete = request.left == 0;
++            request.event = match told {
++                None => TrackerEvent::Started,
++                Some(told) if complete && told.left > 0 => TrackerEvent::Completed,
++                Some(_) => TrackerEvent::None,
++            };
++            let answer = tokio::select! {
++                () = leave.cancelled() => break,
++                answer = self.announce(&url, &request) => answer,
++            };
++            let wait = match answer {
++                Ok(answer) => {
++                    told = Some(request);
++                    retry = RETRY_FIRST;
++                    for peer in answer.peers {
++                        // Closed: leaving, which the wait below notices.
++                        let _ = tx.send(peer).await;
++                    }
++                    answer.interval
++                }
++                Err(error) => {
++                    tracing::debug!(%error, tracker = url.host_str(), "announce failed");
++                    let wait = retry;
++                    retry = (retry * 2).min(RETRY_LAST);
++                    wait
++                }
++            };
++            tokio::select! {
++                () = leave.cancelled() => break,
++                () = tokio::time::sleep(wait) => {}
++                () = self.completed(), if !complete => {}
++            }
++        }
++        if let Some(told) = told {
++            let request = AnnounceRequest {
++                event: TrackerEvent::Stopped,
++                ..self.shared.upgrade().map_or(told, |s| s.announce_request())
++            };
++            let goodbye = self.announce(&url, &request);
++            let _ = tokio::time::timeout(GOODBYE_TIMEOUT, goodbye).await;
++        }
++    }
++
++    async fn announce(&self, url: &Url, request: &AnnounceRequest) -> Result<Announced, String> {
++        if url.scheme() == "udp" {
++            udp_tracker::announce(
++                self.cfg.network.as_ref(),
++                url,
++                request,
++                self.cfg.allow_local_trackers,
++            )
++            .await
++        } else {
++            http_tracker::announce(&self.http, url, request, self.cfg.allow_local_trackers).await
++        }
++    }
++
++    /// Waits until every piece is stored.
++    async fn completed(&self) {
++        let Some(piece_done) = self.shared.upgrade().map(|s| Arc::clone(&s.piece_done)) else {
++            return;
++        };
++        loop {
++            let mut done = std::pin::pin!(piece_done.notified());
++            // Before looking, so a piece finished in between is not missed.
++            done.as_mut().enable();
++            if self.shared.upgrade().is_none_or(|s| s.missing_bytes() == 0) {
++                return;
++            }
++            done.await;
++        }
++    }
++}
+diff --git a/crates/torrentplayer-swarm/src/http_tracker.rs b/crates/torrentplayer-swarm/src/http_tracker.rs
+index ebafc46..93146f5 100644
+--- a/crates/torrentplayer-swarm/src/http_tracker.rs
++++ b/crates/torrentplayer-swarm/src/http_tracker.rs
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT OR Apache-2.0
+ 
+-//! One-shot HTTP tracker announces (BEP 3, compact peers per BEP 23 and BEP 7) through
++//! HTTP tracker announces (BEP 3, compact peers per BEP 23 and BEP 7) through
+ //! TorrentPlayer's network manager.
+ //!
+ //! librqbit can reach HTTP trackers only through a `socks5://` proxy URL, so its HTTP client
+@@ -21,6 +21,7 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
+ use torrentplayer_net::{Network, is_public_ip};
+ use url::Url;
+ 
++use crate::announce::{AnnounceRequest, Announced, MAX_INTERVAL, MIN_INTERVAL, TrackerEvent};
+ use crate::bencode::{self, Value};
+ 
+ /// Largest response read: far more than 200 compact peers.
+@@ -53,21 +54,21 @@ pub async fn announce_all(
+     let Ok(client) = client(network, allow_local) else {
+         return Vec::new();
+     };
+-    let peer_id = crate::torrent::generate_peer_id();
++    let request = AnnounceRequest::lookup(info_hash);
+     let mut announces = trackers
+         .iter()
+         .filter(|u| matches!(u.scheme(), "http" | "https"))
+         // Literal addresses and `localhost` here; other names when the bridge resolves them.
+         .filter(|u| allow_local || crate::webseed::url_allowed(u))
+         .take(MAX_AT_ONCE)
+-        .map(|url| announce(&client, announce_url(url, &info_hash, &peer_id)))
++        .map(|url| announce(&client, url, &request, allow_local))
+         .collect::<FuturesUnordered<_>>();
+     let mut peers: Vec<SocketAddr> = Vec::new();
+     let gather = async {
+         while let Some(result) = announces.next().await {
+             match result {
+                 Ok(found) => {
+-                    for addr in found {
++                    for addr in found.peers {
+                         if !peers.contains(&addr) && peers.len() < MAX_PEERS {
+                             peers.push(addr);
+                         }
+@@ -91,7 +92,7 @@ pub async fn announce_all(
+ /// through the ordinary bridge.
+ fn client(network: &Network, allow_local: bool) -> Result<reqwest::Client, String> {
+     let builder = reqwest::Client::builder()
+-        .user_agent(concat!("TorrentPlayer/", env!("CARGO_PKG_VERSION")))
++        .user_agent(crate::identity::USER_AGENT)
+         .connect_timeout(Duration::from_secs(10))
+         .timeout(Duration::from_secs(15))
+         .redirect(reqwest::redirect::Policy::none());
+@@ -107,21 +108,34 @@ fn client(network: &Network, allow_local: bool) -> Result<reqwest::Client, Strin
+ }
+ 
+ /// `url` with the announce parameters added to its query.
+-fn announce_url(url: &Url, info_hash: &[u8; 20], peer_id: &[u8; 20]) -> String {
++fn announce_url(url: &Url, request: &AnnounceRequest) -> String {
+     let mut out = url.as_str().to_owned();
+     if let Some(fragment) = out.find('#') {
+         out.truncate(fragment);
+     }
+     out.push(if url.query().is_some() { '&' } else { '?' });
+     out.push_str("info_hash=");
+-    percent_encode(&mut out, info_hash);
++    percent_encode(&mut out, &request.info_hash);
+     out.push_str("&peer_id=");
+-    percent_encode(&mut out, peer_id);
+-    // Nothing downloaded yet; `left` large, as for UDP trackers, so seeders are returned.
++    percent_encode(&mut out, &request.peer_id);
++    let AnnounceRequest {
++        key,
++        port,
++        uploaded,
++        downloaded,
++        left,
++        ..
++    } = request;
++    let (numwant, event) = match request.event {
++        TrackerEvent::None => (MAX_PEERS, ""),
++        TrackerEvent::Started => (MAX_PEERS, "&event=started"),
++        TrackerEvent::Completed => (MAX_PEERS, "&event=completed"),
++        TrackerEvent::Stopped => (0, "&event=stopped"),
++    };
+     let _ = write!(
+         out,
+-        "&port=6881&uploaded=0&downloaded=0&left={}&compact=1&numwant=50&event=started",
+-        u64::MAX / 2
++        "&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&key={key:08x}\
++         &compact=1&numwant={numwant}{event}"
+     );
+     out
+ }
+@@ -136,9 +150,16 @@ fn percent_encode(out: &mut String, bytes: &[u8]) {
+     }
+ }
+ 
+-async fn announce(client: &reqwest::Client, url: String) -> Result<Vec<SocketAddr>, String> {
++/// Announces to the HTTP tracker at `url` with `client`, which decides what it may reach. Peers
++/// on the user's own network are dropped, and the interval clamped, unless `allow_local`.
++pub(crate) async fn announce(
++    client: &reqwest::Client,
++    url: &Url,
++    request: &AnnounceRequest,
++    allow_local: bool,
++) -> Result<Announced, String> {
+     let mut response = client
+-        .get(url)
++        .get(announce_url(url, request))
+         .send()
+         .await
+         .map_err(|e| e.without_url().to_string())?;
+@@ -156,11 +177,11 @@ async fn announce(client: &reqwest::Client, url: String) -> Result<Vec<SocketAdd
+         }
+         body.extend_from_slice(&chunk);
+     }
+-    parse_response(&body)
++    parse_response(&body, allow_local)
+ }
+ 
+-/// The public peers in a tracker's bencoded answer.
+-fn parse_response(body: &[u8]) -> Result<Vec<SocketAddr>, String> {
++/// The peers and interval in a tracker's bencoded answer.
++fn parse_response(body: &[u8], allow_local: bool) -> Result<Announced, String> {
+     let value = bencode::decode(body).map_err(|e| format!("malformed answer: {e}"))?;
+     if !matches!(value, Value::Dict(_)) {
+         return Err("malformed answer".into());
+@@ -208,9 +229,23 @@ fn parse_response(body: &[u8]) -> Result<Vec<SocketAddr>, String> {
+             ));
+         }
+     }
+-    peers.retain(|p| p.port() != 0 && is_public_ip(p.ip()));
++    peers.retain(|p| p.port() != 0 && (allow_local || is_public_ip(p.ip())));
+     peers.truncate(MAX_PEERS);
+-    Ok(peers)
++    let seconds = |key: &[u8]| match value.get(key) {
++        Some(Value::Int(seconds)) => u64::try_from(*seconds).ok().map(Duration::from_secs),
++        _ => None,
++    };
++    let least = if allow_local {
++        Duration::from_secs(1)
++    } else {
++        MIN_INTERVAL
++    };
++    // The minimum where there is one: more peers sooner matters more here than elsewhere.
++    let interval = seconds(b"min interval")
++        .or_else(|| seconds(b"interval"))
++        .unwrap_or(Duration::from_secs(30 * 60))
++        .clamp(least, MAX_INTERVAL);
++    Ok(Announced { peers, interval })
+ }
+ 
+ #[cfg(test)]
+@@ -220,17 +255,26 @@ mod tests {
+     #[test]
+     fn builds_announce_urls() {
+         let url = Url::parse("http://tracker.example:6969/announce?key=a#frag").unwrap();
+-        let built = announce_url(&url, &[0x20; 20], b"-TP0100-abcdefghijkl");
++        let mut request = AnnounceRequest::lookup([0x20; 20]);
++        request.peer_id = *b"-KB0100-abcdefghijkl";
++        request.left = 7;
++        let built = announce_url(&url, &request);
+         assert!(
+             built.starts_with("http://tracker.example:6969/announce?key=a&info_hash=%20%20"),
+             "{built}"
+         );
+-        assert!(built.contains("&peer_id=-TP0100-abcdefghijkl&port=6881"));
++        assert!(built.contains("&peer_id=-KB0100-abcdefghijkl&port=6881"));
+         assert!(built.contains("&compact=1"));
++        assert!(built.contains("&left=7&"));
++        assert!(built.ends_with("&numwant=200&event=started"));
+         assert!(!built.contains('#'));
++        request.event = TrackerEvent::None;
++        assert!(announce_url(&url, &request).ends_with("&numwant=200"));
++        request.event = TrackerEvent::Stopped;
++        assert!(announce_url(&url, &request).ends_with("&numwant=0&event=stopped"));
+         let plain = Url::parse("https://t.example/ann").unwrap();
+         assert!(
+-            announce_url(&plain, &[0; 20], &[0; 20])
++            announce_url(&plain, &AnnounceRequest::lookup([0; 20]))
+                 .starts_with("https://t.example/ann?info_hash=%00")
+         );
+     }
+@@ -249,7 +293,8 @@ mod tests {
+         v6[17] = 80;
+         body.extend_from_slice(&v6);
+         body.push(b'e');
+-        let peers = parse_response(&body).unwrap();
++        let Announced { peers, interval } = parse_response(&body, false).unwrap();
++        assert_eq!(interval, Duration::from_secs(1800));
+         assert_eq!(
+             peers,
+             vec![
+@@ -260,14 +305,14 @@ mod tests {
+ 
+         let list = b"d5:peersld2:ip7:8.8.8.84:porti51413eed2:ip9:127.0.0.14:porti1eeee";
+         assert_eq!(
+-            parse_response(list).unwrap(),
++            parse_response(list, false).unwrap().peers,
+             vec!["8.8.8.8:51413".parse::<SocketAddr>().unwrap()]
+         );
+         assert!(
+-            parse_response(b"d14:failure reason5:nope!e")
++            parse_response(b"d14:failure reason5:nope!e", false)
+                 .unwrap_err()
+                 .contains("nope!")
+         );
+-        assert!(parse_response(b"not bencode").is_err());
++        assert!(parse_response(b"not bencode", false).is_err());
+     }
+ }
+diff --git a/crates/torrentplayer-swarm/src/identity.rs b/crates/torrentplayer-swarm/src/identity.rs
+new file mode 100644
+index 0000000..c78540f
+--- /dev/null
++++ b/crates/torrentplayer-swarm/src/identity.rs
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++
++//! How the engine names itself to peers and trackers. Never another client's name: trackers
++//! and peers ban clients that pose as one they are not.
++
++pub(crate) const USER_AGENT: &str = "kob-torrent/0.1.0";
++/// Starts the peer id, in the Azureus style.
++const PEER_ID_PREFIX: &[u8; 8] = b"-KB0100-";
++
++/// The prefix followed by 12 random alphanumerics.
++pub(crate) fn generate_peer_id() -> [u8; 20] {
++    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++    let mut id = [b'0'; 20];
++    id[..8].copy_from_slice(PEER_ID_PREFIX);
++    let mut random = [0u8; 12];
++    // Falling back to a fixed suffix only weakens peer-id uniqueness, not security.
++    let _ = getrandom::fill(&mut random);
++    for (slot, r) in id[8..].iter_mut().zip(random) {
++        *slot = ALPHABET[usize::from(r) % ALPHABET.len()];
++    }
++    id
++}
+diff --git a/crates/torrentplayer-swarm/src/lib.rs b/crates/torrentplayer-swarm/src/lib.rs
+index e2450fa..23cf36c 100644
+--- a/crates/torrentplayer-swarm/src/lib.rs
++++ b/crates/torrentplayer-swarm/src/lib.rs
+@@ -19,11 +19,13 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++mod announce;
+ mod bencode;
+ mod bits;
+ mod dht;
+ mod dht_transport;
+ mod files;
++mod identity;
+ mod limit;
+ mod metainfo;
+ mod peer;
+@@ -39,6 +41,7 @@ pub mod udp_tracker;
+ mod webseed;
+ mod wire;
+ 
++pub use announce::{AnnounceRequest, Announced, TrackerEvent};
+ pub use dht::bootstrap_peers as dht_bootstrap_peers;
+ pub use metainfo::{
+     BLOCK_LEN, MAX_PIECE_LEN, MAX_WEB_SEEDS, MetaFile, Metainfo, MetainfoError, check_lengths,
+diff --git a/crates/torrentplayer-swarm/src/torrent.rs b/crates/torrentplayer-swarm/src/torrent.rs
+index b870f5b..9c756be 100644
+--- a/crates/torrentplayer-swarm/src/torrent.rs
++++ b/crates/torrentplayer-swarm/src/torrent.rs
+@@ -11,19 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+ use std::time::{Duration, Instant};
+ 
+-use futures_util::StreamExt as _;
+-use futures_util::stream::BoxStream;
+-use librqbit_core::hash_id::Id20;
+-use librqbit_tracker_comms::{
+-    TorrentStatsProvider, TrackerComms, TrackerCommsStats, TrackerCommsStatsState, UdpTrackerClient,
+-};
+ use tokio::io::AsyncReadExt as _;
+ use tokio::sync::{Notify, Semaphore, mpsc, watch};
+ use tokio_util::sync::CancellationToken;
++use tokio_util::task::TaskTracker;
+ use torrentplayer_net::{IncomingPeer, IncomingPeers, Network, Policy};
+ use tracing::{debug, info, trace};
+ 
++use crate::announce::{AnnounceRequest, Announcer, Announces, TrackerEvent};
+ use crate::dht::DhtNode;
++use crate::identity::{USER_AGENT, generate_peer_id};
+ use crate::limit::RateLimiter;
+ use crate::metainfo::{BLOCK_LEN, Metainfo};
+ use crate::reader::FileReader;
+@@ -137,7 +134,7 @@ pub struct SwarmConfig {
+     /// Allow web seeds on loopback and private addresses. Only for tests and benchmarks: a
+     /// torrent could otherwise make TorrentPlayer send requests to the user's own network.
+     pub allow_local_web_seeds: bool,
+-    /// Announce to HTTP trackers on loopback and private addresses (and follow redirects
++    /// Announce to trackers on loopback and private addresses (and follow redirects
+     /// there). Only for tests and benchmarks with a local tracker: a magnet link could
+     /// otherwise make TorrentPlayer send requests to the user's own network.
+     pub allow_local_trackers: bool,
+@@ -301,10 +298,11 @@ pub struct Swarm {
+     /// Memory for partially downloaded pieces, shared by all torrents.
+     piece_budget: Arc<PieceBudget>,
+     peer_id: [u8; 20],
++    key: u32,
+     http: reqwest::Client,
+     /// For web seeds: only public destinations, checked redirects.
+     web: reqwest::Client,
+-    udp: Option<UdpTrackerClient>,
++    announce_tasks: TaskTracker,
+     dht: Option<Arc<DhtNode>>,
+     torrents: Registry,
+     /// Checks the pieces kept from earlier sessions, for every torrent.
+@@ -361,15 +359,6 @@ impl Swarm {
+                 cancel.clone(),
+             ));
+         }
+-        let udp = if cfg.enable_trackers {
+-            Some(
+-                UdpTrackerClient::new(cancel.clone(), None)
+-                    .await
+-                    .map_err(|e| SwarmError::Trackers(format!("{e:#}")))?,
+-            )
+-        } else {
+-            None
+-        };
+         Ok(Self {
+             // Always present, so the limit can be set later (see `Swarm::set_download_limit`).
+             limiter: Some(Arc::new(
+@@ -384,9 +373,10 @@ impl Swarm {
+             piece_budget: PieceBudget::new(cfg.scheduler.max_in_progress_bytes),
+             cfg: Arc::new(cfg),
+             peer_id: generate_peer_id(),
++            key: getrandom::u32().unwrap_or_default(),
+             http,
+             web,
+-            udp,
++            announce_tasks: TaskTracker::new(),
+             dht,
+             torrents,
+             rechecker: Rechecker::new(),
+@@ -437,6 +427,7 @@ impl Swarm {
+             paused: AtomicBool::new(false),
+             selected: Mutex::new(Vec::new()),
+             peer_id: self.peer_id,
++            key: self.key,
+             piece_done: Arc::new(Notify::new()),
+             wake: Notify::new(),
+             seek_pending: AtomicBool::new(false),
+@@ -491,22 +482,14 @@ impl Swarm {
+             }
+         }
+ 
+-        let trackers = if self.cfg.enable_trackers
+-            && let Some(udp) = &self.udp
+-        {
+-            Some(Trackers {
+-                info_hash: Id20::new(meta.info_hash),
+-                peer_id: Id20::new(self.peer_id),
+-                urls: tracker_urls(&meta, self.cfg.allow_local_trackers),
+-                shared: Arc::downgrade(&shared),
+-                port: self.cfg.announce_port,
+-                http: self.http.clone(),
+-                udp: udp.clone(),
+-            })
+-        } else {
+-            None
+-        };
+-        tokio::spawn(drive(Arc::clone(&shared), trackers));
++        let announcer = self.cfg.enable_trackers.then(|| Announcer {
++            shared: Arc::downgrade(&shared),
++            urls: tracker_urls(&meta, self.cfg.allow_local_trackers),
++            http: self.http.clone(),
++            cfg: Arc::clone(&self.cfg),
++            tasks: self.announce_tasks.clone(),
++        });
++        tokio::spawn(drive(Arc::clone(&shared), announcer));
+         info!(torrent = %meta.info_hash_hex(), "torrent added");
+         Ok(Torrent { shared })
+     }
+@@ -553,10 +536,16 @@ impl Swarm {
+     /// wait with a timeout. Dropping the future stops waiting, not a flush already started:
+     /// the worker owns the engine until it finishes. An interrupted flush leaves the cache
+     /// subject to the usual crash recovery checks on the next start.
++    ///
++    /// Also gives the trackers a few seconds to hear that the torrents stopped, so shut the
++    /// network down only afterwards.
+     pub async fn shutdown_async(&self) {
+         self.cancel.cancel();
++        self.announce_tasks.close();
+         let swarm = self.clone();
+-        if let Err(error) = tokio::task::spawn_blocking(move || swarm.shutdown()).await {
++        let flush = tokio::task::spawn_blocking(move || swarm.shutdown());
++        let (flushed, ()) = tokio::join!(flush, self.announce_tasks.wait());
++        if let Err(error) = flushed {
+             tracing::warn!(%error, "piece cache shutdown worker failed");
+         }
+     }
+@@ -1160,6 +1149,8 @@ pub(crate) struct Shared {
+     /// without forgetting the others.
+     selected: Mutex<Vec<(u64, u64)>>,
+     pub(crate) peer_id: [u8; 20],
++    /// Tells trackers we are the same client when our address changes.
++    key: u32,
+     /// Notified (all waiters) whenever a piece is verified.
+     pub(crate) piece_done: Arc<Notify>,
+     /// Wakes the driver early (a seek, a new reader, a released request).
+@@ -1551,124 +1542,6 @@ fn block_digests(data: &[u8]) -> Vec<BlockDigest> {
+         .collect()
+ }
+ 
+-/// What is needed to (re)start tracker announces for a torrent.
+-struct Trackers {
+-    info_hash: Id20,
+-    peer_id: Id20,
+-    urls: HashSet<url::Url>,
+-    shared: Weak<Shared>,
+-    port: u16,
+-    http: reqwest::Client,
+-    udp: UdpTrackerClient,
+-}
+-
+-impl Trackers {
+-    /// Starts announcing under `policy`: not at all while traffic is blocked or trackers are
+-    /// off. Protected modes use TorrentPlayer's own scoped UDP client through the WireGuard
+-    /// tunnel or the proxy relay; native unbound UDP is never used (see [`crate::udp_tracker`]).
+-    fn start(&self, policy: Option<Policy>) -> Option<BoxStream<'static, SocketAddr>> {
+-        if policy.is_some_and(|p| !p.traffic_allowed || !p.trackers_allowed) {
+-            return None;
+-        }
+-        let udp_allowed = policy.is_none_or(|p| p.udp_allowed);
+-        let port = self
+-            .shared
+-            .upgrade()
+-            .and_then(|s| s.incoming_port())
+-            .unwrap_or(self.port);
+-        let urls = self
+-            .urls
+-            .iter()
+-            .filter(|u| udp_allowed || u.scheme() != "udp")
+-            .cloned()
+-            .collect::<HashSet<_>>();
+-        let comms = TrackerComms::start(
+-            self.info_hash,
+-            self.peer_id,
+-            urls,
+-            Box::new(TrackerStats(self.shared.clone())),
+-            None,
+-            port,
+-            self.http.clone(),
+-            self.udp.clone(),
+-        );
+-        let bound_udp = !udp_allowed && policy.is_some_and(|p| p.bound_udp_allowed);
+-        let own: Vec<url::Url> = if bound_udp {
+-            self.urls
+-                .iter()
+-                .filter(|u| u.scheme() == "udp")
+-                .cloned()
+-                .collect()
+-        } else {
+-            Vec::new()
+-        };
+-        let shared = self.shared.upgrade();
+-        let (Some(shared), false) = (shared, own.is_empty()) else {
+-            return comms;
+-        };
+-        let request = crate::udp_tracker::AnnounceRequest {
+-            info_hash: self.info_hash.0,
+-            peer_id: self.peer_id.0,
+-            left: shared.meta.total_len,
+-            port,
+-            started: true,
+-        };
+-        let (tx, rx) = mpsc::channel(256);
+-        for url in own {
+-            tokio::spawn(announce_udp(
+-                url,
+-                shared.cfg.network.clone(),
+-                request,
+-                tx.clone(),
+-            ));
+-        }
+-        let own = futures_util::stream::unfold(rx, |mut rx| async move {
+-            rx.recv().await.map(|addr| (addr, rx))
+-        })
+-        .boxed();
+-        Some(match comms {
+-            Some(comms) => futures_util::stream::select(comms, own).boxed(),
+-            None => own,
+-        })
+-    }
+-}
+-
+-/// Announces to one UDP tracker until the receiver is dropped (the stream is replaced when the
+-/// network mode changes), at the tracker's interval, backing off after failures.
+-async fn announce_udp(
+-    url: url::Url,
+-    network: Option<Network>,
+-    mut request: crate::udp_tracker::AnnounceRequest,
+-    tx: mpsc::Sender<SocketAddr>,
+-) {
+-    let mut backoff = Duration::from_secs(30);
+-    loop {
+-        let wait = match crate::udp_tracker::announce(network.as_ref(), &url, &request).await {
+-            Ok(announced) => {
+-                debug!(peers = announced.peers.len(), "UDP tracker answered");
+-                for addr in announced.peers {
+-                    if tx.send(addr).await.is_err() {
+-                        return;
+-                    }
+-                }
+-                request.started = false;
+-                backoff = Duration::from_secs(30);
+-                announced.interval
+-            }
+-            Err(error) => {
+-                debug!(%error, "UDP tracker announce failed");
+-                let wait = backoff;
+-                backoff = (backoff * 2).min(crate::udp_tracker::MAX_INTERVAL);
+-                wait
+-            }
+-        };
+-        tokio::select! {
+-            () = tx.closed() => return,
+-            () = tokio::time::sleep(wait) => {}
+-        }
+-    }
+-}
+-
+ /// Waits for the next policy change. A dropped network counts as blocked.
+ async fn next_policy(rx: &mut Option<watch::Receiver<Policy>>, last: Option<Policy>) -> Policy {
+     let Some(receiver) = rx.as_mut() else {
+@@ -1694,25 +1567,20 @@ async fn next_policy(rx: &mut Option<watch::Receiver<Policy>>, last: Option<Poli
+     }
+ }
+ 
+-/// Starts announcing to `trackers` under `policy` (see [`Trackers::start`]), unless the torrent
+-/// is paused. Dropping the stream stops the announces.
+-fn announce(
+-    trackers: Option<&Trackers>,
+-    policy: Option<Policy>,
+-    paused: bool,
+-) -> Option<BoxStream<'static, SocketAddr>> {
+-    trackers.filter(|_| !paused)?.start(policy)
+-}
+-
+ /// The per-torrent driver: re-plans, refills queues, handles timeouts, and connects peers.
+-async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
++#[allow(clippy::too_many_lines)]
++async fn drive(shared: Arc<Shared>, trackers: Option<Announcer>) {
+     // Every TICK, or IDLE_TICK while there is nothing to download.
+     let mut next_tick = tokio::time::Instant::now();
+     let mut ticks: u32 = 0;
+     let mut policy_rx = shared.cfg.network.as_ref().map(Network::subscribe);
+     let mut policy = policy_rx.as_mut().map(|rx| *rx.borrow_and_update());
+     let mut paused = shared.paused.load(Ordering::Relaxed);
+-    let mut announces = announce(trackers.as_ref(), policy, paused);
++    let announce = |policy, paused: bool| {
++        let trackers = trackers.as_ref().filter(|_| !paused)?;
++        Some(trackers.start(policy))
++    };
++    let mut announces: Option<Announces> = announce(policy, paused);
+     loop {
+         let mut ticked = false;
+         tokio::select! {
+@@ -1722,9 +1590,9 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
+                 ticked = true;
+             }
+             () = shared.wake.notified() => {}
+-            Some(addr) = async {
++            addr = async {
+                 match announces.as_mut() {
+-                    Some(t) => t.next().await,
++                    Some(announces) => announces.next().await,
+                     None => std::future::pending().await,
+                 }
+             } => {
+@@ -1734,8 +1602,8 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
+                 if Some(now) != policy {
+                     let resumed = now.traffic_allowed
+                         && policy.is_some_and(|p| !p.traffic_allowed || p.epoch != now.epoch);
+-                    // Restart (or stop) announcing so tracker traffic follows the new mode.
+-                    announces = announce(trackers.as_ref(), Some(now), paused);
++                    // Without a goodbye: it would leave through the new mode.
++                    announces = announce(Some(now), paused);
+                     if resumed {
+                         shared.requeue_known();
+                     }
+@@ -1748,7 +1616,10 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
+         // announces it again (`started`) at once.
+         if shared.paused.load(Ordering::Relaxed) != paused {
+             paused = !paused;
+-            announces = announce(trackers.as_ref(), policy, paused);
++            if let Some(announces) = announces.take() {
++                announces.leave();
++            }
++            announces = announce(policy, paused);
+         }
+ 
+         let now = Instant::now();
+@@ -1809,6 +1680,9 @@ async fn drive(shared: Arc<Shared>, trackers: Option<Trackers>) {
+             connect_more(&shared, keys.len());
+         }
+     }
++    if let Some(announces) = announces {
++        announces.leave();
++    }
+     // Peer tasks watch the same token and exit. Readers and stream handles may keep this
+     // torrent's state alive a while longer, so its partial pieces give their memory back to
+     // the other torrents now (blocks still arriving are counted as wasted).
+@@ -1975,6 +1849,28 @@ impl Shared {
+         self.next_peer.fetch_add(1, Ordering::Relaxed)
+     }
+ 
++    pub(crate) fn missing_bytes(&self) -> u64 {
++        (0..)
++            .zip(self.sched().have_all())
++            .filter(|(_, have)| !have)
++            .map(|(piece, _)| u64::from(self.meta.piece_size(piece)))
++            .sum()
++    }
++
++    /// The torrent's current numbers for a tracker.
++    pub(crate) fn announce_request(&self) -> AnnounceRequest {
++        AnnounceRequest {
++            info_hash: self.meta.info_hash,
++            peer_id: self.peer_id,
++            key: self.key,
++            port: self.incoming_port().unwrap_or(self.cfg.announce_port),
++            uploaded: self.uploaded.load(Ordering::Relaxed),
++            downloaded: self.downloaded.load(Ordering::Relaxed),
++            left: self.missing_bytes(),
++            event: TrackerEvent::None,
++        }
++    }
++
+     /// The listening port to announce, while this engine accepts incoming peers.
+     fn incoming_port(&self) -> Option<u16> {
+         if !self.cfg.accept_incoming {
+@@ -2007,26 +1903,10 @@ impl Shared {
+     }
+ }
+ 
+-struct TrackerStats(Weak<Shared>);
+-
+-impl TorrentStatsProvider for TrackerStats {
+-    fn get(&self) -> TrackerCommsStats {
+-        let Some(shared) = self.0.upgrade() else {
+-            return TrackerCommsStats::default();
+-        };
+-        TrackerCommsStats {
+-            uploaded_bytes: shared.uploaded.load(Ordering::Relaxed),
+-            downloaded_bytes: shared.downloaded.load(Ordering::Relaxed),
+-            total_bytes: shared.meta.total_len,
+-            torrent_state: TrackerCommsStatsState::Live,
+-        }
+-    }
+-}
+-
+ /// The trackers of `meta` to announce to: HTTP ones on the user's own network (a literal
+ /// non-public address or a `localhost` name) only if `allow_local`. Names are checked when
+ /// they are resolved (see [`tracker_client`]). UDP trackers are not checked here.
+-fn tracker_urls(meta: &Metainfo, allow_local: bool) -> HashSet<url::Url> {
++fn tracker_urls(meta: &Metainfo, allow_local: bool) -> Vec<url::Url> {
+     meta.trackers
+         .iter()
+         .filter(|u| {
+@@ -2043,7 +1923,7 @@ fn tracker_urls(meta: &Metainfo, allow_local: bool) -> HashSet<url::Url> {
+ fn tracker_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
+     let allow_local = cfg.allow_local_trackers;
+     let http = reqwest::Client::builder()
+-        .user_agent(concat!("TorrentPlayer/", env!("CARGO_PKG_VERSION")))
++        .user_agent(USER_AGENT)
+         .connect_timeout(Duration::from_secs(10))
+         .timeout(Duration::from_secs(30))
+         .redirect(crate::webseed::redirect_policy(allow_local));
+@@ -2062,7 +1942,7 @@ fn tracker_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
+ /// one, a resolver that drops non-public addresses), with checked redirects.
+ fn web_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
+     let mut web = reqwest::Client::builder()
+-        .user_agent(concat!("TorrentPlayer/", env!("CARGO_PKG_VERSION")))
++        .user_agent(USER_AGENT)
+         .connect_timeout(Duration::from_secs(10))
+         .read_timeout(crate::webseed::READ_TIMEOUT)
+         .redirect(crate::webseed::redirect_policy(cfg.allow_local_web_seeds));
+@@ -2076,19 +1956,6 @@ fn web_client(cfg: &SwarmConfig) -> Result<reqwest::Client, SwarmError> {
+     web.build().map_err(|e| SwarmError::WebSeeds(e.to_string()))
+ }
+ 
+-/// An Azureus-style peer id: `-TP0100-` followed by 12 random alphanumerics.
+-pub(crate) fn generate_peer_id() -> [u8; 20] {
+-    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+-    let mut id = *b"-TP0100-000000000000";
+-    let mut random = [0u8; 12];
+-    // Falling back to a fixed suffix only weakens peer-id uniqueness, not security.
+-    let _ = getrandom::fill(&mut random);
+-    for (slot, r) in id[8..].iter_mut().zip(random) {
+-        *slot = ALPHABET[usize::from(r) % ALPHABET.len()];
+-    }
+-    id
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/torrentplayer-swarm/src/udp_tracker.rs b/crates/torrentplayer-swarm/src/udp_tracker.rs
+index 588605f..c0d56e2 100644
+--- a/crates/torrentplayer-swarm/src/udp_tracker.rs
++++ b/crates/torrentplayer-swarm/src/udp_tracker.rs
+@@ -17,6 +17,8 @@ use tokio::net::UdpSocket;
+ use torrentplayer_net::{Network, is_public_ip};
+ use url::Url;
+ 
++use crate::announce::{AnnounceRequest, Announced, MAX_INTERVAL, MIN_INTERVAL};
++
+ /// BEP 15's protocol id, sent with every connect request.
+ const PROTOCOL_ID: u64 = 0x0417_2710_1980;
+ const ACTION_CONNECT: u32 = 0;
+@@ -32,38 +34,10 @@ const MAX_PEERS: usize = 200;
+ const BOOTSTRAP_PEERS: usize = 20;
+ /// Longest error message kept from a tracker.
+ const MAX_ERROR_CHARS: usize = 200;
+-/// Re-announce interval bounds, whatever the tracker asks for.
+-pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(60);
+-pub(crate) const MAX_INTERVAL: Duration = Duration::from_secs(30 * 60);
+-
+-/// What to announce.
+-#[derive(Debug, Clone, Copy)]
+-pub struct AnnounceRequest {
+-    /// The torrent's info hash.
+-    pub info_hash: [u8; 20],
+-    /// Our peer id.
+-    pub peer_id: [u8; 20],
+-    /// Bytes still missing.
+-    pub left: u64,
+-    /// The port announced: the listening port while incoming connections are accepted, otherwise
+-    /// a placeholder (trackers reject port 0), as for HTTP trackers (see
+-    /// [`SwarmConfig::announce_port`](crate::SwarmConfig::announce_port)).
+-    pub port: u16,
+-    /// Whether this is the first announce (`started`).
+-    pub started: bool,
+-}
+-
+-/// A tracker's answer.
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub struct Announced {
+-    /// Peers, public addresses only.
+-    pub peers: Vec<SocketAddr>,
+-    /// When to announce again, clamped to `MIN_INTERVAL..=MAX_INTERVAL`.
+-    pub interval: Duration,
+-}
+-
+ /// Announces to the UDP tracker at `url` (`udp://host:port/...`), through `network` if given.
+ ///
++/// `allow_local` also lets it reach a tracker on the user's own network: only for tests.
++///
+ /// # Errors
+ ///
+ /// Returns a short description if the URL is not a usable UDP tracker, the network refuses
+@@ -72,6 +46,7 @@ pub async fn announce(
+     network: Option<&Network>,
+     url: &Url,
+     request: &AnnounceRequest,
++    allow_local: bool,
+ ) -> Result<Announced, String> {
+     if url.scheme() != "udp" {
+         return Err("not a UDP tracker".into());
+@@ -84,21 +59,18 @@ pub async fn announce(
+             return Err("trackers are disabled in this mode".into());
+         }
+         if let Ok(ip) = host.parse::<IpAddr>() {
+-            if !is_public_ip(ip) {
++            if !allow_local && !is_public_ip(ip) {
+                 return Err("the tracker is on the local network".into());
+             }
+-        } else if host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+-            || host
+-                .trim_end_matches('.')
+-                .to_ascii_lowercase()
+-                .ends_with(".localhost")
+-        {
++        } else if !allow_local && is_localhost(host) {
+             return Err("the tracker is on the local network".into());
+         }
+         // Retain address-family preference and retries for ordinary scoped resolution.
+         // Only SOCKS5 remote DNS needs a domain-addressed relay request.
+         match network.resolve_host(host, port).await {
+-            Ok(addresses) => return announce_addresses(Some(network), addresses, request).await,
++            Ok(addresses) => {
++                return announce_addresses(Some(network), addresses, request, allow_local).await;
++            }
+             Err(torrentplayer_net::NetError::Unsupported(_)) => {}
+             Err(error) => return Err(format!("cannot resolve the tracker: {error}")),
+         }
+@@ -118,18 +90,26 @@ pub async fn announce(
+             .map_err(|e| format!("cannot resolve the tracker: {e}"))?
+             .collect(),
+     };
+-    announce_addresses(None, addrs, request).await
++    announce_addresses(None, addrs, request, allow_local).await
++}
++
++fn is_localhost(host: &str) -> bool {
++    let host = host.trim_end_matches('.').to_ascii_lowercase();
++    host == "localhost" || host.ends_with(".localhost")
+ }
+ 
+ async fn announce_addresses(
+     network: Option<&Network>,
+     addrs: Vec<SocketAddr>,
+     request: &AnnounceRequest,
++    allow_local: bool,
+ ) -> Result<Announced, String> {
+     let mut last = String::from("the tracker has no public address");
+     // IPv4 first: most trackers and VPN tunnels have it.
+-    let mut candidates: Vec<SocketAddr> =
+-        addrs.into_iter().filter(|a| is_public_ip(a.ip())).collect();
++    let mut candidates: Vec<SocketAddr> = addrs
++        .into_iter()
++        .filter(|a| allow_local || is_public_ip(a.ip()))
++        .collect();
+     candidates.sort_by_key(SocketAddr::is_ipv6);
+     for target in candidates.into_iter().take(2) {
+         match announce_to(network, target, request).await {
+@@ -151,18 +131,12 @@ pub async fn announce_all(
+     deadline: Duration,
+ ) -> Vec<SocketAddr> {
+     const MAX_AT_ONCE: usize = 8;
+-    let request = AnnounceRequest {
+-        info_hash,
+-        peer_id: crate::torrent::generate_peer_id(),
+-        left: u64::MAX / 2,
+-        port: 6881,
+-        started: true,
+-    };
++    let request = AnnounceRequest::lookup(info_hash);
+     let announces = trackers
+         .iter()
+         .filter(|u| u.scheme() == "udp")
+         .take(MAX_AT_ONCE)
+-        .map(|url| announce(network, url, &request))
++        .map(|url| announce(network, url, &request, false))
+         .collect::<FuturesUnordered<_>>();
+     collect_peers(announces, deadline).await
+ }
+@@ -251,8 +225,7 @@ async fn announce_socket(
+     let connection_id = parse_connect(&reply, tid)?;
+ 
+     let tid = transaction_id()?;
+-    let key = transaction_id()?;
+-    let packet = announce_request(connection_id, tid, key, request);
++    let packet = announce_request(connection_id, tid, request);
+     let (reply, _) = exchange(
+         socket,
+         &torrentplayer_net::socks5::Target::Addr(peer),
+@@ -316,19 +289,19 @@ fn connect_request(tid: u32) -> [u8; 16] {
+     p
+ }
+ 
+-fn announce_request(connection_id: u64, tid: u32, key: u32, r: &AnnounceRequest) -> Vec<u8> {
++fn announce_request(connection_id: u64, tid: u32, r: &AnnounceRequest) -> Vec<u8> {
+     let mut p = Vec::with_capacity(98);
+     p.extend_from_slice(&connection_id.to_be_bytes());
+     p.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+     p.extend_from_slice(&tid.to_be_bytes());
+     p.extend_from_slice(&r.info_hash);
+     p.extend_from_slice(&r.peer_id);
+-    p.extend_from_slice(&0u64.to_be_bytes()); // downloaded
++    p.extend_from_slice(&r.downloaded.to_be_bytes());
+     p.extend_from_slice(&r.left.to_be_bytes());
+-    p.extend_from_slice(&0u64.to_be_bytes()); // uploaded
+-    p.extend_from_slice(&u32::from(r.started).wrapping_mul(2).to_be_bytes()); // 2 = started
++    p.extend_from_slice(&r.uploaded.to_be_bytes());
++    p.extend_from_slice(&(r.event as u32).to_be_bytes());
+     p.extend_from_slice(&0u32.to_be_bytes()); // IP: the sender's
+-    p.extend_from_slice(&key.to_be_bytes());
++    p.extend_from_slice(&r.key.to_be_bytes());
+     p.extend_from_slice(&(-1i32).to_be_bytes()); // as many peers as the tracker likes
+     p.extend_from_slice(&r.port.to_be_bytes());
+     p
+@@ -461,13 +434,12 @@ mod tests {
+         net.settled(Duration::from_secs(3)).await;
+         let url = Url::parse("udp://tracker.invalid:6969/announce").unwrap();
+         let request = AnnounceRequest {
+-            info_hash: [1; 20],
+             peer_id: [2; 20],
+             left: 1,
+             port: 6881,
+-            started: true,
++            ..AnnounceRequest::lookup([1; 20])
+         };
+-        let announced = announce(Some(&net), &url, &request).await.unwrap();
++        let announced = announce(Some(&net), &url, &request, false).await.unwrap();
+         assert_eq!(announced.peers, vec!["9.9.9.9:6881".parse().unwrap()]);
+         assert!(
+             matches!(&proxy.targets()[0], Target::Domain(host, 6969) if host == "tracker.invalid")
+@@ -480,7 +452,7 @@ mod tests {
+         }
+         net.apply(cfg).unwrap();
+         net.settled(Duration::from_secs(3)).await;
+-        assert!(announce(Some(&net), &url, &request).await.is_err());
++        assert!(announce(Some(&net), &url, &request, false).await.is_err());
+         assert_eq!(
+             proxy.targets().len(),
+             2,
+@@ -504,13 +476,12 @@ mod tests {
+     #[test]
+     fn announce_request_layout() {
+         let r = AnnounceRequest {
+-            info_hash: [1; 20],
+             peer_id: [2; 20],
+             left: 1000,
+             port: 6881,
+-            started: true,
++            ..AnnounceRequest::lookup([1; 20])
+         };
+-        let p = announce_request(5, 9, 3, &r);
++        let p = announce_request(5, 9, &r);
+         assert_eq!(p.len(), 98);
+         assert_eq!(u32_at(&p, 8), Some(ACTION_ANNOUNCE));
+         assert_eq!(&p[16..36], &[1; 20]);
+@@ -633,11 +604,10 @@ mod tests {
+                 .unwrap();
+         });
+         let request = AnnounceRequest {
+-            info_hash: [3; 20],
+             peer_id: [4; 20],
+             left: 1,
+             port: 6881,
+-            started: true,
++            ..AnnounceRequest::lookup([3; 20])
+         };
+         let announced = announce_to(None, addr, &request).await.unwrap();
+         assert_eq!(announced.peers, vec!["8.8.4.4:6882".parse().unwrap()]);
+@@ -648,19 +618,18 @@ mod tests {
+     #[tokio::test]
+     async fn refuses_trackers_on_the_local_network() {
+         let request = AnnounceRequest {
+-            info_hash: [0; 20],
+             peer_id: [0; 20],
+             left: 0,
+             port: 1,
+-            started: false,
++            ..AnnounceRequest::lookup([0; 20])
+         };
+         for url in ["udp://127.0.0.1:6969/announce", "udp://192.168.1.1:80"] {
+-            let err = announce(None, &Url::parse(url).unwrap(), &request)
++            let err = announce(None, &Url::parse(url).unwrap(), &request, false)
+                 .await
+                 .unwrap_err();
+             assert!(err.contains("public address"), "{url}: {err}");
+         }
+         let http = Url::parse("http://example.org/announce").unwrap();
+-        assert!(announce(None, &http, &request).await.is_err());
++        assert!(announce(None, &http, &request, false).await.is_err());
+     }
+ }
+diff --git a/crates/torrentplayer-swarm/src/wire.rs b/crates/torrentplayer-swarm/src/wire.rs
+index 8608553..2395a65 100644
+--- a/crates/torrentplayer-swarm/src/wire.rs
++++ b/crates/torrentplayer-swarm/src/wire.rs
+@@ -19,7 +19,7 @@ const EXTENSION_BIT: u8 = 0x10;
+ /// peer-exchange messages to TorrentPlayer with this id.
+ pub(crate) const UT_PEX_ID: u8 = 1;
+ /// TorrentPlayer's extended handshake: it accepts `ut_pex` (and sends no extended messages itself).
+-const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v13:TorrentPlayere";
++const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v17:kob-torrent 0.1.0e";
+ 
+ /// Largest frame accepted besides a bitfield: a 16 KiB block plus headers, with headroom for
+ /// peers that send larger extension messages.
+diff --git a/crates/torrentplayer-swarm/tests/incoming.rs b/crates/torrentplayer-swarm/tests/incoming.rs
+index 81bf443..2b71ddf 100644
+--- a/crates/torrentplayer-swarm/tests/incoming.rs
++++ b/crates/torrentplayer-swarm/tests/incoming.rs
+@@ -596,6 +596,82 @@ async fn wait_for_announces(announces: &Mutex<Vec<String>>, at_least: usize, wha
+     .unwrap_or_else(|_| panic!("timed out: {what}"));
+ }
+ 
++/// Waits for an announce of `event` after the first `skip` ones and returns its request line.
++async fn wait_for_event(announces: &Mutex<Vec<String>>, skip: usize, event: &str) -> String {
++    let wanted = format!("event={event}");
++    tokio::time::timeout(Duration::from_secs(5), async {
++        loop {
++            let seen = announces.lock().unwrap().clone();
++            if let Some(line) = seen.into_iter().skip(skip).find(|l| l.contains(&wanted)) {
++                return line;
++            }
++            tokio::time::sleep(Duration::from_millis(25)).await;
++        }
++    })
++    .await
++    .unwrap_or_else(|_| panic!("no {event}: {:?}", announces.lock().unwrap()))
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn trackers_hear_when_a_download_completes_and_when_it_leaves() {
++    let (tracker, announces) = http_tracker().await;
++    let (bytes, data, _seed_dir) = torrent(vec![format!(
++        "http://127.0.0.1:{}/announce",
++        tracker.port()
++    )])
++    .await;
++    let meta = Metainfo::from_bytes(&bytes).unwrap();
++    let net = Network::start(NetworkConfig::default(), fast_options())
++        .await
++        .unwrap();
++    let port = free_port();
++    net.set_incoming(incoming(port));
++    let (first, dir) = swarm(&net, 40).await;
++    wait_for_incoming(&net, |s| matches!(s, IncomingStatus::Listening { .. })).await;
++    let torrent = first.add(meta.clone(), Vec::new()).unwrap();
++    let started = wait_for_event(&announces, 0, "started").await;
++    assert!(started.contains(&format!("left={LEN}&")), "{started}");
++
++    torrent.select_file(0).unwrap();
++    let (stream, _) = connect_as_peer(port, meta.info_hash).await.unwrap();
++    let seeder = tokio::spawn(seed(stream, Arc::new(data)));
++    let completed = wait_for_event(&announces, 1, "completed").await;
++    assert!(completed.contains("left=0&"), "{completed}");
++    assert!(
++        completed.contains(&format!("downloaded={LEN}&")),
++        "{completed}"
++    );
++
++    // Shutting down waits for the goodbye.
++    first.shutdown_async().await;
++    assert!(
++        announces
++            .lock()
++            .unwrap()
++            .last()
++            .unwrap()
++            .contains("event=stopped")
++    );
++    let _ = seeder.await;
++
++    // The next session starts as a seeder, and completes nothing.
++    let seen = announces.lock().unwrap().len();
++    let mut cfg = SwarmConfig::new(dir.path().to_path_buf());
++    cfg.allow_local_trackers = true;
++    let second = Swarm::start(cfg).await.unwrap();
++    let torrent = second.add(meta, Vec::new()).unwrap();
++    let started = wait_for_event(&announces, seen, "started").await;
++    assert!(started.contains("left=0&"), "{started}");
++    torrent.stop();
++    wait_for_event(&announces, seen, "stopped").await;
++    assert!(
++        !announces.lock().unwrap()[seen..]
++            .iter()
++            .any(|l| l.contains("event=completed"))
++    );
++    net.shutdown();
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ async fn a_paused_torrent_stops_announcing_and_announces_again_on_resume() {
+     let (tracker, announces) = http_tracker_every(1).await;
+-- 
+2.56.1
+

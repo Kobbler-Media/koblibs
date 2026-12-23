@@ -14,7 +14,7 @@ fi
 rm -rf "$here/vendor"
 mkdir -p "$here/vendor"
 for crate in crates/torrentplayer-swarm crates/torrentplayer-net \
-  vendor/librqbit-dht vendor/librqbit-tracker-comms vendor/tokio-wireguard; do
+  vendor/librqbit-dht vendor/tokio-wireguard; do
   git -C "$work/up" archive HEAD "$crate" | tar -x -C "$work" --transform "s,^$(dirname "$crate"),out,"
 done
 rm -f "$work"/out/*/Cargo.lock
