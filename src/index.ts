@@ -68,6 +68,7 @@ export { default as SettingsSearch } from './settings/SettingsSearch.svelte';
 export { advanced } from './settings/advanced.svelte';
 export { flash } from './settings/flash';
 export {
+	inUse,
 	isShown,
 	type FieldDef,
 	type FieldKind,

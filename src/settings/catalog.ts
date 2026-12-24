@@ -1,3 +1,6 @@
+/** Parts of the app an entry is about: it shows when any of them is on, or always without this. */
+export type Needs = string[];
+
 export type FieldKind = 'text' | 'secret' | 'number' | 'toggle' | 'select' | 'list';
 
 export interface FieldDef<K extends string = string> {
@@ -23,6 +26,7 @@ export interface FieldDef<K extends string = string> {
 	/** Hidden unless another field in the section holds this value. */
 	show_if?: { key: K; is: unknown };
 	aliases?: string[];
+	needs?: Needs;
 }
 
 export interface SectionDef<K extends string = string> {
@@ -32,6 +36,7 @@ export interface SectionDef<K extends string = string> {
 	aliases?: string[];
 	/** The whole section only shows in the Advanced view. */
 	advanced?: boolean;
+	needs?: Needs;
 	fields?: FieldDef<K>[];
 }
 
@@ -42,7 +47,26 @@ export interface GroupDef<K extends string = string> {
 	path: string;
 	admin_only: boolean;
 	aliases?: string[];
+	needs?: Needs;
 	sections: SectionDef<K>[];
+}
+
+/** The groups left when only `on` parts of the app are in use; one with no sections left goes too. */
+export function inUse<K extends string>(
+	groups: GroupDef<K>[],
+	on: ReadonlySet<string>
+): GroupDef<K>[] {
+	const kept = (entry: { needs?: Needs }) =>
+		!entry.needs || entry.needs.some((part) => on.has(part));
+	return groups
+		.filter(kept)
+		.map((g) => ({
+			...g,
+			sections: g.sections
+				.filter(kept)
+				.map((s) => (s.fields ? { ...s, fields: s.fields.filter(kept) } : s))
+		}))
+		.filter((g) => g.sections.length > 0);
 }
 
 export function isShown(f: FieldDef, values: Record<string, unknown>): boolean {
