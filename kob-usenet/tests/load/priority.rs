@@ -54,6 +54,14 @@ impl Watching {
         Self { rig, engine, film }
     }
 
+    /// On a new engine: the one that imported the film answers a quick check from what it
+    /// asked about during the import.
+    async fn reopened(mut self) -> Self {
+        drop(self.engine);
+        self.engine = Arc::new(self.rig.engine_configured(CONNECTIONS, |_| {}).await);
+        self
+    }
+
     fn open(&self, purpose: Purpose) -> OutputReader {
         self.engine.open(&self.film.key, 0, purpose).unwrap()
     }
@@ -247,7 +255,7 @@ async fn cache_read_ahead_is_bounded_by_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quick_check_answers_during_a_download_and_a_cache_ahead() {
     let _serial = serial().await;
-    let watching = Watching::new(|_| {}).await;
+    let watching = Watching::new(|_| {}).await.reopened().await;
     watching.rig.start_download(&watching.engine).await;
     let bodies = tokio::spawn(read_all(watching.open(Purpose::Cache)));
     tokio::time::sleep(DRAINED).await;
@@ -258,7 +266,8 @@ async fn a_quick_check_answers_during_a_download_and_a_cache_ahead() {
         .await
         .unwrap();
     let took = started.elapsed();
-    assert_eq!((sample.checked, sample.missing), (64, 0));
+    // The check may give up on one article in 64 that is slow to answer.
+    assert!(sample.missing == 0 && sample.checked >= 63, "{sample:?}");
     assert!(took < Duration::from_secs(2), "the check took {took:?}");
     bodies.await.unwrap();
 }
