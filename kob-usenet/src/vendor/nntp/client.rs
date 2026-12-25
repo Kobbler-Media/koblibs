@@ -323,7 +323,7 @@ impl Entry {
             cost: if limits.is_empty() {
                 load as u64
             } else {
-                pace::cost(self.stats.pace.expected(), load)
+                pace::cost(self.stats.pace.remembered(), load)
             },
             fallback_load,
         }

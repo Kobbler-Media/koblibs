@@ -1,22 +1,22 @@
-From 9fa630b04e64fe312da67405775a50b8040198ec Mon Sep 17 00:00:00 2001
+From 9a4435dacb328d7344238a75369973ab67dca007 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 20:36:21 +1100
 Subject: [PATCH] Providers on a level share its work by response time, and a
  stuck article is asked of a quick peer
 
 ---
- crates/nntp/src/client.rs | 138 +++++++++++++++++++++++-
+ crates/nntp/src/client.rs | 138 ++++++++++++++++++++-
  crates/nntp/src/lib.rs    |   1 +
- crates/nntp/src/pace.rs   | 219 ++++++++++++++++++++++++++++++++++++++
- crates/nntp/src/pool.rs   |  40 +++++++
+ crates/nntp/src/pace.rs   | 248 ++++++++++++++++++++++++++++++++++++++
+ crates/nntp/src/pool.rs   |  40 ++++++
  crates/nntp/src/stats.rs  |   2 +
- crates/nntp/tests/pace.rs | 153 ++++++++++++++++++++++++++
- 6 files changed, 548 insertions(+), 5 deletions(-)
+ crates/nntp/tests/pace.rs | 153 +++++++++++++++++++++++
+ 6 files changed, 577 insertions(+), 5 deletions(-)
  create mode 100644 crates/nntp/src/pace.rs
  create mode 100644 crates/nntp/tests/pace.rs
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 9e366b05..36ba7f87 100644
+index 9e366b05..c18628d3 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -1,4 +1,5 @@
@@ -126,7 +126,7 @@ index 9e366b05..36ba7f87 100644
 +            cost: if limits.is_empty() {
 +                load as u64
 +            } else {
-+                pace::cost(self.stats.pace.expected(), load)
++                pace::cost(self.stats.pace.remembered(), load)
 +            },
              fallback_load,
          }
@@ -376,10 +376,10 @@ index f074e91f..fe47b942 100644
  mod resolve;
 diff --git a/crates/nntp/src/pace.rs b/crates/nntp/src/pace.rs
 new file mode 100644
-index 00000000..e6fb5fdd
+index 00000000..f9e56d1c
 --- /dev/null
 +++ b/crates/nntp/src/pace.rs
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,248 @@
 +//! How quickly each provider answers right now, so providers on one level share the work
 +//! by speed and a stalled one stops getting it long before its requests time out.
 +
@@ -396,6 +396,9 @@ index 00000000..e6fb5fdd
 +const WEIGHT: f64 = 0.15;
 +/// An estimate nobody refreshes halves this often, so a slow provider is tried again.
 +const HALF_LIFE: f64 = 15.0;
++/// Half-life for ranking: a job starting after a quiet spell goes to whoever was quick last,
++/// and the others are tried again with the work that one has no room for.
++const MEMORY: f64 = 300.0;
 +/// A provider is sluggish past both this and [`RATIO`] times the best on its level.
 +const SLUGGISH: f64 = 1.0;
 +const RATIO: f64 = 4.0;
@@ -462,6 +465,11 @@ index 00000000..e6fb5fdd
 +        self.lock().expected(self.now())
 +    }
 +
++    /// Like [`expected`](Self::expected), but slow to forget; for ranking.
++    pub(crate) fn remembered(&self) -> f64 {
++        self.lock().remembered(self.now())
++    }
++
 +    pub(crate) fn is_sluggish(&self, limit: f64) -> bool {
 +        self.lock().is_sluggish(limit, self.now())
 +    }
@@ -493,20 +501,32 @@ index 00000000..e6fb5fdd
 +}
 +
 +impl State {
-+    fn faded(&self, now: f64) -> f64 {
++    fn faded(&self, now: f64, half_life: f64) -> f64 {
 +        self.sampled.map_or(0.0, |at| {
-+            self.estimate * 0.5_f64.powf((now - at).max(0.0) / HALF_LIFE)
++            self.estimate * 0.5_f64.powf((now - at).max(0.0) / half_life)
 +        })
 +    }
 +
++    /// Mean age of the requests still waiting.
 +    #[allow(clippy::cast_precision_loss)] // Requests in flight, far below 2^52.
-+    fn expected(&self, now: f64) -> f64 {
-+        let age = if self.waiting == 0 {
++    fn age(&self, now: f64) -> f64 {
++        if self.waiting == 0 {
 +            0.0
 +        } else {
 +            now - self.started / self.waiting as f64
-+        };
-+        self.faded(now).max(age).clamp(FLOOR, CEILING)
++        }
++    }
++
++    fn expected(&self, now: f64) -> f64 {
++        self.faded(now, HALF_LIFE)
++            .max(self.age(now))
++            .clamp(FLOOR, CEILING)
++    }
++
++    fn remembered(&self, now: f64) -> f64 {
++        self.faded(now, MEMORY)
++            .max(self.age(now))
++            .clamp(FLOOR, CEILING)
 +    }
 +
 +    fn is_sluggish(&self, limit: f64, now: f64) -> bool {
@@ -514,7 +534,7 @@ index 00000000..e6fb5fdd
 +    }
 +
 +    fn sample(&mut self, end: End, took: f64, now: f64) {
-+        let current = self.faded(now);
++        let current = self.faded(now, HALF_LIFE);
 +        let took = match end {
 +            End::Served => took,
 +            End::Fruitless => took.max(2.0 * current.max(FLOOR)),
@@ -582,6 +602,15 @@ index 00000000..e6fb5fdd
 +        assert!(state.is_sluggish(1.0, later));
 +        state.sample(End::Served, 0.2, later);
 +        assert!(!state.is_sluggish(1.0, later));
++    }
++
++    #[test]
++    fn after_a_quiet_minute_the_slow_provider_is_still_asked_second() {
++        let slow = sampled(&[(End::Served, 8.0)]);
++        let quick = sampled(&[(End::Served, 0.3)]);
++        assert!(!slow.is_sluggish(1.0, 60.0));
++        assert!(slow.remembered(60.0) > quick.remembered(60.0));
++        assert!((slow.remembered(7200.0) - quick.remembered(7200.0)).abs() < 1e-9);
 +    }
 +
 +    #[test]

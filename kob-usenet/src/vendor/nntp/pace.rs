@@ -14,6 +14,9 @@ const CEILING: f64 = 30.0;
 const WEIGHT: f64 = 0.15;
 /// An estimate nobody refreshes halves this often, so a slow provider is tried again.
 const HALF_LIFE: f64 = 15.0;
+/// Half-life for ranking: a job starting after a quiet spell goes to whoever was quick last,
+/// and the others are tried again with the work that one has no room for.
+const MEMORY: f64 = 300.0;
 /// A provider is sluggish past both this and [`RATIO`] times the best on its level.
 const SLUGGISH: f64 = 1.0;
 const RATIO: f64 = 4.0;
@@ -80,6 +83,11 @@ impl Pace {
         self.lock().expected(self.now())
     }
 
+    /// Like [`expected`](Self::expected), but slow to forget; for ranking.
+    pub(crate) fn remembered(&self) -> f64 {
+        self.lock().remembered(self.now())
+    }
+
     pub(crate) fn is_sluggish(&self, limit: f64) -> bool {
         self.lock().is_sluggish(limit, self.now())
     }
@@ -111,20 +119,32 @@ pub(crate) fn cost(expected: f64, busy_permille: usize) -> u64 {
 }
 
 impl State {
-    fn faded(&self, now: f64) -> f64 {
+    fn faded(&self, now: f64, half_life: f64) -> f64 {
         self.sampled.map_or(0.0, |at| {
-            self.estimate * 0.5_f64.powf((now - at).max(0.0) / HALF_LIFE)
+            self.estimate * 0.5_f64.powf((now - at).max(0.0) / half_life)
         })
     }
 
+    /// Mean age of the requests still waiting.
     #[allow(clippy::cast_precision_loss)] // Requests in flight, far below 2^52.
-    fn expected(&self, now: f64) -> f64 {
-        let age = if self.waiting == 0 {
+    fn age(&self, now: f64) -> f64 {
+        if self.waiting == 0 {
             0.0
         } else {
             now - self.started / self.waiting as f64
-        };
-        self.faded(now).max(age).clamp(FLOOR, CEILING)
+        }
+    }
+
+    fn expected(&self, now: f64) -> f64 {
+        self.faded(now, HALF_LIFE)
+            .max(self.age(now))
+            .clamp(FLOOR, CEILING)
+    }
+
+    fn remembered(&self, now: f64) -> f64 {
+        self.faded(now, MEMORY)
+            .max(self.age(now))
+            .clamp(FLOOR, CEILING)
     }
 
     fn is_sluggish(&self, limit: f64, now: f64) -> bool {
@@ -132,7 +152,7 @@ impl State {
     }
 
     fn sample(&mut self, end: End, took: f64, now: f64) {
-        let current = self.faded(now);
+        let current = self.faded(now, HALF_LIFE);
         let took = match end {
             End::Served => took,
             End::Fruitless => took.max(2.0 * current.max(FLOOR)),
@@ -200,6 +220,15 @@ mod tests {
         assert!(state.is_sluggish(1.0, later));
         state.sample(End::Served, 0.2, later);
         assert!(!state.is_sluggish(1.0, later));
+    }
+
+    #[test]
+    fn after_a_quiet_minute_the_slow_provider_is_still_asked_second() {
+        let slow = sampled(&[(End::Served, 8.0)]);
+        let quick = sampled(&[(End::Served, 0.3)]);
+        assert!(!slow.is_sluggish(1.0, 60.0));
+        assert!(slow.remembered(60.0) > quick.remembered(60.0));
+        assert!((slow.remembered(7200.0) - quick.remembered(7200.0)).abs() < 1e-9);
     }
 
     #[test]
