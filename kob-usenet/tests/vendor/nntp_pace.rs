@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use kob_usenet::vendor::nntp::{
     Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload,
 };
-use kob_usenet::vendor::testkit::{Corpus, LoopbackServer};
+use kob_usenet::vendor::testkit::{Corpus, LoopbackServer, Refusal};
 use tokio::task::JoinSet;
 
 const SIZE: usize = 10_000;
@@ -152,4 +152,62 @@ async fn a_lone_slow_provider_is_asked_once() {
     let id = &corpus.articles[0].message_id;
     client.body(id, Workload::Queue, None).await.unwrap();
     assert_eq!(slow.body_commands(), 1);
+}
+
+#[tokio::test]
+async fn an_availability_check_stuck_on_a_silent_provider_is_asked_of_a_quick_one() {
+    for workload in [Workload::Queue, Workload::Health] {
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        let id = &corpus.articles[0].message_id;
+        let silent = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let (_arrived, _release) = silent.hold_stat(id);
+        let quick = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let client =
+            Client::new([provider(&silent, "silent"), provider(&quick, "quick")]).with_pace();
+        let started = Instant::now();
+        client.stat(id, workload, None).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "{workload:?}: {took:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_waiting_for_a_login_that_never_ends_is_asked_of_a_quick_one() {
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let id = &corpus.articles[0].message_id;
+    let hung =
+        LoopbackServer::start_hanging(corpus.articles.clone(), 0, usize::MAX, Duration::ZERO)
+            .await
+            .unwrap();
+    let quick = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let client = Client::new([provider(&hung, "hung"), provider(&quick, "quick")]).with_pace();
+    let started = Instant::now();
+    client.body(id, Workload::Queue, None).await.unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[tokio::test]
+async fn an_article_only_a_full_account_may_hold_waits_for_a_free_connection() {
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let id = &corpus.articles[0].message_id;
+    let empty = LoopbackServer::start(Vec::new()).await.unwrap();
+    let full = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    full.limit_slots(0, Refusal::default());
+    let client = Client::new([provider(&empty, "empty"), provider(&full, "full")])
+        .with_strict_levels()
+        .with_pace();
+    let (body, ()) = tokio::join!(client.body(id, Workload::Queue, None), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        full.limit_slots(CONNECTIONS, Refusal::default());
+    });
+    assert_eq!(body.unwrap().data, corpus.data);
 }

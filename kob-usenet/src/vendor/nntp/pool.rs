@@ -17,7 +17,7 @@ use crate::vendor::nntp::connection::{ConnectionStats, Link, Phase, Timing, vali
 use crate::vendor::nntp::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::vendor::nntp::framing::write_command;
 use crate::vendor::nntp::io_runtime::{IoRuntime, ShardContext, ShardLease};
-use crate::vendor::nntp::pace::{End, Waiting as InFlight};
+use crate::vendor::nntp::pace::{End, Place, Waiting as InFlight};
 use crate::vendor::nntp::sim::Instant;
 use crate::vendor::nntp::stall::{
     PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome,
@@ -862,6 +862,10 @@ pub(crate) struct Tag {
     pub(crate) ramping: bool,
     /// Charged for every transfer of this request, retries included.
     pub(crate) run: Option<Arc<RunBudget>>,
+    /// Kept up to date for whoever watches the request get stuck.
+    pub(crate) place: Option<Arc<Place>>,
+    /// Asked last on its level: the provider another attempt is stuck on.
+    pub(crate) shunned: Option<u16>,
 }
 
 impl Tag {
@@ -881,11 +885,12 @@ impl Tag {
         demand: None,
         ramping: false,
         run: None,
+        place: None,
+        shunned: None,
     };
 
-    fn in_flight(&self, command: Command) -> Option<InFlight> {
-        let stats = self.stats.as_ref().filter(|_| command == Command::Body)?;
-        Some(stats.pace.begin())
+    fn in_flight(&self) -> Option<InFlight> {
+        self.stats.as_ref().map(|stats| stats.pace.begin())
     }
 
     fn step(&self, step: Step) {
@@ -1187,6 +1192,8 @@ impl Request {
         self.recorded = true;
         if let Some(pace) = self.pace.take() {
             pace.end(match outcome {
+                // A quick check says little about how quickly bodies come.
+                _ if self.command == Command::Stat => End::Left,
                 Outcome::Retrieved => End::Served,
                 Outcome::Cancelled => End::Left,
                 _ => End::Fruitless,
@@ -2161,7 +2168,7 @@ impl Pool {
             command: Command::Body,
             message_id: message_id.to_owned(),
             reply: Some(tx),
-            pace: tag.in_flight(Command::Body),
+            pace: tag.in_flight(),
             tag,
             started: Instant::now(),
             recorded: false,
@@ -2581,6 +2588,9 @@ impl Pool {
             );
             drop(waiting);
             tag.step(Step::Permitted { provider });
+            if let Some(place) = &tag.place {
+                place.connecting();
+            }
             let stream_busy = stream.then(|| Load::acquire(&self.stream_busy));
             let bg_peer_ready = guard.and_then(|g| g.bg_peer_ready);
             let held_shared = shared_download
@@ -2606,6 +2616,9 @@ impl Pool {
             };
             drop(fresh_guard);
             budget.finish_attempt();
+            if let Some(place) = &tag.place {
+                place.connected();
+            }
             tag.step(Step::Connected {
                 provider,
                 ahead: u16::try_from(ahead).unwrap_or(u16::MAX),
@@ -2631,7 +2644,7 @@ impl Pool {
                 },
                 started: Instant::now(),
                 recorded: false,
-                pace: tag.in_flight(command),
+                pace: tag.in_flight(),
                 ticket: Some(ticket),
                 diag: None,
             };

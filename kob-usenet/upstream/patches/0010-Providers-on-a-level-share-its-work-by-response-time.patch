@@ -1,22 +1,22 @@
-From 9a4435dacb328d7344238a75369973ab67dca007 Mon Sep 17 00:00:00 2001
+From fe8c918d4191bafa91b28959d3180d3a1441270f Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 20:36:21 +1100
 Subject: [PATCH] Providers on a level share its work by response time, and a
  stuck article is asked of a quick peer
 
 ---
- crates/nntp/src/client.rs | 138 ++++++++++++++++++++-
+ crates/nntp/src/client.rs | 171 ++++++++++++++++++++++-
  crates/nntp/src/lib.rs    |   1 +
- crates/nntp/src/pace.rs   | 248 ++++++++++++++++++++++++++++++++++++++
- crates/nntp/src/pool.rs   |  40 ++++++
+ crates/nntp/src/pace.rs   | 287 ++++++++++++++++++++++++++++++++++++++
+ crates/nntp/src/pool.rs   |  53 +++++++
  crates/nntp/src/stats.rs  |   2 +
- crates/nntp/tests/pace.rs | 153 +++++++++++++++++++++++
- 6 files changed, 577 insertions(+), 5 deletions(-)
+ crates/nntp/tests/pace.rs | 211 ++++++++++++++++++++++++++++
+ 6 files changed, 719 insertions(+), 6 deletions(-)
  create mode 100644 crates/nntp/src/pace.rs
  create mode 100644 crates/nntp/tests/pace.rs
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 9e366b05..c18628d3 100644
+index 9e366b05..2510ca38 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -1,4 +1,5 @@
@@ -25,26 +25,34 @@ index 9e366b05..c18628d3 100644
  use std::sync::atomic::{AtomicUsize, Ordering};
  use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
  use std::time::{Duration, Instant};
-@@ -12,6 +13,7 @@ use crate::connection::validate_message_id;
+@@ -12,12 +13,13 @@ use crate::connection::validate_message_id;
  use crate::downloads::{Demand, Downloads, Lane};
  use crate::io_runtime::{IoRuntime, IoRuntimeStats};
  use crate::missing::Missing;
-+use crate::pace::{self, Limits};
++use crate::pace::{self, Limits, Place};
  use crate::pool::{
      CachePolicy, Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool,
      ProviderSlots, Tag, join_all,
-@@ -45,6 +47,10 @@ pub enum RepairKey<'a> {
+ };
+ use crate::stall::StallGuard;
+-use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
++use crate::stats::{self, PauseKind, ProviderStats, Rescue, Stats, Workload};
+ use crate::{ArticleFuture, Error, Progress, RunBudget};
+ 
+ mod checks;
+@@ -45,6 +47,11 @@ pub enum RepairKey<'a> {
  
  /// Maximum times one request follows successive [`Client::retire`] swaps.
  const MAX_RETIRE_MOVES: usize = 16;
 +/// How often a request in flight checks whether its provider has stalled.
 +const RESCUE_RECHECK: Duration = Duration::from_millis(250);
-+/// No provider has a request yet; ids are `u16`.
-+const NO_HOLDER: usize = usize::MAX;
++/// How long background work waits for an account at its connection limit when it is the only
++/// one left that may hold the article: past the pool's first two pauses.
++const FULL_ACCOUNT_WAIT: Duration = Duration::from_secs(20);
  
  /// One provider's pool and its place in the cascade.
  pub struct Provider {
-@@ -86,6 +92,7 @@ pub struct Client {
+@@ -86,6 +93,7 @@ pub struct Client {
      providers: RwLock<Arc<[Entry]>>,
      checks: checks::Checks,
      strict_levels: bool,
@@ -52,7 +60,7 @@ index 9e366b05..c18628d3 100644
      /// Every provider ever configured; the index is its id.
      known: Mutex<Vec<Known>>,
      missing: Missing,
-@@ -204,15 +211,18 @@ enum CircuitRank {
+@@ -204,15 +212,18 @@ enum CircuitRank {
  }
  
  /// Lower first. Priority always wins, including when only a fallback has spare capacity.
@@ -72,15 +80,16 @@ index 9e366b05..c18628d3 100644
      fallback_load: usize,
  }
  
-@@ -224,6 +234,7 @@ struct PreferenceQuery<'a> {
+@@ -224,6 +235,8 @@ struct PreferenceQuery<'a> {
      avoid: Option<u32>,
      is_hedge: bool,
      ramping: bool,
 +    limits: &'a Limits,
++    shunned: Option<u16>,
  }
  
  impl Entry {
-@@ -236,6 +247,13 @@ impl Entry {
+@@ -236,6 +249,19 @@ impl Entry {
          !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
      }
  
@@ -91,18 +100,25 @@ index 9e366b05..c18628d3 100644
 +            .is_some_and(|&limit| self.stats.pace.is_sluggish(limit))
 +    }
 +
++    /// Paused because the account has no free connection.
++    fn is_full(&self) -> bool {
++        let pause = self.provider.pool.paused();
++        pause.is_some_and(|pause| pause.kind == PauseKind::Limit)
++    }
++
      fn preference(&self, query: &PreferenceQuery<'_>) -> Preference {
          let PreferenceQuery {
              workload,
-@@ -245,6 +263,7 @@ impl Entry {
+@@ -245,6 +271,8 @@ impl Entry {
              avoid,
              is_hedge,
              ramping,
 +            limits,
++            shunned,
          } = *query;
          let pool = &self.provider.pool;
          let stream = workload == Workload::Stream;
-@@ -261,7 +280,7 @@ impl Entry {
+@@ -261,7 +289,7 @@ impl Entry {
          let priority = self.provider.priority;
          // Background load on other sockets does not slow a stream read that has a
          // free permit and socket; fall back to total load only when saturated.
@@ -111,11 +127,11 @@ index 9e366b05..c18628d3 100644
              Workload::Stream => {
                  let saturated = !pool.stream_ready(lane, size, avoid, ramping);
                  let fallback = if saturated { pool.busy_permille() } else { 0 };
-@@ -294,13 +313,18 @@ impl Entry {
+@@ -294,13 +322,18 @@ impl Entry {
          Preference {
              priority,
              circuit,
-+            sluggish: !due && self.is_sluggish(limits),
++            sluggish: shunned == Some(self.id) || (!due && self.is_sluggish(limits)),
              hedge,
              demoted,
              // Ordinary requests put a due breaker, login or stall probe first so a serving
@@ -131,7 +147,7 @@ index 9e366b05..c18628d3 100644
              fallback_load,
          }
      }
-@@ -324,6 +348,7 @@ impl Client {
+@@ -324,6 +357,7 @@ impl Client {
              providers: RwLock::new(Arc::new([])),
              checks: checks::Checks::default(),
              strict_levels: false,
@@ -139,7 +155,7 @@ index 9e366b05..c18628d3 100644
              known: Mutex::default(),
              missing: Missing::default(),
              sink: Arc::default(),
-@@ -350,6 +375,30 @@ impl Client {
+@@ -350,6 +384,30 @@ impl Client {
          self
      }
  
@@ -170,7 +186,7 @@ index 9e366b05..c18628d3 100644
      /// Live utilization and sharding metrics for the dedicated NNTP I/O runtime, if enabled.
      #[must_use]
      pub fn io_runtime_stats(&self) -> Option<IoRuntimeStats> {
-@@ -834,6 +883,7 @@ impl Client {
+@@ -834,6 +892,7 @@ impl Client {
      fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
          let providers = self.snapshot();
          let head = hint.resolve(&providers);
@@ -178,30 +194,52 @@ index 9e366b05..c18628d3 100644
          providers
              .iter()
              .filter(|entry| {
-@@ -851,6 +901,7 @@ impl Client {
+@@ -851,6 +910,8 @@ impl Client {
                      avoid: hint.connection,
                      is_hedge: true,
                      ramping: false,
 +                    limits: &limits,
++                    shunned: None,
                  })
              })
              .min()
-@@ -1481,7 +1532,7 @@ impl Client {
+@@ -1480,8 +1541,9 @@ impl Client {
+         // snapshots up to MAX_RETIRE_MOVES times while providers keep changing.
          let mut providers = self.snapshot();
          let mut moves = 0;
++        let since = Instant::now();
          loop {
 -            let outcome = self.cascade(&providers, command, message_id, &base).await;
 +            let outcome = self.rescued(&providers, command, message_id, &base).await;
              if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
                  return outcome.result;
              }
-@@ -1519,6 +1570,58 @@ impl Client {
+@@ -1497,6 +1559,18 @@ impl Client {
+                     continue;
+                 }
+             }
++            // Its pause is short, and a caller told "unavailable" gives up for longer.
++            if self.by_pace
++                && base.workload != Workload::Stream
++                && matches!(outcome.result, Err(Error::Unavailable))
++                && since.elapsed() < FULL_ACCOUNT_WAIT
++                && providers.iter().any(Entry::eligible)
++                && providers.iter().any(Entry::is_full)
++            {
++                tokio::time::sleep(RESCUE_RECHECK).await;
++                providers = self.snapshot();
++                continue;
++            }
+             let result = match outcome.result {
+                 // If retirement migration ran out while a retired provider could still
+                 // hold an intact copy, report a transient error rather than a false miss
+@@ -1519,6 +1593,67 @@ impl Client {
          }
      }
  
-+    /// [`cascade`](Self::cascade), and a second one once the provider holding the first turns
-+    /// sluggish while a peer is quick; the first body wins. A reader's playback requests are
-+    /// left to its own hedges.
++    /// [`cascade`](Self::cascade), and a second one once the first is stuck on its provider
++    /// while a peer is quick; the first answer wins. A reader's playback requests are left
++    /// to its own hedges.
 +    async fn rescued(
 +        &self,
 +        providers: &Arc<[Entry]>,
@@ -209,22 +247,29 @@ index 9e366b05..c18628d3 100644
 +        message_id: &str,
 +        base: &Tag,
 +    ) -> CascadeOutcome {
-+        let holder = AtomicUsize::new(NO_HOLDER);
-+        let first = self.cascade(providers, command, message_id, base, &holder);
 +        let hedged = base.hedge.is_some() || base.demand.is_some() || base.progress.is_some();
-+        if !self.by_pace || command != Command::Body || hedged || base.run.is_some() {
-+            return first.await;
++        if !self.by_pace || hedged || base.run.is_some() {
++            return self.cascade(providers, command, message_id, base).await;
 +        }
-+        let mut first = pin!(first);
-+        loop {
-+            match tokio::time::timeout(RESCUE_RECHECK, &mut first).await {
-+                Ok(outcome) => return outcome,
-+                Err(_) if self.is_stuck(providers, holder.load(Ordering::Relaxed)) => break,
-+                Err(_) => {}
++        let place = Arc::new(Place::default());
++        let tag = Tag {
++            place: Some(Arc::clone(&place)),
++            ..base.clone()
++        };
++        let mut first = pin!(self.cascade(providers, command, message_id, &tag));
++        let stuck_on = loop {
++            if let Ok(outcome) = tokio::time::timeout(RESCUE_RECHECK, &mut first).await {
++                return outcome;
 +            }
-+        }
-+        let unheld = AtomicUsize::new(NO_HOLDER);
-+        let mut second = Box::pin(self.cascade(providers, command, message_id, base, &unheld));
++            if let Some(provider) = self.stuck_on(providers, &place) {
++                break provider;
++            }
++        };
++        let tag = Tag {
++            shunned: Some(stuck_on),
++            ..base.clone()
++        };
++        let mut second = Box::pin(self.cascade(providers, command, message_id, &tag));
 +        tokio::select! {
 +            outcome = &mut first => match outcome.result {
 +                Ok(_) => outcome,
@@ -237,32 +282,26 @@ index 9e366b05..c18628d3 100644
 +        }
 +    }
 +
-+    /// Whether the provider holding a request is sluggish and a quick peer could take it.
-+    fn is_stuck(&self, providers: &[Entry], holder: usize) -> bool {
-+        let Some(holder) = providers.iter().find(|e| usize::from(e.id) == holder) else {
-+            return false;
-+        };
++    /// The provider a request is stuck on, sluggish or not letting it connect, if a quick
++    /// peer could take it.
++    fn stuck_on(&self, providers: &[Entry], place: &Place) -> Option<u16> {
++        let id = place.provider()?;
++        let holder = providers.iter().find(|e| e.id == id)?;
 +        let limits = self.limits(providers);
-+        holder.is_sluggish(&limits)
-+            && providers.iter().any(|e| {
-+                e.provider.priority == holder.provider.priority
-+                    && e.eligible()
-+                    && !e.is_sluggish(&limits)
-+            })
++        let stuck = holder.is_sluggish(&limits) || place.is_waiting_to_connect();
++        let has_peer = providers.iter().any(|e| {
++            e.id != id
++                && e.provider.priority == holder.provider.priority
++                && e.eligible()
++                && !e.is_sluggish(&limits)
++        });
++        (stuck && has_peer).then_some(id)
 +    }
 +
      /// One pass of [`request`](Self::request) over `providers`; also reports the provider
      /// stats to blame if this error is returned to the caller, and whether any provider
      /// was skipped because its pool was retired.
-@@ -1529,6 +1632,7 @@ impl Client {
-         command: Command,
-         message_id: &str,
-         base: &Tag,
-+        holder: &AtomicUsize,
-     ) -> CascadeOutcome {
-         let workload = base.workload;
-         if providers.is_empty() {
-@@ -1550,6 +1654,7 @@ impl Client {
+@@ -1550,6 +1685,7 @@ impl Client {
          };
          let size = base.probe.as_ref().map(|probe| probe.size);
          let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
@@ -270,24 +309,24 @@ index 9e366b05..c18628d3 100644
          let query = PreferenceQuery {
              workload,
              lane,
-@@ -1558,6 +1663,7 @@ impl Client {
+@@ -1558,6 +1694,8 @@ impl Client {
              avoid: hint.connection,
              is_hedge,
              ramping,
 +            limits: &limits,
++            shunned: base.shunned,
          };
          let mut order: Vec<_> = providers.iter().collect();
          order.sort_by_cached_key(|entry| entry.preference(&query));
-@@ -1575,6 +1681,8 @@ impl Client {
+@@ -1575,6 +1713,7 @@ impl Client {
                  force,
                  track_stall,
                  is_hedge,
 +                limits: &limits,
-+                holder,
              };
              let mut start = 0;
              while start < order.len() {
-@@ -1693,6 +1801,7 @@ impl Client {
+@@ -1693,6 +1832,7 @@ impl Client {
          peers: &[&Entry],
          message_id: &str,
          missed: &[&str],
@@ -295,7 +334,7 @@ index 9e366b05..c18628d3 100644
          ready: Option<(Option<u32>, Option<u32>)>,
      ) -> bool {
          peers.iter().any(|other| {
-@@ -1706,6 +1815,7 @@ impl Client {
+@@ -1706,6 +1846,7 @@ impl Client {
                  && !other.provider.pool.blocked()
                  && other.breaker.may_attempt(false)
                  && other.stall.may_attempt(false)
@@ -303,7 +342,7 @@ index 9e366b05..c18628d3 100644
                  && ready.is_none_or(|(size, avoid)| {
                      other
                          .provider
-@@ -1760,12 +1870,13 @@ impl Client {
+@@ -1760,12 +1901,13 @@ impl Client {
          let has_peer = req.track_stall
              && !req.force
              && !entry.breaker.probe_due()
@@ -318,7 +357,7 @@ index 9e366b05..c18628d3 100644
                  Some((req.size, req.avoid)),
              )
          };
-@@ -1784,19 +1895,33 @@ impl Client {
+@@ -1784,19 +1926,35 @@ impl Client {
                      && !other.provider.pool.exhausted()
                      && !other.provider.pool.blocked()
                      && other.breaker.may_attempt(false)
@@ -348,17 +387,17 @@ index 9e366b05..c18628d3 100644
              peer_ready: has_peer.then_some(&peer_ready as &(dyn Fn() -> bool + Sync)),
              bg_peer_ready: check_bg_peer.then_some(&bg_peer_ready as crate::pool::BgPeerReady<'_>),
          };
-+        req.holder.store(entry.id.into(), Ordering::Relaxed);
++        if let Some(place) = &req.base.place {
++            place.moved_to(entry.id);
++        }
          let guarded = entry
              .provider
              .pool
-@@ -1937,6 +2062,9 @@ struct CascadeReq<'a> {
+@@ -1937,6 +2095,7 @@ struct CascadeReq<'a> {
      force: bool,
      track_stall: bool,
      is_hedge: bool,
 +    limits: &'a Limits,
-+    /// Set to the provider being asked.
-+    holder: &'a AtomicUsize,
  }
  
  #[derive(Default)]
@@ -376,15 +415,16 @@ index f074e91f..fe47b942 100644
  mod resolve;
 diff --git a/crates/nntp/src/pace.rs b/crates/nntp/src/pace.rs
 new file mode 100644
-index 00000000..f9e56d1c
+index 00000000..90b26f2d
 --- /dev/null
 +++ b/crates/nntp/src/pace.rs
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,287 @@
 +//! How quickly each provider answers right now, so providers on one level share the work
 +//! by speed and a stalled one stops getting it long before its requests time out.
 +
 +use std::collections::BTreeMap;
 +use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
 +
 +use crate::sim::Instant;
 +
@@ -404,6 +444,8 @@ index 00000000..f9e56d1c
 +const RATIO: f64 = 4.0;
 +/// Requests a provider last seen sluggish gets at a time until one of them is quick.
 +const PROBES: usize = 2;
++/// A cold login to a distant provider takes over a second.
++const CONNECT_PATIENCE: Duration = Duration::from_millis(2500);
 +
 +pub(crate) struct Pace {
 +    epoch: Instant,
@@ -425,11 +467,47 @@ index 00000000..f9e56d1c
 +    Served,
 +    /// Missing, damaged or failed: a round trip spent for nothing.
 +    Fruitless,
-+    /// The caller left; the request took at least this long.
++    /// The caller left, or it was only a check: counts when it took longer than expected.
 +    Left,
 +}
 +
-+/// One BODY in flight. Its age counts against the provider until it ends.
++/// Where a request is, for the caller that watches it get stuck.
++#[derive(Default)]
++pub(crate) struct Place(Mutex<Option<(u16, Option<Instant>)>>);
++
++impl Place {
++    pub(crate) fn moved_to(&self, provider: u16) {
++        *self.lock() = Some((provider, None));
++    }
++
++    pub(crate) fn connecting(&self) {
++        if let Some((_, since)) = &mut *self.lock() {
++            *since = Some(Instant::now());
++        }
++    }
++
++    pub(crate) fn connected(&self) {
++        if let Some((_, since)) = &mut *self.lock() {
++            *since = None;
++        }
++    }
++
++    pub(crate) fn provider(&self) -> Option<u16> {
++        self.lock().map(|(provider, _)| provider)
++    }
++
++    pub(crate) fn is_waiting_to_connect(&self) -> bool {
++        self.lock()
++            .and_then(|(_, since)| since)
++            .is_some_and(|since| since.elapsed() > CONNECT_PATIENCE)
++    }
++
++    fn lock(&self) -> MutexGuard<'_, Option<(u16, Option<Instant>)>> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++}
++
++/// One request in flight. Its age counts against the provider until it ends.
 +pub(crate) struct Waiting {
 +    pace: Arc<Pace>,
 +    started: f64,
@@ -629,14 +707,14 @@ index 00000000..f9e56d1c
 +    }
 +}
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 7f703f9f..f87ef84d 100644
+index 7f703f9f..d41c37e3 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
 @@ -17,6 +17,7 @@ use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_i
  use crate::downloads::{self, Demand, Downloads, Lane, Permit};
  use crate::framing::write_command;
  use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
-+use crate::pace::{End, Waiting as InFlight};
++use crate::pace::{End, Place, Waiting as InFlight};
  use crate::sim::Instant;
  use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
  use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
@@ -649,19 +727,33 @@ index 7f703f9f..f87ef84d 100644
  /// Playback waits at most this long (or half the endpoint timeout) for a new connection
  /// while another is live, then pipelines on that one.
  const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
-@@ -878,6 +881,11 @@ impl Tag {
+@@ -857,6 +860,10 @@ pub(crate) struct Tag {
+     pub(crate) ramping: bool,
+     /// Charged for every transfer of this request, retries included.
+     pub(crate) run: Option<Arc<RunBudget>>,
++    /// Kept up to date for whoever watches the request get stuck.
++    pub(crate) place: Option<Arc<Place>>,
++    /// Asked last on its level: the provider another attempt is stuck on.
++    pub(crate) shunned: Option<u16>,
+ }
+ 
+ impl Tag {
+@@ -876,8 +883,14 @@ impl Tag {
+         demand: None,
+         ramping: false,
          run: None,
++        place: None,
++        shunned: None,
      };
  
-+    fn in_flight(&self, command: Command) -> Option<InFlight> {
-+        let stats = self.stats.as_ref().filter(|_| command == Command::Body)?;
-+        Some(stats.pace.begin())
++    fn in_flight(&self) -> Option<InFlight> {
++        self.stats.as_ref().map(|stats| stats.pace.begin())
 +    }
 +
      fn step(&self, step: Step) {
          if let Some(probe) = &self.probe {
              probe.step(step);
-@@ -901,6 +909,8 @@ struct Request {
+@@ -901,6 +914,8 @@ struct Request {
      tag: Tag,
      started: Instant,
      recorded: bool,
@@ -670,7 +762,7 @@ index 7f703f9f..f87ef84d 100644
      /// Released before a diagnostic completion is sent, so its owner can refill at once.
      ticket: Option<Ticket>,
      /// A diagnostic request pinned to one worker; its completion goes to the lease.
-@@ -1036,6 +1046,7 @@ impl Request {
+@@ -1036,6 +1051,7 @@ impl Request {
              tag: Tag::UNTRACKED,
              started: Instant::now(),
              recorded: false,
@@ -678,12 +770,14 @@ index 7f703f9f..f87ef84d 100644
              ticket: None,
              diag: None,
          };
-@@ -1172,6 +1183,13 @@ impl Request {
+@@ -1172,6 +1188,15 @@ impl Request {
  
      fn record(&mut self, outcome: Outcome, bytes: u32, decode: Duration) {
          self.recorded = true;
 +        if let Some(pace) = self.pace.take() {
 +            pace.end(match outcome {
++                // A quick check says little about how quickly bodies come.
++                _ if self.command == Command::Stat => End::Left,
 +                Outcome::Retrieved => End::Served,
 +                Outcome::Cancelled => End::Left,
 +                _ => End::Fruitless,
@@ -692,7 +786,7 @@ index 7f703f9f..f87ef84d 100644
          if let Some(stats) = &self.tag.stats {
              stats.record(self.tag.workload, outcome, bytes, self.started.elapsed());
          }
-@@ -1201,6 +1219,7 @@ impl Drop for Request {
+@@ -1201,6 +1226,7 @@ impl Drop for Request {
              // Re-dispatched, so not a provider failure; the error that ended the
              // connection is counted on the request it hit.
              self.tag.stats = None;
@@ -700,7 +794,7 @@ index 7f703f9f..f87ef84d 100644
              self.record(Outcome::NotRetrieved(Reason::Network), 0, Duration::ZERO);
          }
      }
-@@ -1301,6 +1320,8 @@ pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>)
+@@ -1301,6 +1327,8 @@ pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>)
  
  #[derive(Clone, Copy)]
  pub(crate) struct FetchGuard<'a> {
@@ -709,15 +803,15 @@ index 7f703f9f..f87ef84d 100644
      pub(crate) breaker: &'a Arc<Breaker>,
      pub(crate) force: bool,
      /// Playback stall guard paired with `defer_if_demoted` (only set when an eligible
-@@ -2138,6 +2159,7 @@ impl Pool {
+@@ -2138,6 +2166,7 @@ impl Pool {
              command: Command::Body,
              message_id: message_id.to_owned(),
              reply: Some(tx),
-+            pace: tag.in_flight(Command::Body),
++            pace: tag.in_flight(),
              tag,
              started: Instant::now(),
              recorded: false,
-@@ -2420,6 +2442,7 @@ impl Pool {
+@@ -2420,6 +2449,7 @@ impl Pool {
                  .filter(|&(_, defer)| defer && not_probing)
                  .map(|(s, _)| s);
              let peer_ready = guard.and_then(|g| g.peer_ready).filter(|_| not_probing);
@@ -725,7 +819,7 @@ index 7f703f9f..f87ef84d 100644
              // A route change, circuit trip, or playback demotion wakes waiters parked in
              // admission so they move immediately onto healthy peers without holding permits.
              let waiting = Waiting::enter(tag.probe.as_ref(), provider);
-@@ -2439,6 +2462,12 @@ impl Pool {
+@@ -2439,6 +2469,12 @@ impl Pool {
                              None => std::future::pending().await,
                          }
                      } => Acquire::Deferred,
@@ -738,15 +832,35 @@ index 7f703f9f..f87ef84d 100644
                      permits = async {
                          let pool_permit = self
                              .admission
-@@ -2600,6 +2629,7 @@ impl Pool {
+@@ -2550,6 +2586,9 @@ impl Pool {
+             );
+             drop(waiting);
+             tag.step(Step::Permitted { provider });
++            if let Some(place) = &tag.place {
++                place.connecting();
++            }
+             let stream_busy = stream.then(|| Load::acquire(&self.stream_busy));
+             let bg_peer_ready = guard.and_then(|g| g.bg_peer_ready);
+             let held_shared = shared_download
+@@ -2575,6 +2614,9 @@ impl Pool {
+             };
+             drop(fresh_guard);
+             budget.finish_attempt();
++            if let Some(place) = &tag.place {
++                place.connected();
++            }
+             tag.step(Step::Connected {
+                 provider,
+                 ahead: u16::try_from(ahead).unwrap_or(u16::MAX),
+@@ -2600,6 +2642,7 @@ impl Pool {
                  },
                  started: Instant::now(),
                  recorded: false,
-+                pace: tag.in_flight(command),
++                pace: tag.in_flight(),
                  ticket: Some(ticket),
                  diag: None,
              };
-@@ -3923,6 +3953,7 @@ impl Pool {
+@@ -3923,6 +3966,7 @@ impl Pool {
              },
              started: Instant::now(),
              recorded: false,
@@ -754,7 +868,7 @@ index 7f703f9f..f87ef84d 100644
              ticket: Some(ticket),
              diag: Some(Box::new(diag)),
          };
-@@ -4969,6 +5000,15 @@ async fn wait_until_skipped(breaker: &Breaker) {
+@@ -4969,6 +5013,15 @@ async fn wait_until_skipped(breaker: &Breaker) {
      }
  }
  
@@ -792,10 +906,10 @@ index 3667fa3c..8bee593b 100644
  impl Stats {
 diff --git a/crates/nntp/tests/pace.rs b/crates/nntp/tests/pace.rs
 new file mode 100644
-index 00000000..d076ec63
+index 00000000..f5e55826
 --- /dev/null
 +++ b/crates/nntp/tests/pace.rs
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,211 @@
 +#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 +
 +//! Providers on one level share the work by how fast they answer.
@@ -804,7 +918,7 @@ index 00000000..d076ec63
 +use std::time::{Duration, Instant};
 +
 +use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload};
-+use infinidysk_testkit::{Corpus, LoopbackServer};
++use infinidysk_testkit::{Corpus, LoopbackServer, Refusal};
 +use tokio::task::JoinSet;
 +
 +const SIZE: usize = 10_000;
@@ -948,6 +1062,64 @@ index 00000000..d076ec63
 +    let id = &corpus.articles[0].message_id;
 +    client.body(id, Workload::Queue, None).await.unwrap();
 +    assert_eq!(slow.body_commands(), 1);
++}
++
++#[tokio::test]
++async fn an_availability_check_stuck_on_a_silent_provider_is_asked_of_a_quick_one() {
++    for workload in [Workload::Queue, Workload::Health] {
++        let corpus = Corpus::generate(1025, 1, SIZE);
++        let id = &corpus.articles[0].message_id;
++        let silent = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        let (_arrived, _release) = silent.hold_stat(id);
++        let quick = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        let client =
++            Client::new([provider(&silent, "silent"), provider(&quick, "quick")]).with_pace();
++        let started = Instant::now();
++        client.stat(id, workload, None).await.unwrap();
++        let took = started.elapsed();
++        assert!(took < Duration::from_secs(3), "{workload:?}: {took:?}");
++    }
++}
++
++#[tokio::test]
++async fn a_request_waiting_for_a_login_that_never_ends_is_asked_of_a_quick_one() {
++    let corpus = Corpus::generate(1025, 1, SIZE);
++    let id = &corpus.articles[0].message_id;
++    let hung =
++        LoopbackServer::start_hanging(corpus.articles.clone(), 0, usize::MAX, Duration::ZERO)
++            .await
++            .unwrap();
++    let quick = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    let client = Client::new([provider(&hung, "hung"), provider(&quick, "quick")]).with_pace();
++    let started = Instant::now();
++    client.body(id, Workload::Queue, None).await.unwrap();
++    let took = started.elapsed();
++    assert!(took < Duration::from_secs(5), "{took:?}");
++}
++
++#[tokio::test]
++async fn an_article_only_a_full_account_may_hold_waits_for_a_free_connection() {
++    let corpus = Corpus::generate(1025, 1, SIZE);
++    let id = &corpus.articles[0].message_id;
++    let empty = LoopbackServer::start(Vec::new()).await.unwrap();
++    let full = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    full.limit_slots(0, Refusal::default());
++    let client = Client::new([provider(&empty, "empty"), provider(&full, "full")])
++        .with_strict_levels()
++        .with_pace();
++    let (body, ()) = tokio::join!(client.body(id, Workload::Queue, None), async {
++        tokio::time::sleep(Duration::from_secs(2)).await;
++        full.limit_slots(CONNECTIONS, Refusal::default());
++    });
++    assert_eq!(body.unwrap().data, corpus.data);
 +}
 -- 
 2.56.1

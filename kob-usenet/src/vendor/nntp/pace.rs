@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::vendor::nntp::sim::Instant;
 
@@ -22,6 +23,8 @@ const SLUGGISH: f64 = 1.0;
 const RATIO: f64 = 4.0;
 /// Requests a provider last seen sluggish gets at a time until one of them is quick.
 const PROBES: usize = 2;
+/// A cold login to a distant provider takes over a second.
+const CONNECT_PATIENCE: Duration = Duration::from_millis(2500);
 
 pub(crate) struct Pace {
     epoch: Instant,
@@ -43,11 +46,47 @@ pub(crate) enum End {
     Served,
     /// Missing, damaged or failed: a round trip spent for nothing.
     Fruitless,
-    /// The caller left; the request took at least this long.
+    /// The caller left, or it was only a check: counts when it took longer than expected.
     Left,
 }
 
-/// One BODY in flight. Its age counts against the provider until it ends.
+/// Where a request is, for the caller that watches it get stuck.
+#[derive(Default)]
+pub(crate) struct Place(Mutex<Option<(u16, Option<Instant>)>>);
+
+impl Place {
+    pub(crate) fn moved_to(&self, provider: u16) {
+        *self.lock() = Some((provider, None));
+    }
+
+    pub(crate) fn connecting(&self) {
+        if let Some((_, since)) = &mut *self.lock() {
+            *since = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn connected(&self) {
+        if let Some((_, since)) = &mut *self.lock() {
+            *since = None;
+        }
+    }
+
+    pub(crate) fn provider(&self) -> Option<u16> {
+        self.lock().map(|(provider, _)| provider)
+    }
+
+    pub(crate) fn is_waiting_to_connect(&self) -> bool {
+        self.lock()
+            .and_then(|(_, since)| since)
+            .is_some_and(|since| since.elapsed() > CONNECT_PATIENCE)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<(u16, Option<Instant>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One request in flight. Its age counts against the provider until it ends.
 pub(crate) struct Waiting {
     pace: Arc<Pace>,
     started: f64,
