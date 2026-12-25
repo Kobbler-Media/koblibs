@@ -57,6 +57,13 @@ torrentplayer-net's `a_flood_of_incoming_datagrams_does_not_stall_the_tunnels_ti
 floods the client's port for 4 seconds and requires its 1-second keepalives to continue; none
 were sent before.
 
+Sockets changing hands (`src/interface/sockets.rs` and `src/tcp.rs`, marked "Added/Modified for
+kobload"): `accept` took the socket out of the listener and registered it with a message to the
+interface loop. Until that was read the stack did not know the connection, and answered data that
+arrived with a reset. And registering a socket reused the slot of a connection dropped just before,
+whose reset was then never sent, so the other end kept the connection. torrentplayer-net's
+`an_accepted_connection_gets_what_arrives_while_it_is_handed_over` test covers both.
+
 TCP timeout and keep-alive options (`src/interface.rs` `TcpOptions::timeout` and
 `TcpOptions::keep_alive`, applied in `src/tcp.rs`, marked "Added/Modified for TorrentPlayer"):
 smoltcp sockets had neither, so a connection whose peer vanished stayed open for good.

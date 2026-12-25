@@ -127,6 +127,7 @@ struct Shared {
     notify_io: Notify,
     options: Options,
     rng: AtomicXorShift32,
+    accepted: sockets::Accepted,
 }
 
 #[derive(Debug)]
@@ -261,6 +262,7 @@ impl Interface {
             notify_io: Notify::new(),
             options,
             rng: AtomicXorShift32::from_entropy(),
+            accepted: sockets::Accepted::default(),
         });
 
         let i = Self {
@@ -334,7 +336,7 @@ impl Interface {
                 recv_streak = 0;
                 match selected {
                     Select::Poll => {
-                        let wait = sockets.with(|s| {
+                        let wait = sockets.with(&shared.accepted, |s| {
                             let now = smoltcp::time::Instant::now();
                             interface.poll(now, &mut device, s);
                             interface.poll_delay(now, s).map(time::Duration::from)
@@ -391,7 +393,7 @@ impl Interface {
                     }
                     Select::Message(Message::Close) => {
                         close = Close::Requested;
-                        sockets.close();
+                        sockets.close(&shared.accepted);
                         poll.as_mut().reset(time::Instant::now());
                     }
                     // Modified for kobload: a turn moves a burst of packets, not one. The turn
@@ -460,6 +462,12 @@ impl Interface {
 
     pub(crate) fn error() -> io::Error {
         io::Error::new(io::ErrorKind::BrokenPipe, "interface is closed")
+    }
+
+    /// Added for kobload: hands over an accepted connection's socket. Call it with the
+    /// listener's socket locked (see `sockets::Accepted`).
+    pub(crate) fn register_accepted(&self, socket: crate::Shared<tcp::Socket<'static>>) {
+        self.shared.accepted.lock().push(socket);
     }
 
     pub(crate) fn register_tcp(

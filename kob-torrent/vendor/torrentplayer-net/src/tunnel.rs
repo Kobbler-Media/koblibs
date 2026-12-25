@@ -1202,6 +1202,48 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_accepted_connection_gets_what_arrives_while_it_is_handed_over() {
+        let (server, config) = pair();
+        let listener = tokio_wireguard::TcpListener::bind("10.44.0.1:8080", &server)
+            .await
+            .unwrap();
+        let echo = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut bytes = [0; 5];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    stream.write_all(&bytes).await.unwrap();
+                    finish(stream).await;
+                });
+            }
+        });
+        let tunnel = Tunnel::start(&config, None, true).await.unwrap();
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let interface = tunnel.0.interface.clone();
+            clients.spawn(async move {
+                for _ in 0..50 {
+                    let mut stream =
+                        tokio_wireguard::TcpStream::connect("10.44.0.1:8080", &interface)
+                            .await
+                            .unwrap();
+                    stream.write_all(b"hello").await.unwrap();
+                    let mut reply = [0; 5];
+                    stream.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(&reply, b"hello");
+                }
+            });
+        }
+        while let Some(client) = clients.join_next().await {
+            client.unwrap();
+        }
+        echo.abort();
+        tunnel.close();
+        server.close();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handshakes_keep_completing_after_many_rekeys() {
         // Both ends rekey 80 times, more than boringtun's handshake rate limit (64 per second)

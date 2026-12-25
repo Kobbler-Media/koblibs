@@ -6,6 +6,12 @@ use smoltcp::{
     socket::{Socket, tcp, udp},
 };
 
+/// Added for kobload: sockets `TcpListener` took out of its backlog, not yet registered. They go
+/// in while the listener's socket is locked, and `Sockets::with` takes them out once it holds
+/// every lock, so the stack never runs without them: a segment that arrived then was answered
+/// with a reset.
+pub type Accepted = Mutex<Vec<crate::Shared<tcp::Socket<'static>>>>;
+
 pub struct Sockets {
     set: SocketSet<'static>,
     tcp: SocketsInner<tcp::Socket<'static>>,
@@ -29,15 +35,24 @@ impl Sockets {
         self.udp.register(socket);
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self, accepted: &Accepted) {
         self.tcp.close();
+        for socket in accepted.lock().iter() {
+            if let Some(socket) = &mut *socket.lock() {
+                socket.abort();
+            }
+        }
         self.udp.close();
     }
 
-    pub fn with<T>(&mut self, f: impl FnOnce(&mut SocketSet) -> T) -> T {
+    pub fn with<T>(&mut self, accepted: &Accepted, f: impl FnOnce(&mut SocketSet) -> T) -> T {
         let Self { set, tcp, udp } = self;
 
         tcp.lock(set);
+        for socket in accepted.lock().drain(..) {
+            SocketsInner::lock_one(&mut tcp.guards, &socket, set);
+            tcp.register(socket);
+        }
         udp.lock(set);
         let result = f(set);
 
@@ -47,9 +62,11 @@ impl Sockets {
     }
 }
 
+type Guard<T> = (SocketHandle, ArcMutexGuard<RawMutex, Option<T>>);
+
 struct SocketsInner<T> {
     sockets: Vec<crate::Shared<T>>,
-    guards: Vec<(SocketHandle, ArcMutexGuard<RawMutex, Option<T>>)>,
+    guards: Vec<Guard<T>>,
 }
 
 impl<T> SocketsInner<T> {
@@ -61,15 +78,15 @@ impl<T> SocketsInner<T> {
     }
 
     fn register(&mut self, socket: crate::Shared<T>) {
-        let slot = self.sockets.iter_mut().enumerate().find_map(|(i, s)| {
-            match Arc::get_mut(s).map(Mutex::get_mut) {
-                Some(..) => Some(i),
-                None => None,
-            }
-        });
+        // Modified for kobload: only a slot the stack is done with. A dropped connection's socket
+        // still has its reset to send, without which the other end kept the connection.
+        let slot = self
+            .sockets
+            .iter_mut()
+            .position(|s| matches!(Arc::get_mut(s).map(Mutex::get_mut), Some(None)));
 
-        if let Some(slot) = slot.and_then(|s| self.sockets.get_mut(s)) {
-            *slot = socket;
+        if let Some(slot) = slot {
+            self.sockets[slot] = socket;
         } else {
             self.sockets.push(socket);
         }
@@ -89,13 +106,21 @@ impl SocketsInner<tcp::Socket<'static>> {
         let Self { sockets, guards } = self;
 
         for socket in sockets {
-            let mut guard = socket.lock_arc();
-            if let Some(mut socket) = guard.take() {
-                if Arc::strong_count(ArcMutexGuard::mutex(&guard)) == 2 {
-                    socket.abort();
-                }
-                guards.push((set.add(socket), guard));
+            Self::lock_one(guards, socket, set);
+        }
+    }
+
+    fn lock_one(
+        guards: &mut Vec<Guard<tcp::Socket<'static>>>,
+        socket: &crate::Shared<tcp::Socket<'static>>,
+        set: &mut SocketSet<'static>,
+    ) {
+        let mut guard = socket.lock_arc();
+        if let Some(mut socket) = guard.take() {
+            if Arc::strong_count(ArcMutexGuard::mutex(&guard)) == 2 {
+                socket.abort();
             }
+            guards.push((set.add(socket), guard));
         }
     }
 

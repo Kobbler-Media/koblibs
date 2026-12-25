@@ -354,7 +354,7 @@ impl TcpListener {
         socket: &mut Socket<'static>,
         interface: &Interface,
         allocation: Allocation,
-    ) -> Poll<Result<(Socket<'static>, SocketAddr)>> {
+    ) -> Poll<Result<(TcpStream, SocketAddr)>> {
         socket.state();
         if socket.may_send() {
             let next = Self::socket(&interface, allocation);
@@ -367,7 +367,13 @@ impl TcpListener {
             let address: IpAddr = endpoint.addr.into();
             let port = endpoint.port;
 
-            Poll::Ready(Ok((socket, SocketAddr::new(address, port))))
+            // Modified for kobload: handed over here, where the listener's socket is locked, so
+            // the stack never runs without the accepted one.
+            let stream = TcpStream {
+                socket: IO::new(interface.clone(), socket, None),
+            };
+            interface.register_accepted(Arc::clone(&stream.socket));
+            Poll::Ready(Ok((stream, SocketAddr::new(address, port))))
         } else {
             Poll::Pending
         }
@@ -385,27 +391,19 @@ impl TcpListener {
             })
             .collect();
 
-        let (socket, addr) = poll_fn(|cx| {
+        poll_fn(|cx| {
             waiters
                 .iter_mut()
                 .map(|w| w.as_mut().poll(cx))
                 .find(Poll::is_ready)
                 .unwrap_or(Poll::Pending)
         })
-        .await?;
-
-        let stream = TcpStream {
-            socket: IO::new(self.interface.clone(), socket, None),
-        };
-        self.interface.register_tcp(Arc::clone(&stream.socket))?;
-
-        Ok((stream, addr))
+        .await
     }
 
     /// [`tokio::net::TcpListener::poll_accept`]
     pub fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<Result<(TcpStream, SocketAddr)>> {
-        let socket = self
-            .backlog
+        self.backlog
             .iter()
             .map(|s| {
                 s.socket.poll_io(Interest::WRITABLE, cx, |s| {
@@ -413,19 +411,7 @@ impl TcpListener {
                 })
             })
             .find(Poll::is_ready)
-            .unwrap_or(Poll::Pending)?;
-
-        match socket {
-            Poll::Ready((socket, addr)) => {
-                let stream = TcpStream {
-                    socket: IO::new(self.interface.clone(), socket, None),
-                };
-                self.interface.register_tcp(Arc::clone(&stream.socket))?;
-
-                Poll::Ready(Ok((stream, addr)))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+            .unwrap_or(Poll::Pending)
     }
 
     /// [`tokio::net::TcpListener::local_addr`]

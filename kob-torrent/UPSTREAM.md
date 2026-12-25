@@ -33,6 +33,7 @@ workspace depends on this one.
 | 8 | smoltcp 0.14 instead of 0.11, TCP timestamps, and a send queue that pushes back instead of dropping | 0.11 never sent selective acknowledgements on connections it opened, so each lost packet stalled that peer; seeks took twice as long as through the kernel tunnel |
 | 9 | Whom to dial next comes from the network that wasted the fewest attempts | Swarms are flooded with hundreds of addresses that accept and hang up; playback waited while they were tried in order |
 | 10 | Encrypted peer connections (MSE, both ways) and outgoing uTP (`SwarmConfig::enable_utp`), tried when a peer hangs up on plain TCP | Upstream speaks only plain TCP, so peers that insist on either were lost |
+| 11 | An accepted tunnel connection is known to the stack throughout, and a dropped one always sends its reset | Data arriving while a connection was being accepted reset it, and dialling right after a hang-up left that peer with an open connection |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 
