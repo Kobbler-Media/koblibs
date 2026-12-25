@@ -48,7 +48,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 | 10 | `Client::with_pace`: providers on one level are ranked by measured response time, a stalled one gets only probes, and an article stuck on it is asked of a quick peer | Upstream balances by load and demotes for playback only, so a provider that accepted requests and never answered held a download at 1 MB/s beside idle accounts |
 | 11 | `Rules::read_ahead`: an import asks for each file's last article and a RAR volume's later headers while the first articles are on their way | Each step waited for its slowest article, so pressing play took 5–9 s, a third to two thirds of it on steps that could overlap |
 | 12 | `Client::is_doubted`: whether some provider already said an article is gone | A miss is final only once every provider has said so, which takes seconds; a check before playback waits that long only for articles in doubt |
-
+| 13 | A fetch looks in memory once more before asking a provider | An article that landed between a reader's look in memory and its look for a fetch to join was fetched again |
 `Segments::total` is not in upstream's blob format; `src/store.rs` keeps it beside the blob.
 
 Before pin `81de7c81` this was a scheduler of our own in 62 changes. Upstream's scheduler with

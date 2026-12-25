@@ -32,8 +32,8 @@ const TYPICAL_SEGMENT: u64 = 700 * 1024;
 /// disk or a joined flight).
 type Served = Result<(Bytes, bool), Arc<Error>>;
 type Fetched = Result<Entry, Arc<Error>>;
-/// A body, and whether it came from the disk tier.
-type Landed = Result<(Entry, bool), Arc<Error>>;
+/// A body, and the tier it was held in unless a provider served it.
+type Landed = Result<(Entry, Option<Tier>), Arc<Error>>;
 type Flight = Shared<BoxFuture<'static, Landed>>;
 
 /// A decoded body and where it is posted.
@@ -515,6 +515,14 @@ impl Cache {
                 .is_some_and(|entry| entry.fits(expect))
     }
 
+    fn held(&self, message_id: &str, expect: Option<Expect>) -> Option<Entry> {
+        self.enabled
+            .load(Ordering::Relaxed)
+            .then(|| self.memory.get(message_id))
+            .flatten()
+            .filter(|entry| entry.fits(expect))
+    }
+
     /// The article's body from memory, another reader's fetch in flight, or providers.
     /// Only a fetch this call starts sends to `progress`.
     pub(crate) async fn body(
@@ -552,11 +560,15 @@ impl Cache {
             follow,
         }) = joined
         else {
-            let (entry, from_disk) = landed?;
-            if from_disk {
-                self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
+            let (entry, held) = landed?;
+            if let Some(tier) = held {
+                let hits = match tier {
+                    Tier::Disk => &self.disk_hits,
+                    _ => &self.memory_hits,
+                };
+                self.served(hits, &entry.data, tier, probe);
             }
-            return Ok((entry.data, !from_disk));
+            return Ok((entry.data, held.is_none()));
         };
         drop(follow);
         // Another reader's fetch checked its own layout, not this one.
@@ -735,6 +747,10 @@ impl Cache {
             priority.clone(),
         );
         let flight = async move {
+            // Another flight may have landed since the caller looked in memory.
+            if let Some(entry) = cache.held(&landing.key, expect) {
+                return Ok((entry, Some(Tier::Memory)));
+            }
             let mut passed_over = false;
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
@@ -743,7 +759,7 @@ impl Cache {
                 if entry.fits(expect) {
                     // Only a checked hit replaces what a concurrent fetch kept meanwhile.
                     cache.remember(&landing.key, entry.clone(), expect.is_some());
-                    return Ok((entry, true));
+                    return Ok((entry, Some(Tier::Disk)));
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
                 passed_over = true;
@@ -762,7 +778,7 @@ impl Cache {
                 })
                 .await;
             drop(landing);
-            Ok((body?, false))
+            Ok((body?, None))
         }
         .boxed()
         .shared();
@@ -879,6 +895,22 @@ mod tests {
         for i in 0..32 {
             assert!(cache.has_memory_hit(&format!("import-{i}"), None));
         }
+    }
+
+    #[tokio::test]
+    async fn a_flight_started_as_another_lands_takes_its_body() {
+        let client = Arc::new(Client::new([]));
+        let cache = Arc::new(Cache::new(true, 1 << 20));
+        let stream = Priority::Stream {
+            demand: Demand::read_ahead(),
+            ramping: false,
+        };
+        // The caller found nothing in memory; the other fetch lands before it asks for a flight.
+        cache.remember("landed@test", entry("body".into()), true);
+        let (flight, joined) = cache.flight(&client, "landed@test", &stream, None, None, None);
+        assert!(joined.is_none());
+        let (body, held) = flight.await.expect("no provider is asked");
+        assert_eq!((body.data, held), ("body".into(), Some(Tier::Memory)));
     }
 
     #[test]
