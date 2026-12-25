@@ -23,6 +23,7 @@ pub async fn direct(fetcher: &Fetcher, nzb: &Nzb, name: &str, passwords: &[Strin
     let rules = Rules {
         check_percent: 0,
         concurrency: fetcher.planning_breadth(),
+        read_ahead: true,
         ..Rules::default()
     };
     let release = names::sanitize(name).unwrap_or_else(|| "release".to_owned());

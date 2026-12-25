@@ -1,8 +1,10 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures_util::future::{Either, select};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::jobs::failure::Failure;
@@ -15,9 +17,11 @@ use crate::jobs::{JobFailure, JobState, Shared, probe, raw};
 use crate::repair::recovery::Par2s;
 use crate::unpack::Unpack;
 use crate::vendor::queue::nzb::{self, Nzb};
-use crate::writer::{Tally, Target, WriteError, Writer};
+use crate::writer::{Opened, Tally, Target, WriteError, Writer};
 
 const NESTED: u32 = 3;
+
+type Damage = Vec<Vec<Range<u64>>>;
 
 pub enum Ended {
     Finished,
@@ -200,20 +204,18 @@ async fn execute(
 async fn download(job: &Job<'_>, plan: &mut Plan) -> Result<(), Failure> {
     let (shared, spec) = (job.shared, job.spec);
     loop {
-        if !plan.probed {
-            let started = Instant::now();
-            let missed = probe::hopeless(job.fetcher, job.nzb, job.par2, plan).await?;
-            tracing::debug!(job = %spec.id, took = ?started.elapsed(), "sampled the articles");
-            plan.probed = true;
-            if missed.members && !job.par2.is_empty() {
-                tracing::info!(job = %spec.id, "archive members miss articles; downloading whole volumes to repair");
+        shared.set_state(&spec.id, |s| s.state = JobState::Downloading);
+        let writer = writer(job, plan);
+        let opened = open(job, &writer, plan).await?;
+        let damage = if plan.probed {
+            write(job, &writer, opened).await?
+        } else {
+            let Some(damage) = write_sampled(job, &writer, plan, opened).await? else {
                 *plan = go_raw(job).await?;
                 continue;
-            }
-            *plan = save(shared, spec, plan.clone())?;
-        }
-        shared.set_state(&spec.id, |s| s.state = JobState::Downloading);
-        let damage = write(job, plan).await?;
+            };
+            damage
+        };
         shared.set_state(&spec.id, |s| s.state = JobState::Verifying);
         match settle(job, plan, damage).await? {
             Settled::Clean => break,
@@ -224,6 +226,44 @@ async fn download(job: &Job<'_>, plan: &mut Plan) -> Result<(), Failure> {
         .map_err(|e| Failure::io(&format!("creating {}", job.staging.display()), e))?;
     make_durable(shared, job.staging).await?;
     stored(shared.store.put_phase(&spec.id, &Phase::Downloaded))
+}
+
+/// Writes while a sample of the articles is checked, so the check costs no time. `None` when
+/// archive members miss articles: only whole volumes can be repaired.
+async fn write_sampled(
+    job: &Job<'_>,
+    writer: &Writer<'_>,
+    plan: &mut Plan,
+    opened: Opened,
+) -> Result<Option<Damage>, Failure> {
+    let (shared, spec) = (job.shared, job.spec);
+    let started = Instant::now();
+    let writing = pin!(write(job, writer, opened));
+    let sampled = {
+        let sampling = pin!(probe::hopeless(job.fetcher, job.nzb, job.par2, plan));
+        match select(sampling, writing).await {
+            Either::Left((missed, writing)) => missed.map(|missed| (missed, writing)),
+            // Every article has now been asked for, which says more than a sample.
+            Either::Right((damage, _)) => return damage.map(Some),
+        }
+    };
+    tracing::debug!(job = %spec.id, took = ?started.elapsed(), "sampled the articles");
+    let (missed, writing) = match sampled {
+        Ok(sampled) => sampled,
+        Err(failure) => {
+            if matches!(failure, Failure::Content(_)) {
+                discard(job.staging)?;
+            }
+            return Err(failure);
+        }
+    };
+    if missed.members && !job.par2.is_empty() {
+        tracing::info!(job = %spec.id, "archive members miss articles; downloading whole volumes to repair");
+        return Ok(None);
+    }
+    plan.probed = true;
+    save(shared, spec, plan.clone())?;
+    writing.await.map(Some)
 }
 
 fn stored_nzb(shared: &Shared, spec: &StoredSpec) -> Result<Nzb, Failure> {
@@ -250,16 +290,17 @@ async fn go_raw(job: &Job<'_>) -> Result<Plan, Failure> {
         .store
         .clear_maps(&job.spec.id)
         .map_err(|e| Failure::io("resetting the job", e))?;
-    match std::fs::remove_dir_all(job.staging) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(Failure::io(
-                &format!("resetting {}", job.staging.display()),
-                e,
-            ));
-        }
-        _ => {}
-    }
+    discard(job.staging)?;
     save(job.shared, job.spec, plan)
+}
+
+fn discard(staging: &Path) -> Result<(), Failure> {
+    match std::fs::remove_dir_all(staging) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(Failure::io(&format!("resetting {}", staging.display()), e))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn save(shared: &Shared, spec: &StoredSpec, plan: Plan) -> Result<Plan, Failure> {
@@ -271,8 +312,21 @@ pub fn stored<T>(result: Result<T, crate::Error>) -> Result<T, Failure> {
     result.map_err(|e| Failure::io("job state", e))
 }
 
-async fn write(job: &Job<'_>, plan: &Plan) -> Result<Vec<Vec<Range<u64>>>, Failure> {
+fn writer<'a>(job: &Job<'a>, plan: &Plan) -> Writer<'a> {
     let shared = job.shared;
+    let connections = shared.client.max_connections().max(1);
+    Writer {
+        fetcher: job.fetcher,
+        gate: &shared.gate,
+        disk: &shared.config.disk,
+        window: connections * shared.pipeline_depth.max(1),
+        tail: connections,
+        straggler_after: shared.config.straggler_after,
+        numbered: plan.raw,
+    }
+}
+
+async fn open(job: &Job<'_>, writer: &Writer<'_>, plan: &Plan) -> Result<Opened, Failure> {
     let targets = plan
         .outputs
         .iter()
@@ -281,33 +335,28 @@ async fn write(job: &Job<'_>, plan: &Plan) -> Result<Vec<Vec<Range<u64>>>, Failu
             Ok(Target {
                 file: o.under(job.staging)?,
                 meta: &o.meta,
-                map: shared.store.map(&job.spec.id, i),
+                map: job.shared.store.map(&job.spec.id, i),
             })
         })
         .collect::<Result<Vec<Target<'_>>, Failure>>()?;
-    let connections = shared.client.max_connections().max(1);
-    let writer = Writer {
-        fetcher: job.fetcher,
-        gate: &shared.gate,
-        disk: &shared.config.disk,
-        window: connections * shared.pipeline_depth.max(1),
-        tail: connections,
-        straggler_after: shared.config.straggler_after,
-        numbered: plan.raw,
-    };
+    writer.open(&targets).await.map_err(unwritten)
+}
+
+async fn write(job: &Job<'_>, writer: &Writer<'_>, opened: Opened) -> Result<Damage, Failure> {
     let progress = |tally: Tally| {
-        shared.update(&job.spec.id, |s| {
+        job.shared.update(&job.spec.id, |s| {
             s.bytes_total = tally.bytes_total;
             s.bytes_done = tally.bytes_done;
             s.segments_total = tally.segments_total;
             s.segments_done = tally.segments_done;
         });
     };
-    writer
-        .write(&targets, &progress)
-        .await
-        .map_err(|e| match e {
-            WriteError::Providers(error) => Failure::providers(&error),
-            WriteError::Io(error) => Failure::io("writing to disk", error),
-        })
+    writer.write(opened, &progress).await.map_err(unwritten)
+}
+
+fn unwritten(error: WriteError) -> Failure {
+    match error {
+        WriteError::Providers(error) => Failure::providers(&error),
+        WriteError::Io(error) => Failure::io("writing to disk", error),
+    }
 }

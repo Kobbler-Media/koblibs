@@ -60,6 +60,14 @@ pub struct Writer<'a> {
     pub numbered: bool,
 }
 
+/// Output files created and ready to fill. A writer dropped after this leaves nothing behind
+/// that a later writer of the same job could mistake for its own.
+pub struct Opened {
+    outputs: Vec<Output>,
+    maps: Vec<SegmentMap>,
+    dest: PathBuf,
+}
+
 struct Output {
     file: Arc<File>,
     pieces: Vec<Piece>,
@@ -83,17 +91,13 @@ struct Flight {
 }
 
 impl Writer<'_> {
-    pub async fn write(
-        &self,
-        targets: &[Target<'_>],
-        progress: &(dyn Fn(Tally) + Sync),
-    ) -> Result<Vec<Vec<Range<u64>>>, WriteError> {
+    pub async fn open(&self, targets: &[Target<'_>]) -> Result<Opened, WriteError> {
         let owned: Vec<(PathBuf, FileMeta, PathBuf)> = targets
             .iter()
             .map(|t| (t.file.clone(), t.meta.clone(), t.map.clone()))
             .collect();
         let (gate, numbered) = (Arc::clone(self.gate), self.numbered);
-        let (outputs, mut maps): (Vec<Output>, Vec<SegmentMap>) =
+        let (outputs, maps): (Vec<Output>, Vec<SegmentMap>) =
             tokio::task::spawn_blocking(move || {
                 owned
                     .iter()
@@ -104,6 +108,27 @@ impl Writer<'_> {
             .map_err(io::Error::other)??
             .into_iter()
             .unzip();
+        let dest = targets
+            .first()
+            .and_then(|t| t.file.parent())
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        Ok(Opened {
+            outputs,
+            maps,
+            dest,
+        })
+    }
+
+    pub async fn write(
+        &self,
+        opened: Opened,
+        progress: &(dyn Fn(Tally) + Sync),
+    ) -> Result<Vec<Vec<Range<u64>>>, WriteError> {
+        let Opened {
+            outputs,
+            mut maps,
+            dest,
+        } = opened;
         let mut tally = Tally::default();
         let mut credit = 0u64;
         let mut queue = VecDeque::new();
@@ -130,10 +155,6 @@ impl Writer<'_> {
         progress(tally);
         let files = outputs.iter().map(|o| Arc::clone(&o.file)).collect();
         let mut ledger = Ledger::new(Arc::clone(self.disk), files, maps);
-        let dest = targets
-            .first()
-            .and_then(|t| t.file.parent())
-            .map_or_else(PathBuf::new, Path::to_path_buf);
         let mut flying: HashMap<(usize, usize), Flight> = HashMap::new();
         let mut inflight = FuturesUnordered::new();
         let (mut latency, mut answered) = (Duration::ZERO, 0u32);

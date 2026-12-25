@@ -1,0 +1,425 @@
+From f7dceb526b3ef40a99abf465415067461b2028b3 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Fri, 25 Dec 2026 23:21:23 +1100
+Subject: [PATCH] An import can ask for later steps' articles while the first
+ ones are on their way
+
+Rules::read_ahead asks for every file's last article beside its first, and for the headers a
+RAR volume's first one points at. Steps still place and verify each body as before. The
+existence sample leaves out articles the import holds.
+---
+ crates/queue/src/import.rs          |  65 ++++++++++++++----
+ crates/queue/src/import/ahead.rs    | 103 ++++++++++++++++++++++++++++
+ crates/queue/src/import/archive.rs  |   5 ++
+ crates/queue/src/import/articles.rs |   3 +
+ crates/queue/src/import/check.rs    |   7 ++
+ crates/queue/src/import/inspect.rs  |   3 +-
+ crates/queue/src/import/tests.rs    |   9 ++-
+ 7 files changed, 176 insertions(+), 19 deletions(-)
+ create mode 100644 crates/queue/src/import/ahead.rs
+
+diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
+index 17427a85..215adc37 100644
+--- a/crates/queue/src/import.rs
++++ b/crates/queue/src/import.rs
+@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
+ use crate::names::{self, Kind};
+ use crate::nzb::{self, Nzb};
+ 
++mod ahead;
+ mod archive;
+ mod articles;
+ mod check;
+@@ -100,6 +101,9 @@ pub struct Rules {
+     pub owners: HashMap<String, Vec<media::Kind>>,
+     /// Requests in flight per import, across all its steps.
+     pub concurrency: usize,
++    /// Asks for the articles later steps are likely to read before those steps start. A few
++    /// may go unread.
++    pub read_ahead: bool,
+     /// Whom the import's requests are for: a viewer waiting on it ranks above downloads.
+     pub workload: Workload,
+ }
+@@ -112,6 +116,7 @@ impl Default for Rules {
+             blocklist: Vec::new(),
+             owners: HashMap::new(),
+             concurrency: CONCURRENCY,
++            read_ahead: false,
+             workload: Workload::Queue,
+         }
+     }
+@@ -362,6 +367,8 @@ fn tail_from(resume: u64, at: u64, len: usize) -> usize {
+ 
+ /// What a RAR scan reads of a volume whose first article is `head`.
+ struct Scan {
++    /// A member is itself an archive volume, with headers anywhere in its data.
++    nested: bool,
+     /// The first member continues from the volume before and runs past `head`: a later
+     /// volume, of which only headers are read again.
+     later: bool,
+@@ -370,11 +377,18 @@ struct Scan {
+     /// Where the scan reads next past `head`, or at a header that crosses its end;
+     /// `u64::MAX` when the archive ends in it.
+     resume: u64,
++    /// The longest [`ahead::stride`] of the members.
++    stride: u64,
+ }
+ 
+-/// Runs a RAR scan over `head` as [`scan_rar`] would. `None` for other files and for
+-/// encrypted or damaged headers: their articles stay whole.
++/// What of `head` a RAR volume's reads need. `None` keeps the article whole: other files,
++/// encrypted or damaged headers, and volumes holding archive volumes.
+ fn scan(head: &[u8]) -> Option<Scan> {
++    walk(head).filter(|s| !s.nested)
++}
++
++/// Runs a RAR scan over `head` as [`scan_rar`] would.
++fn walk(head: &[u8]) -> Option<Scan> {
+     if !matches!(
+         infinidysk_archive::detect(head),
+         Some(Format::Rar4 | Format::Rar5)
+@@ -386,6 +400,7 @@ fn scan(head: &[u8]) -> Option<Scan> {
+     let (mut at, mut buf, mut read) = (0, &head[..0], 0);
+     // The first entry decides, not the main header: RAR 2.x never flags the first volume.
+     let mut later = None;
++    let (mut nested, mut stride) = (false, 0);
+     loop {
+         match scanner.next(at, buf).ok()? {
+             rar::Step::Need { offset, len } => {
+@@ -393,9 +408,11 @@ fn scan(head: &[u8]) -> Option<Scan> {
+                 if end > size {
+                     let later = later.unwrap_or(false);
+                     return Some(Scan {
++                        nested,
+                         later,
+                         read,
+                         resume: offset,
++                        stride,
+                     });
+                 }
+                 if offset == at && buf.len() as u64 >= len {
+@@ -406,22 +423,21 @@ fn scan(head: &[u8]) -> Option<Scan> {
+                 buf = &head[usize::try_from(offset).ok()?..usize::try_from(end).ok()?];
+             }
+             rar::Step::Entry(e) => {
+-                // A member that is itself an archive volume has headers anywhere in its
+-                // data: its articles stay whole.
+                 let leaf = e.name.rsplit('/').next().unwrap_or(&e.name);
+-                if matches!(
++                nested |= matches!(
+                     names::classify(leaf),
+                     Kind::Rar { .. } | Kind::SevenZip { .. }
+-                ) {
+-                    return None;
+-                }
++                );
++                stride = ahead::stride(&e, at).max(stride);
+                 later.get_or_insert(e.split_before && e.data.end >= size);
+             }
+             rar::Step::End { .. } => {
+                 return Some(Scan {
++                    nested,
+                     later: false,
+                     read,
+                     resume: u64::MAX,
++                    stride,
+                 });
+             }
+             rar::Step::Key(_) => return None,
+@@ -526,7 +542,8 @@ struct Job {
+     /// Full offset verification applies to imports only. Dry runs keep their own budget.
+     verify_article_offsets: bool,
+     workload: Workload,
+-    requests: Semaphore,
++    requests: Arc<Semaphore>,
++    ahead: Option<ahead::Ahead>,
+     progress: Arc<Progress>,
+     /// Extra filename globs to drop.
+     blocklist: Vec<String>,
+@@ -674,6 +691,11 @@ impl Articles for Job {
+             {
+                 return Ok(data.clone());
+             }
++            if cached.is_none()
++                && let Some(body) = self.taken_ahead(id, expect).await
++            {
++                return Ok(body.data);
++            }
+             let (_slot, probe) = self.slot().await;
+             self.progress.request();
+             let body = async {
+@@ -753,7 +775,9 @@ fn job(
+         repair,
+         verify_article_offsets: rules.verify_article_offsets && inspection.is_none(),
+         workload: rules.workload,
+-        requests: Semaphore::new(rules.concurrency.max(1)),
++        requests: Arc::new(Semaphore::new(rules.concurrency.max(1))),
++        ahead: (rules.read_ahead && inspection.is_none() && !client.has_repair_lookup())
++            .then(ahead::Ahead::default),
+         progress,
+         blocklist: rules.blocklist.clone(),
+         bodies: Mutex::default(),
+@@ -818,8 +842,9 @@ async fn plan(
+             percent,
+         );
+     job.step(Step::Headers, nzb.files.len() + rest);
+-    let firsts = join_all(nzb.files.iter().map(|f| {
++    let headers = join_all(nzb.files.iter().map(|f| {
+         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
++        let ids: Vec<String> = f.segments.iter().map(|s| s.id.clone()).collect();
+         let distinct: HashSet<_> = f.segments.iter().map(|s| s.id.as_str()).collect();
+         let parts = u32::try_from(n).ok().filter(|_| distinct.len() == n);
+         async move {
+@@ -833,12 +858,22 @@ async fn plan(
+                 let listed = Expect::at(0).of_parts(parts);
+                 body = fetch(&job, &id, Some(listed)).await?.or(body);
+             }
++            for index in body.iter().flat_map(ahead::later_headers) {
++                if let Some(id) = ids.get(index) {
++                    job.ask_ahead(id);
++                }
++            }
+             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
+         }
+-    }))
+-    .await
+-    .into_iter()
+-    .collect::<Result<Vec<_>, _>>()?;
++    }));
++    // Polled after the first articles, so those are asked for first.
++    let tails = async {
++        for f in data.iter().filter(|f| f.segments.len() > 1) {
++            job.ask_ahead(&f.segments[f.segments.len() - 1].id);
++        }
++    };
++    let (firsts, ()) = tokio::join!(headers, tails);
++    let firsts = firsts.into_iter().collect::<Result<Vec<_>, _>>()?;
+     at.headers = Some(started.elapsed());
+ 
+     job.step(Step::Par2, rest);
+diff --git a/crates/queue/src/import/ahead.rs b/crates/queue/src/import/ahead.rs
+new file mode 100644
+index 00000000..edd7e80c
+--- /dev/null
++++ b/crates/queue/src/import/ahead.rs
+@@ -0,0 +1,103 @@
++//! Articles a later step is likely to read, asked for while earlier ones are on their way.
++//!
++//! A step waits for its slowest article, so asking step by step adds those waits up.
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, PoisonError};
++
++use infinidysk_archive::rar;
++use infinidysk_nntp::{Body, Expect};
++use tokio::task::JoinHandle;
++
++use super::{Job, Volume, walk};
++
++/// Bodies stay whole until a step takes them.
++const MOST: usize = 64;
++/// Later headers guessed per volume.
++const HEADERS: u64 = 8;
++
++/// From the header of `entry` at `header` to the next one, if the member were whole here.
++pub(super) fn stride(entry: &rar::Entry, header: u64) -> u64 {
++    let len = entry.data.start.saturating_sub(header);
++    entry.size.unwrap_or(0).saturating_add(len)
++}
++
++/// Where the RAR headers from `next` on lie in a volume of `size` bytes. All but the first
++/// are guesses: an archive of archives holds members of one size, but for a few small ones.
++fn headers(next: u64, stride: u64, size: u64) -> impl Iterator<Item = u64> {
++    (0..HEADERS)
++        .map_while(move |n| stride.checked_mul(n)?.checked_add(next))
++        .take_while(move |&at| at < size)
++}
++
++/// The segments holding the headers after the ones in a RAR volume's first article.
++pub(super) fn later_headers(first: &Body) -> Vec<usize> {
++    let part = first.data.len() as u64;
++    let Some(scan) = walk(&first.data).filter(|_| first.offset == 0) else {
++        return Vec::new();
++    };
++    headers(scan.resume, scan.stride, first.file_size)
++        .filter_map(|at| usize::try_from(at / part).ok())
++        .filter(|&index| index > 0)
++        .collect()
++}
++
++/// Dropped with its import, which also ends the request.
++struct Asked(JoinHandle<Option<Body>>);
++
++impl Drop for Asked {
++    fn drop(&mut self) {
++        self.0.abort();
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Ahead(Mutex<HashMap<String, Asked>>);
++
++impl Job {
++    pub(super) fn ask_ahead(&self, id: &str) {
++        let Some(ahead) = &self.ahead else {
++            return;
++        };
++        if self.bodies().entries.contains_key(id) {
++            return;
++        }
++        let mut asked = ahead.0.lock().unwrap_or_else(PoisonError::into_inner);
++        if id.is_empty() || asked.len() >= MOST || asked.contains_key(id) {
++            return;
++        }
++        let (client, requests) = (Arc::clone(&self.client), Arc::clone(&self.requests));
++        let (workload, article) = (self.workload, id.to_owned());
++        let task = tokio::spawn(async move {
++            let _slot = requests.acquire().await.ok()?;
++            let body = client.body_with(&article, workload, None, None, None);
++            body.await.ok()
++        });
++        asked.insert(id.to_owned(), Asked(task));
++    }
++
++    pub(super) fn ask_headers(&self, volume: &Volume, next: u64, stride: u64) {
++        let plain = volume.crypt.is_none() && volume.slices.is_empty();
++        if self.ahead.is_none() || !plain {
++            return;
++        }
++        for at in headers(next, stride, volume.size()) {
++            let parts = volume.part(at..at + 1, false).unwrap_or_default();
++            for segment in parts.iter().flat_map(|p| &p.segments.items) {
++                self.ask_ahead(&segment.id);
++            }
++        }
++    }
++
++    /// The body asked for ahead. `None` leaves the caller to ask for itself: nothing was
++    /// asked, the request failed, or its answer is not the article expected.
++    pub(super) async fn taken_ahead(&self, id: &str, expect: Option<Expect>) -> Option<Body> {
++        let asked = &self.ahead.as_ref()?.0;
++        let mut asked = asked
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .remove(id)?;
++        let body = (&mut asked.0).await.ok()??;
++        expect.is_none_or(|e| e.admits_body(&body)).then_some(body)
++    }
++}
+diff --git a/crates/queue/src/import/archive.rs b/crates/queue/src/import/archive.rs
+index b91ad434..757d2fcb 100644
+--- a/crates/queue/src/import/archive.rs
++++ b/crates/queue/src/import/archive.rs
+@@ -13,6 +13,7 @@ use infinidysk_archive::{Format, rar, sevenzip};
+ use infinidysk_core::crypt::{BLOCK, Crypt};
+ use infinidysk_core::{FileMeta, FilePart, MultipartFile, SlicedFile, media};
+ 
++use super::ahead;
+ use super::articles::join_all;
+ use super::{
+     ArchiveSet, ArchiveType, DERIVATIONS, Encrypted, Error, Job, NameSource, Origin, Output,
+@@ -372,6 +373,7 @@ async fn scan_rar(
+     let mut scanner = rar::Scanner::new();
+     let mut entries = Vec::new();
+     let (mut at, mut buf) = (0, Vec::new());
++    let mut stride = 0;
+     loop {
+         match scanner
+             .next(at, &buf)
+@@ -396,10 +398,13 @@ async fn scan_rar(
+                 // In RAR5, `volume.number` comes from the main header and no file header
+                 // can follow a `split_after` entry in the same volume.
+                 let stop = scanner.format() == Some(Format::Rar5) && entry.split_after;
++                stride = ahead::stride(&entry, at).max(stride);
++                let next = entry.data.end;
+                 entries.push(entry);
+                 if stop {
+                     break;
+                 }
++                job.ask_headers(&vol, next, stride);
+             }
+             rar::Step::Key(kdf) => {
+                 job.note_set(set, |s| {
+diff --git a/crates/queue/src/import/articles.rs b/crates/queue/src/import/articles.rs
+index 0fface0e..ce23c6bf 100644
+--- a/crates/queue/src/import/articles.rs
++++ b/crates/queue/src/import/articles.rs
+@@ -97,6 +97,9 @@ async fn read(
+     scan: bool,
+ ) -> Result<Option<Body>, Error> {
+     use infinidysk_nntp::Error as E;
++    if !scan && let Some(body) = job.taken_ahead(id, expect).await {
++        return Ok(Some(body));
++    }
+     let (_slot, probe) = job.slot().await;
+     // After the slot: only the requests in flight can pass the budget.
+     job.charge()?;
+diff --git a/crates/queue/src/import/check.rs b/crates/queue/src/import/check.rs
+index bf65e4f5..4f0362f3 100644
+--- a/crates/queue/src/import/check.rs
++++ b/crates/queue/src/import/check.rs
+@@ -92,6 +92,13 @@ pub(super) async fn check_articles(
+     }));
+     first.sort_unstable();
+     first.dedup();
++    if job.ahead.is_some() {
++        let bodies = job.bodies();
++        first.retain(|&i| match &ids[i] {
++            Checked::Named(id) => !bodies.entries.contains_key(*id),
++            Checked::Omitted(_) => true,
++        });
++    }
+     job.step(Step::Checking, first.len() + 2 * media_outputs(&outputs));
+     missed.extend(stat_all(job, &ids, &first, &fatal).await?);
+     if !missed.is_empty() && !missed.iter().any(|&k| fatal[k]) {
+diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
+index 02cca125..449e84b0 100644
+--- a/crates/queue/src/import/inspect.rs
++++ b/crates/queue/src/import/inspect.rs
+@@ -1037,7 +1037,8 @@ mod tests {
+             repair: false,
+             inspection: Some(Arc::clone(&Inspector::default().run)),
+             workload: infinidysk_nntp::Workload::Queue,
+-            requests: tokio::sync::Semaphore::new(CONCURRENCY),
++            requests: Arc::new(tokio::sync::Semaphore::new(CONCURRENCY)),
++            ahead: None,
+             progress: Arc::new(Progress::default()),
+             verify_article_offsets: false,
+             blocklist: vec![],
+diff --git a/crates/queue/src/import/tests.rs b/crates/queue/src/import/tests.rs
+index d6ad6653..9f2dfd04 100644
+--- a/crates/queue/src/import/tests.rs
++++ b/crates/queue/src/import/tests.rs
+@@ -576,7 +576,8 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+         repair: true,
+         inspection: None,
+         workload: Workload::Queue,
+-        requests: Semaphore::new(CONCURRENCY),
++        requests: Arc::new(Semaphore::new(CONCURRENCY)),
++        ahead: None,
+         progress: Arc::new(Progress::default()),
+         verify_article_offsets: false,
+         blocklist: vec![],
+@@ -951,7 +952,8 @@ async fn key_derivations_wait_for_a_free_slot() {
+         source: None,
+         repair: false,
+         workload: Workload::Queue,
+-        requests: Semaphore::new(CONCURRENCY),
++        requests: Arc::new(Semaphore::new(CONCURRENCY)),
++        ahead: None,
+         progress: Arc::new(Progress::default()),
+         verify_article_offsets: false,
+         blocklist: Vec::new(),
+@@ -997,7 +999,8 @@ async fn a_dropped_key_derivation_frees_its_slot() {
+         source: None,
+         repair: false,
+         workload: Workload::Queue,
+-        requests: Semaphore::new(CONCURRENCY),
++        requests: Arc::new(Semaphore::new(CONCURRENCY)),
++        ahead: None,
+         progress: Arc::new(Progress::default()),
+         verify_article_offsets: false,
+         blocklist: Vec::new(),
+-- 
+2.56.1
+

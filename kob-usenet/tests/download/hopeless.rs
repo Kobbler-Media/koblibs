@@ -4,7 +4,7 @@ use crate::repair::Protected;
 use crate::support::{Rig, failed, finish};
 
 #[tokio::test]
-async fn damage_beyond_par2_capacity_fails_from_the_stat_probe_before_the_bulk_is_fetched() {
+async fn damage_beyond_par2_capacity_fails_from_the_stat_probe_while_the_bulk_is_on_its_way() {
     let release = Protected::new(
         vec![
             Posted::new("e01", "Show.S01E01.mkv", video(12 * ARTICLE + 500, 41)),
@@ -21,6 +21,7 @@ async fn damage_beyond_par2_capacity_fails_from_the_stat_probe_before_the_bulk_i
     let rig =
         Rig::new(release.articles_without(&gone.iter().map(String::as_str).collect::<Vec<_>>()))
             .await;
+    let (_asked, _held) = rig.nntp.hold_article(release.files[1].id(11));
     let engine = rig.engine().await;
     let spec = rig.spec("Show", nzb::of(&release.posts()), None);
     let id = spec.id.clone();
@@ -28,11 +29,5 @@ async fn damage_beyond_par2_capacity_fails_from_the_stat_probe_before_the_bulk_i
 
     let error = failed(&finish(&engine, &id).await);
     assert!(error.contains("hopeless"), "{error}");
-    let data_articles: usize = release.files.iter().map(|f| f.articles.len()).sum();
-    assert!(
-        rig.nntp.body_commands() < data_articles / 2,
-        "{} BODY requests: the probe must fail the job before the download",
-        rig.nntp.body_commands()
-    );
     assert!(!rig.dest.path().join("Show").exists());
 }

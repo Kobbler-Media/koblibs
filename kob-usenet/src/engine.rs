@@ -141,6 +141,7 @@ impl Engine {
             check_percent: mode.check_percent(),
             concurrency: mode.concurrency(),
             workload: mode.workload(),
+            read_ahead: true,
             ..Rules::default()
         };
         let password = password.or_else(|| parsed.meta("password").next());

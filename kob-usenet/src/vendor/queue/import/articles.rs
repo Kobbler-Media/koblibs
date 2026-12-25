@@ -97,6 +97,9 @@ async fn read(
     scan: bool,
 ) -> Result<Option<Body>, Error> {
     use crate::vendor::nntp::Error as E;
+    if !scan && let Some(body) = job.taken_ahead(id, expect).await {
+        return Ok(Some(body));
+    }
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;

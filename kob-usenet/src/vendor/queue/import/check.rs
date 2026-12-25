@@ -92,6 +92,13 @@ pub(super) async fn check_articles(
     }));
     first.sort_unstable();
     first.dedup();
+    if job.ahead.is_some() {
+        let bodies = job.bodies();
+        first.retain(|&i| match &ids[i] {
+            Checked::Named(id) => !bodies.entries.contains_key(*id),
+            Checked::Omitted(_) => true,
+        });
+    }
     job.step(Step::Checking, first.len() + 2 * media_outputs(&outputs));
     missed.extend(stat_all(job, &ids, &first, &fatal).await?);
     if !missed.is_empty() && !missed.iter().any(|&k| fatal[k]) {

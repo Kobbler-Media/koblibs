@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
 use crate::vendor::queue::names::{self, Kind};
 use crate::vendor::queue::nzb::{self, Nzb};
 
+mod ahead;
 mod archive;
 mod articles;
 mod check;
@@ -100,6 +101,9 @@ pub struct Rules {
     pub owners: HashMap<String, Vec<media::Kind>>,
     /// Requests in flight per import, across all its steps.
     pub concurrency: usize,
+    /// Asks for the articles later steps are likely to read before those steps start. A few
+    /// may go unread.
+    pub read_ahead: bool,
     /// Whom the import's requests are for: a viewer waiting on it ranks above downloads.
     pub workload: Workload,
 }
@@ -112,6 +116,7 @@ impl Default for Rules {
             blocklist: Vec::new(),
             owners: HashMap::new(),
             concurrency: CONCURRENCY,
+            read_ahead: false,
             workload: Workload::Queue,
         }
     }
@@ -362,6 +367,8 @@ fn tail_from(resume: u64, at: u64, len: usize) -> usize {
 
 /// What a RAR scan reads of a volume whose first article is `head`.
 struct Scan {
+    /// A member is itself an archive volume, with headers anywhere in its data.
+    nested: bool,
     /// The first member continues from the volume before and runs past `head`: a later
     /// volume, of which only headers are read again.
     later: bool,
@@ -370,11 +377,18 @@ struct Scan {
     /// Where the scan reads next past `head`, or at a header that crosses its end;
     /// `u64::MAX` when the archive ends in it.
     resume: u64,
+    /// The longest [`ahead::stride`] of the members.
+    stride: u64,
 }
 
-/// Runs a RAR scan over `head` as [`scan_rar`] would. `None` for other files and for
-/// encrypted or damaged headers: their articles stay whole.
+/// What of `head` a RAR volume's reads need. `None` keeps the article whole: other files,
+/// encrypted or damaged headers, and volumes holding archive volumes.
 fn scan(head: &[u8]) -> Option<Scan> {
+    walk(head).filter(|s| !s.nested)
+}
+
+/// Runs a RAR scan over `head` as [`scan_rar`] would.
+fn walk(head: &[u8]) -> Option<Scan> {
     if !matches!(
         crate::vendor::archive::detect(head),
         Some(Format::Rar4 | Format::Rar5)
@@ -386,6 +400,7 @@ fn scan(head: &[u8]) -> Option<Scan> {
     let (mut at, mut buf, mut read) = (0, &head[..0], 0);
     // The first entry decides, not the main header: RAR 2.x never flags the first volume.
     let mut later = None;
+    let (mut nested, mut stride) = (false, 0);
     loop {
         match scanner.next(at, buf).ok()? {
             rar::Step::Need { offset, len } => {
@@ -393,9 +408,11 @@ fn scan(head: &[u8]) -> Option<Scan> {
                 if end > size {
                     let later = later.unwrap_or(false);
                     return Some(Scan {
+                        nested,
                         later,
                         read,
                         resume: offset,
+                        stride,
                     });
                 }
                 if offset == at && buf.len() as u64 >= len {
@@ -406,22 +423,21 @@ fn scan(head: &[u8]) -> Option<Scan> {
                 buf = &head[usize::try_from(offset).ok()?..usize::try_from(end).ok()?];
             }
             rar::Step::Entry(e) => {
-                // A member that is itself an archive volume has headers anywhere in its
-                // data: its articles stay whole.
                 let leaf = e.name.rsplit('/').next().unwrap_or(&e.name);
-                if matches!(
+                nested |= matches!(
                     names::classify(leaf),
                     Kind::Rar { .. } | Kind::SevenZip { .. }
-                ) {
-                    return None;
-                }
+                );
+                stride = ahead::stride(&e, at).max(stride);
                 later.get_or_insert(e.split_before && e.data.end >= size);
             }
             rar::Step::End { .. } => {
                 return Some(Scan {
+                    nested,
                     later: false,
                     read,
                     resume: u64::MAX,
+                    stride,
                 });
             }
             rar::Step::Key(_) => return None,
@@ -526,7 +542,8 @@ struct Job {
     /// Full offset verification applies to imports only. Dry runs keep their own budget.
     verify_article_offsets: bool,
     workload: Workload,
-    requests: Semaphore,
+    requests: Arc<Semaphore>,
+    ahead: Option<ahead::Ahead>,
     progress: Arc<Progress>,
     /// Extra filename globs to drop.
     blocklist: Vec<String>,
@@ -674,6 +691,11 @@ impl Articles for Job {
             {
                 return Ok(data.clone());
             }
+            if cached.is_none()
+                && let Some(body) = self.taken_ahead(id, expect).await
+            {
+                return Ok(body.data);
+            }
             let (_slot, probe) = self.slot().await;
             self.progress.request();
             let body = async {
@@ -753,7 +775,9 @@ fn job(
         repair,
         verify_article_offsets: rules.verify_article_offsets && inspection.is_none(),
         workload: rules.workload,
-        requests: Semaphore::new(rules.concurrency.max(1)),
+        requests: Arc::new(Semaphore::new(rules.concurrency.max(1))),
+        ahead: (rules.read_ahead && inspection.is_none() && !client.has_repair_lookup())
+            .then(ahead::Ahead::default),
         progress,
         blocklist: rules.blocklist.clone(),
         bodies: Mutex::default(),
@@ -818,8 +842,9 @@ async fn plan(
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
-    let firsts = join_all(nzb.files.iter().map(|f| {
+    let headers = join_all(nzb.files.iter().map(|f| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
+        let ids: Vec<String> = f.segments.iter().map(|s| s.id.clone()).collect();
         let distinct: HashSet<_> = f.segments.iter().map(|s| s.id.as_str()).collect();
         let parts = u32::try_from(n).ok().filter(|_| distinct.len() == n);
         async move {
@@ -833,12 +858,22 @@ async fn plan(
                 let listed = Expect::at(0).of_parts(parts);
                 body = fetch(&job, &id, Some(listed)).await?.or(body);
             }
+            for index in body.iter().flat_map(ahead::later_headers) {
+                if let Some(id) = ids.get(index) {
+                    job.ask_ahead(id);
+                }
+            }
             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
         }
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    }));
+    // Polled after the first articles, so those are asked for first.
+    let tails = async {
+        for f in data.iter().filter(|f| f.segments.len() > 1) {
+            job.ask_ahead(&f.segments[f.segments.len() - 1].id);
+        }
+    };
+    let (firsts, ()) = tokio::join!(headers, tails);
+    let firsts = firsts.into_iter().collect::<Result<Vec<_>, _>>()?;
     at.headers = Some(started.elapsed());
 
     job.step(Step::Par2, rest);

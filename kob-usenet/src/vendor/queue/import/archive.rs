@@ -13,6 +13,7 @@ use crate::vendor::archive::{Format, rar, sevenzip};
 use crate::vendor::core::crypt::{BLOCK, Crypt};
 use crate::vendor::core::{FileMeta, FilePart, MultipartFile, SlicedFile, media};
 
+use super::ahead;
 use super::articles::join_all;
 use super::{
     ArchiveSet, ArchiveType, DERIVATIONS, Encrypted, Error, Job, NameSource, Origin, Output,
@@ -372,6 +373,7 @@ async fn scan_rar(
     let mut scanner = rar::Scanner::new();
     let mut entries = Vec::new();
     let (mut at, mut buf) = (0, Vec::new());
+    let mut stride = 0;
     loop {
         match scanner
             .next(at, &buf)
@@ -396,10 +398,13 @@ async fn scan_rar(
                 // In RAR5, `volume.number` comes from the main header and no file header
                 // can follow a `split_after` entry in the same volume.
                 let stop = scanner.format() == Some(Format::Rar5) && entry.split_after;
+                stride = ahead::stride(&entry, at).max(stride);
+                let next = entry.data.end;
                 entries.push(entry);
                 if stop {
                     break;
                 }
+                job.ask_headers(&vol, next, stride);
             }
             rar::Step::Key(kdf) => {
                 job.note_set(set, |s| {
