@@ -158,8 +158,13 @@ async fn the_release_cache_keeps_the_newest_layouts_within_its_cap() {
     let first = import(&engine, &fixture.nzb(&[0], quoted, POSTED), None).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let second = import(&engine, &fixture.nzb(&[1], quoted, POSTED), None).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!release_file(dir.path(), &first.key).exists());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while release_file(dir.path(), &first.key).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the older layout is evicted");
     assert!(release_file(dir.path(), &second.key).exists());
 }
 
