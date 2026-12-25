@@ -6,6 +6,7 @@ mod nntp_diagnostic;
 mod nntp_drain;
 mod nntp_keep_warm;
 mod nntp_loopback;
+mod nntp_pace;
 mod nntp_part_count;
 mod nntp_patch;
 mod nntp_pool;

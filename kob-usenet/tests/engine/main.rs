@@ -5,6 +5,7 @@ mod flight;
 mod health;
 mod import;
 mod jobs;
+mod pace;
 mod range;
 mod reconfigure;
 mod records;

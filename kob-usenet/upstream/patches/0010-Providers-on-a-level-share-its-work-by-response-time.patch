@@ -1,0 +1,925 @@
+From 9fa630b04e64fe312da67405775a50b8040198ec Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Fri, 25 Dec 2026 20:36:21 +1100
+Subject: [PATCH] Providers on a level share its work by response time, and a
+ stuck article is asked of a quick peer
+
+---
+ crates/nntp/src/client.rs | 138 +++++++++++++++++++++++-
+ crates/nntp/src/lib.rs    |   1 +
+ crates/nntp/src/pace.rs   | 219 ++++++++++++++++++++++++++++++++++++++
+ crates/nntp/src/pool.rs   |  40 +++++++
+ crates/nntp/src/stats.rs  |   2 +
+ crates/nntp/tests/pace.rs | 153 ++++++++++++++++++++++++++
+ 6 files changed, 548 insertions(+), 5 deletions(-)
+ create mode 100644 crates/nntp/src/pace.rs
+ create mode 100644 crates/nntp/tests/pace.rs
+
+diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
+index 9e366b05..36ba7f87 100644
+--- a/crates/nntp/src/client.rs
++++ b/crates/nntp/src/client.rs
+@@ -1,4 +1,5 @@
+ use std::collections::HashMap;
++use std::pin::pin;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+ use std::time::{Duration, Instant};
+@@ -12,6 +13,7 @@ use crate::connection::validate_message_id;
+ use crate::downloads::{Demand, Downloads, Lane};
+ use crate::io_runtime::{IoRuntime, IoRuntimeStats};
+ use crate::missing::Missing;
++use crate::pace::{self, Limits};
+ use crate::pool::{
+     CachePolicy, Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool,
+     ProviderSlots, Tag, join_all,
+@@ -45,6 +47,10 @@ pub enum RepairKey<'a> {
+ 
+ /// Maximum times one request follows successive [`Client::retire`] swaps.
+ const MAX_RETIRE_MOVES: usize = 16;
++/// How often a request in flight checks whether its provider has stalled.
++const RESCUE_RECHECK: Duration = Duration::from_millis(250);
++/// No provider has a request yet; ids are `u16`.
++const NO_HOLDER: usize = usize::MAX;
+ 
+ /// One provider's pool and its place in the cascade.
+ pub struct Provider {
+@@ -86,6 +92,7 @@ pub struct Client {
+     providers: RwLock<Arc<[Entry]>>,
+     checks: checks::Checks,
+     strict_levels: bool,
++    by_pace: bool,
+     /// Every provider ever configured; the index is its id.
+     known: Mutex<Vec<Known>>,
+     missing: Missing,
+@@ -204,15 +211,18 @@ enum CircuitRank {
+ }
+ 
+ /// Lower first. Priority always wins, including when only a fallback has spare capacity.
++#[allow(clippy::struct_excessive_bools)] // Independent sort keys, compared in order.
+ #[derive(PartialEq, Eq, PartialOrd, Ord)]
+ struct Preference {
+     priority: u32,
+     circuit: CircuitRank,
++    sluggish: bool,
+     hedge: HedgeRank,
+     demoted: bool,
+     probe_not_due: bool,
+     saturated: bool,
+-    primary_load: usize,
++    /// Expected response time, weighted by load.
++    cost: u64,
+     fallback_load: usize,
+ }
+ 
+@@ -224,6 +234,7 @@ struct PreferenceQuery<'a> {
+     avoid: Option<u32>,
+     is_hedge: bool,
+     ramping: bool,
++    limits: &'a Limits,
+ }
+ 
+ impl Entry {
+@@ -236,6 +247,13 @@ impl Entry {
+         !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
+     }
+ 
++    /// Whether a peer on its level answers so much faster that this one only gets probes.
++    fn is_sluggish(&self, limits: &Limits) -> bool {
++        limits
++            .get(&self.provider.priority)
++            .is_some_and(|&limit| self.stats.pace.is_sluggish(limit))
++    }
++
+     fn preference(&self, query: &PreferenceQuery<'_>) -> Preference {
+         let PreferenceQuery {
+             workload,
+@@ -245,6 +263,7 @@ impl Entry {
+             avoid,
+             is_hedge,
+             ramping,
++            limits,
+         } = *query;
+         let pool = &self.provider.pool;
+         let stream = workload == Workload::Stream;
+@@ -261,7 +280,7 @@ impl Entry {
+         let priority = self.provider.priority;
+         // Background load on other sockets does not slow a stream read that has a
+         // free permit and socket; fall back to total load only when saturated.
+-        let (saturated, primary_load, fallback_load) = match workload {
++        let (saturated, load, fallback_load) = match workload {
+             Workload::Stream => {
+                 let saturated = !pool.stream_ready(lane, size, avoid, ramping);
+                 let fallback = if saturated { pool.busy_permille() } else { 0 };
+@@ -294,13 +313,18 @@ impl Entry {
+         Preference {
+             priority,
+             circuit,
++            sluggish: !due && self.is_sluggish(limits),
+             hedge,
+             demoted,
+             // Ordinary requests put a due breaker, login or stall probe first so a serving
+             // peer cannot starve recovery. A ready hedge prefers a serving peer.
+             probe_not_due: !due,
+             saturated,
+-            primary_load,
++            cost: if limits.is_empty() {
++                load as u64
++            } else {
++                pace::cost(self.stats.pace.expected(), load)
++            },
+             fallback_load,
+         }
+     }
+@@ -324,6 +348,7 @@ impl Client {
+             providers: RwLock::new(Arc::new([])),
+             checks: checks::Checks::default(),
+             strict_levels: false,
++            by_pace: false,
+             known: Mutex::default(),
+             missing: Missing::default(),
+             sink: Arc::default(),
+@@ -350,6 +375,30 @@ impl Client {
+         self
+     }
+ 
++    /// Shares a level's work by measured response time: the quickest provider first, the
++    /// others with what it has no room for, and a stalled one only probes until it recovers.
++    #[must_use]
++    pub const fn with_pace(mut self) -> Self {
++        self.by_pace = true;
++        self
++    }
++
++    /// Per level, how slow a provider may be next to the quickest one that can serve now.
++    /// Empty without [`with_pace`](Self::with_pace), which leaves load to decide.
++    fn limits(&self, providers: &[Entry]) -> Limits {
++        let mut best = Limits::new();
++        for entry in providers.iter().filter(|e| self.by_pace && e.eligible()) {
++            let expected = entry.stats.pace.expected();
++            best.entry(entry.provider.priority)
++                .and_modify(|best| *best = best.min(expected))
++                .or_insert(expected);
++        }
++        for best in best.values_mut() {
++            *best = pace::limit(*best);
++        }
++        best
++    }
++
+     /// Live utilization and sharding metrics for the dedicated NNTP I/O runtime, if enabled.
+     #[must_use]
+     pub fn io_runtime_stats(&self) -> Option<IoRuntimeStats> {
+@@ -834,6 +883,7 @@ impl Client {
+     fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
+         let providers = self.snapshot();
+         let head = hint.resolve(&providers);
++        let limits = self.limits(&providers);
+         providers
+             .iter()
+             .filter(|entry| {
+@@ -851,6 +901,7 @@ impl Client {
+                     avoid: hint.connection,
+                     is_hedge: true,
+                     ramping: false,
++                    limits: &limits,
+                 })
+             })
+             .min()
+@@ -1481,7 +1532,7 @@ impl Client {
+         let mut providers = self.snapshot();
+         let mut moves = 0;
+         loop {
+-            let outcome = self.cascade(&providers, command, message_id, &base).await;
++            let outcome = self.rescued(&providers, command, message_id, &base).await;
+             if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
+                 return outcome.result;
+             }
+@@ -1519,6 +1570,58 @@ impl Client {
+         }
+     }
+ 
++    /// [`cascade`](Self::cascade), and a second one once the provider holding the first turns
++    /// sluggish while a peer is quick; the first body wins. A reader's playback requests are
++    /// left to its own hedges.
++    async fn rescued(
++        &self,
++        providers: &Arc<[Entry]>,
++        command: Command,
++        message_id: &str,
++        base: &Tag,
++    ) -> CascadeOutcome {
++        let holder = AtomicUsize::new(NO_HOLDER);
++        let first = self.cascade(providers, command, message_id, base, &holder);
++        let hedged = base.hedge.is_some() || base.demand.is_some() || base.progress.is_some();
++        if !self.by_pace || command != Command::Body || hedged || base.run.is_some() {
++            return first.await;
++        }
++        let mut first = pin!(first);
++        loop {
++            match tokio::time::timeout(RESCUE_RECHECK, &mut first).await {
++                Ok(outcome) => return outcome,
++                Err(_) if self.is_stuck(providers, holder.load(Ordering::Relaxed)) => break,
++                Err(_) => {}
++            }
++        }
++        let unheld = AtomicUsize::new(NO_HOLDER);
++        let mut second = Box::pin(self.cascade(providers, command, message_id, base, &unheld));
++        tokio::select! {
++            outcome = &mut first => match outcome.result {
++                Ok(_) => outcome,
++                Err(_) => second.await,
++            },
++            outcome = &mut second => match outcome.result {
++                Ok(_) => outcome,
++                Err(_) => first.await,
++            },
++        }
++    }
++
++    /// Whether the provider holding a request is sluggish and a quick peer could take it.
++    fn is_stuck(&self, providers: &[Entry], holder: usize) -> bool {
++        let Some(holder) = providers.iter().find(|e| usize::from(e.id) == holder) else {
++            return false;
++        };
++        let limits = self.limits(providers);
++        holder.is_sluggish(&limits)
++            && providers.iter().any(|e| {
++                e.provider.priority == holder.provider.priority
++                    && e.eligible()
++                    && !e.is_sluggish(&limits)
++            })
++    }
++
+     /// One pass of [`request`](Self::request) over `providers`; also reports the provider
+     /// stats to blame if this error is returned to the caller, and whether any provider
+     /// was skipped because its pool was retired.
+@@ -1529,6 +1632,7 @@ impl Client {
+         command: Command,
+         message_id: &str,
+         base: &Tag,
++        holder: &AtomicUsize,
+     ) -> CascadeOutcome {
+         let workload = base.workload;
+         if providers.is_empty() {
+@@ -1550,6 +1654,7 @@ impl Client {
+         };
+         let size = base.probe.as_ref().map(|probe| probe.size);
+         let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
++        let limits = self.limits(providers);
+         let query = PreferenceQuery {
+             workload,
+             lane,
+@@ -1558,6 +1663,7 @@ impl Client {
+             avoid: hint.connection,
+             is_hedge,
+             ramping,
++            limits: &limits,
+         };
+         let mut order: Vec<_> = providers.iter().collect();
+         order.sort_by_cached_key(|entry| entry.preference(&query));
+@@ -1575,6 +1681,8 @@ impl Client {
+                 force,
+                 track_stall,
+                 is_hedge,
++                limits: &limits,
++                holder,
+             };
+             let mut start = 0;
+             while start < order.len() {
+@@ -1693,6 +1801,7 @@ impl Client {
+         peers: &[&Entry],
+         message_id: &str,
+         missed: &[&str],
++        limits: &Limits,
+         ready: Option<(Option<u32>, Option<u32>)>,
+     ) -> bool {
+         peers.iter().any(|other| {
+@@ -1706,6 +1815,7 @@ impl Client {
+                 && !other.provider.pool.blocked()
+                 && other.breaker.may_attempt(false)
+                 && other.stall.may_attempt(false)
++                && !other.is_sluggish(limits)
+                 && ready.is_none_or(|(size, avoid)| {
+                     other
+                         .provider
+@@ -1760,12 +1870,13 @@ impl Client {
+         let has_peer = req.track_stall
+             && !req.force
+             && !entry.breaker.probe_due()
+-            && self.has_same_priority_peer(peers, req.message_id, &state.missed, None);
++            && self.has_same_priority_peer(peers, req.message_id, &state.missed, req.limits, None);
+         let peer_ready = || {
+             self.has_same_priority_peer(
+                 peers,
+                 req.message_id,
+                 &state.missed,
++                req.limits,
+                 Some((req.size, req.avoid)),
+             )
+         };
+@@ -1784,19 +1895,33 @@ impl Client {
+                     && !other.provider.pool.exhausted()
+                     && !other.provider.pool.blocked()
+                     && other.breaker.may_attempt(false)
++                    && !other.is_sluggish(req.limits)
+                     && other
+                         .provider
+                         .pool
+                         .background_ready_for(req.size, held_shared)
+             })
+         };
++        let outpaced = || {
++            entry.is_sluggish(req.limits)
++                && self.has_same_priority_peer(
++                    peers,
++                    req.message_id,
++                    &state.missed,
++                    req.limits,
++                    None,
++                )
++        };
+         let guard = FetchGuard {
++            outpaced: (!req.force && !peers.is_empty())
++                .then_some(&outpaced as &(dyn Fn() -> bool + Sync)),
+             breaker: &entry.breaker,
+             force: req.force,
+             stall: req.track_stall.then_some((&entry.stall, defer)),
+             peer_ready: has_peer.then_some(&peer_ready as &(dyn Fn() -> bool + Sync)),
+             bg_peer_ready: check_bg_peer.then_some(&bg_peer_ready as crate::pool::BgPeerReady<'_>),
+         };
++        req.holder.store(entry.id.into(), Ordering::Relaxed);
+         let guarded = entry
+             .provider
+             .pool
+@@ -1937,6 +2062,9 @@ struct CascadeReq<'a> {
+     force: bool,
+     track_stall: bool,
+     is_hedge: bool,
++    limits: &'a Limits,
++    /// Set to the provider being asked.
++    holder: &'a AtomicUsize,
+ }
+ 
+ #[derive(Default)]
+diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
+index f074e91f..fe47b942 100644
+--- a/crates/nntp/src/lib.rs
++++ b/crates/nntp/src/lib.rs
+@@ -10,6 +10,7 @@ mod downloads;
+ pub mod framing;
+ mod io_runtime;
+ mod missing;
++mod pace;
+ pub mod patch;
+ mod pool;
+ mod resolve;
+diff --git a/crates/nntp/src/pace.rs b/crates/nntp/src/pace.rs
+new file mode 100644
+index 00000000..e6fb5fdd
+--- /dev/null
++++ b/crates/nntp/src/pace.rs
+@@ -0,0 +1,219 @@
++//! How quickly each provider answers right now, so providers on one level share the work
++//! by speed and a stalled one stops getting it long before its requests time out.
++
++use std::collections::BTreeMap;
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++
++use crate::sim::Instant;
++
++/// Differences below this are noise: providers this fast are ranked by load alone.
++const FLOOR: f64 = 0.05;
++/// About the longest a request lives before its read budget ends.
++const CEILING: f64 = 30.0;
++/// Weight of a new sample against the estimate.
++const WEIGHT: f64 = 0.15;
++/// An estimate nobody refreshes halves this often, so a slow provider is tried again.
++const HALF_LIFE: f64 = 15.0;
++/// A provider is sluggish past both this and [`RATIO`] times the best on its level.
++const SLUGGISH: f64 = 1.0;
++const RATIO: f64 = 4.0;
++/// Requests a provider last seen sluggish gets at a time until one of them is quick.
++const PROBES: usize = 2;
++
++pub(crate) struct Pace {
++    epoch: Instant,
++    state: Mutex<State>,
++}
++
++/// In seconds; instants count from [`Pace::epoch`].
++#[derive(Default)]
++struct State {
++    estimate: f64,
++    sampled: Option<f64>,
++    waiting: usize,
++    /// Sum of the waiting requests' start times.
++    started: f64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum End {
++    Served,
++    /// Missing, damaged or failed: a round trip spent for nothing.
++    Fruitless,
++    /// The caller left; the request took at least this long.
++    Left,
++}
++
++/// One BODY in flight. Its age counts against the provider until it ends.
++pub(crate) struct Waiting {
++    pace: Arc<Pace>,
++    started: f64,
++}
++
++/// Per priority level, the response time past which a provider is sluggish.
++pub(crate) type Limits = BTreeMap<u32, f64>;
++
++impl Default for Pace {
++    fn default() -> Self {
++        Self {
++            epoch: Instant::now(),
++            state: Mutex::default(),
++        }
++    }
++}
++
++impl Pace {
++    pub(crate) fn begin(self: &Arc<Self>) -> Waiting {
++        let started = self.now();
++        let mut state = self.lock();
++        state.waiting += 1;
++        state.started += started;
++        drop(state);
++        Waiting {
++            pace: Arc::clone(self),
++            started,
++        }
++    }
++
++    /// Expected seconds until this provider delivers an article.
++    pub(crate) fn expected(&self) -> f64 {
++        self.lock().expected(self.now())
++    }
++
++    pub(crate) fn is_sluggish(&self, limit: f64) -> bool {
++        self.lock().is_sluggish(limit, self.now())
++    }
++
++    fn now(&self) -> f64 {
++        self.epoch.elapsed().as_secs_f64()
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++}
++
++/// The limit a level's quickest provider sets for the others.
++pub(crate) fn limit(best: f64) -> f64 {
++    (best * RATIO).max(SLUGGISH)
++}
++
++/// Ranks by speed and lets load decide between providers about as fast: a full pool costs
++/// twice an idle one.
++#[allow(
++    clippy::cast_possible_truncation,
++    clippy::cast_sign_loss,
++    clippy::cast_precision_loss
++)]
++// Under a minute in microseconds, times at most a few thousand.
++pub(crate) fn cost(expected: f64, busy_permille: usize) -> u64 {
++    (expected * 1e6) as u64 * (1000 + busy_permille as u64)
++}
++
++impl State {
++    fn faded(&self, now: f64) -> f64 {
++        self.sampled.map_or(0.0, |at| {
++            self.estimate * 0.5_f64.powf((now - at).max(0.0) / HALF_LIFE)
++        })
++    }
++
++    #[allow(clippy::cast_precision_loss)] // Requests in flight, far below 2^52.
++    fn expected(&self, now: f64) -> f64 {
++        let age = if self.waiting == 0 {
++            0.0
++        } else {
++            now - self.started / self.waiting as f64
++        };
++        self.faded(now).max(age).clamp(FLOOR, CEILING)
++    }
++
++    fn is_sluggish(&self, limit: f64, now: f64) -> bool {
++        self.expected(now) > limit || (self.estimate > limit && self.waiting >= PROBES)
++    }
++
++    fn sample(&mut self, end: End, took: f64, now: f64) {
++        let current = self.faded(now);
++        let took = match end {
++            End::Served => took,
++            End::Fruitless => took.max(2.0 * current.max(FLOOR)),
++            End::Left if took > current => took,
++            End::Left => return,
++        }
++        .min(CEILING);
++        self.estimate = if self.sampled.is_some() {
++            WEIGHT.mul_add(took - current, current)
++        } else {
++            took
++        };
++        self.sampled = Some(now);
++    }
++}
++
++impl Waiting {
++    pub(crate) fn end(self, end: End) {
++        let now = self.pace.now();
++        self.pace.lock().sample(end, now - self.started, now);
++    }
++}
++
++impl Drop for Waiting {
++    fn drop(&mut self) {
++        let mut state = self.pace.lock();
++        state.waiting -= 1;
++        // Restarted at zero so rounding never adds up.
++        state.started = if state.waiting == 0 {
++            0.0
++        } else {
++            state.started - self.started
++        };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sampled(samples: &[(End, f64)]) -> State {
++        let mut state = State::default();
++        for &(end, took) in samples {
++            state.sample(end, took, 0.0);
++        }
++        state
++    }
++
++    #[test]
++    fn waiting_requests_count_before_they_end() {
++        let mut state = sampled(&[(End::Served, 0.2)]);
++        state.waiting = 4;
++        assert!(!state.is_sluggish(1.0, 0.9));
++        assert!(state.is_sluggish(1.0, 1.1));
++    }
++
++    #[test]
++    fn a_sluggish_provider_is_probed_after_a_while_and_one_quick_answer_clears_it() {
++        let mut state = sampled(&[(End::Fruitless, 8.0)]);
++        assert!(state.is_sluggish(1.0, 1.0));
++        let later = 60.0;
++        assert!(!state.is_sluggish(1.0, later));
++        state.waiting = PROBES;
++        state.started = later * 2.0;
++        assert!(state.is_sluggish(1.0, later));
++        state.sample(End::Served, 0.2, later);
++        assert!(!state.is_sluggish(1.0, later));
++    }
++
++    #[test]
++    fn a_quick_miss_does_not_look_fast() {
++        let missing = sampled(&[(End::Fruitless, 0.01); 20]);
++        let serving = sampled(&[(End::Served, 0.06); 20]);
++        assert!(missing.expected(0.0) > serving.expected(0.0));
++    }
++
++    #[test]
++    fn a_caller_that_leaves_early_says_nothing() {
++        let state = sampled(&[(End::Served, 0.5), (End::Left, 0.1)]);
++        assert!((state.expected(0.0) - 0.5).abs() < 1e-9);
++        let state = sampled(&[(End::Served, 0.5), (End::Left, 5.0)]);
++        assert!(state.expected(0.0) > 0.5);
++    }
++}
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index 7f703f9f..f87ef84d 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -17,6 +17,7 @@ use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_i
+ use crate::downloads::{self, Demand, Downloads, Lane, Permit};
+ use crate::framing::write_command;
+ use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
++use crate::pace::{End, Waiting as InFlight};
+ use crate::sim::Instant;
+ use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
+ use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
+@@ -53,6 +54,8 @@ const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
+ /// How often a background request parked behind retired sockets rechecks whether a busy
+ /// same-priority peer has freed capacity.
+ const BG_PEER_RECHECK: Duration = Duration::from_millis(50);
++/// How often a request waiting for a slot checks whether its provider has stalled.
++const OUTPACED_RECHECK: Duration = Duration::from_millis(250);
+ /// Playback waits at most this long (or half the endpoint timeout) for a new connection
+ /// while another is live, then pipelines on that one.
+ const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
+@@ -878,6 +881,11 @@ impl Tag {
+         run: None,
+     };
+ 
++    fn in_flight(&self, command: Command) -> Option<InFlight> {
++        let stats = self.stats.as_ref().filter(|_| command == Command::Body)?;
++        Some(stats.pace.begin())
++    }
++
+     fn step(&self, step: Step) {
+         if let Some(probe) = &self.probe {
+             probe.step(step);
+@@ -901,6 +909,8 @@ struct Request {
+     tag: Tag,
+     started: Instant,
+     recorded: bool,
++    /// Its wait, counted in the provider's response time.
++    pace: Option<InFlight>,
+     /// Released before a diagnostic completion is sent, so its owner can refill at once.
+     ticket: Option<Ticket>,
+     /// A diagnostic request pinned to one worker; its completion goes to the lease.
+@@ -1036,6 +1046,7 @@ impl Request {
+             tag: Tag::UNTRACKED,
+             started: Instant::now(),
+             recorded: false,
++            pace: None,
+             ticket: None,
+             diag: None,
+         };
+@@ -1172,6 +1183,13 @@ impl Request {
+ 
+     fn record(&mut self, outcome: Outcome, bytes: u32, decode: Duration) {
+         self.recorded = true;
++        if let Some(pace) = self.pace.take() {
++            pace.end(match outcome {
++                Outcome::Retrieved => End::Served,
++                Outcome::Cancelled => End::Left,
++                _ => End::Fruitless,
++            });
++        }
+         if let Some(stats) = &self.tag.stats {
+             stats.record(self.tag.workload, outcome, bytes, self.started.elapsed());
+         }
+@@ -1201,6 +1219,7 @@ impl Drop for Request {
+             // Re-dispatched, so not a provider failure; the error that ended the
+             // connection is counted on the request it hit.
+             self.tag.stats = None;
++            self.pace = None;
+             self.record(Outcome::NotRetrieved(Reason::Network), 0, Duration::ZERO);
+         }
+     }
+@@ -1301,6 +1320,8 @@ pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>)
+ 
+ #[derive(Clone, Copy)]
+ pub(crate) struct FetchGuard<'a> {
++    /// Whether a peer now answers so much faster that waiting for a slot here is a loss.
++    pub(crate) outpaced: Option<&'a (dyn Fn() -> bool + Sync)>,
+     pub(crate) breaker: &'a Arc<Breaker>,
+     pub(crate) force: bool,
+     /// Playback stall guard paired with `defer_if_demoted` (only set when an eligible
+@@ -2138,6 +2159,7 @@ impl Pool {
+             command: Command::Body,
+             message_id: message_id.to_owned(),
+             reply: Some(tx),
++            pace: tag.in_flight(Command::Body),
+             tag,
+             started: Instant::now(),
+             recorded: false,
+@@ -2420,6 +2442,7 @@ impl Pool {
+                 .filter(|&(_, defer)| defer && not_probing)
+                 .map(|(s, _)| s);
+             let peer_ready = guard.and_then(|g| g.peer_ready).filter(|_| not_probing);
++            let outpaced = guard.and_then(|g| g.outpaced).filter(|_| not_probing);
+             // A route change, circuit trip, or playback demotion wakes waiters parked in
+             // admission so they move immediately onto healthy peers without holding permits.
+             let waiting = Waiting::enter(tag.probe.as_ref(), provider);
+@@ -2439,6 +2462,12 @@ impl Pool {
+                             None => std::future::pending().await,
+                         }
+                     } => Acquire::Deferred,
++                    () = async {
++                        match outpaced {
++                            Some(outpaced) => wait_until_outpaced(outpaced).await,
++                            None => std::future::pending().await,
++                        }
++                    } => Acquire::Deferred,
+                     permits = async {
+                         let pool_permit = self
+                             .admission
+@@ -2600,6 +2629,7 @@ impl Pool {
+                 },
+                 started: Instant::now(),
+                 recorded: false,
++                pace: tag.in_flight(command),
+                 ticket: Some(ticket),
+                 diag: None,
+             };
+@@ -3923,6 +3953,7 @@ impl Pool {
+             },
+             started: Instant::now(),
+             recorded: false,
++            pace: None,
+             ticket: Some(ticket),
+             diag: Some(Box::new(diag)),
+         };
+@@ -4969,6 +5000,15 @@ async fn wait_until_skipped(breaker: &Breaker) {
+     }
+ }
+ 
++async fn wait_until_outpaced(outpaced: &(dyn Fn() -> bool + Sync)) {
++    loop {
++        tokio::time::sleep(OUTPACED_RECHECK).await;
++        if outpaced() {
++            return;
++        }
++    }
++}
++
+ async fn wait_until_deferred(stall: &StallGuard) {
+     loop {
+         let mut notified = pin!(stall.notified());
+diff --git a/crates/nntp/src/stats.rs b/crates/nntp/src/stats.rs
+index 3667fa3c..8bee593b 100644
+--- a/crates/nntp/src/stats.rs
++++ b/crates/nntp/src/stats.rs
+@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
+ 
+ use infinidysk_core::trace::{Outcome, Reason};
+ 
++use crate::pace::Pace;
+ use crate::{ConnectionStats, Error};
+ 
+ /// Who asked, so playback is not drowned out by imports and health checks.
+@@ -49,6 +50,7 @@ pub(crate) struct Stats {
+     trips: AtomicU64,
+     /// Last warning and warnings held back since, by reply code (`None`: malformed).
+     unexpected: Mutex<HashMap<Option<u16>, (Instant, u64)>>,
++    pub(crate) pace: Arc<Pace>,
+ }
+ 
+ impl Stats {
+diff --git a/crates/nntp/tests/pace.rs b/crates/nntp/tests/pace.rs
+new file mode 100644
+index 00000000..d076ec63
+--- /dev/null
++++ b/crates/nntp/tests/pace.rs
+@@ -0,0 +1,153 @@
++#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
++
++//! Providers on one level share the work by how fast they answer.
++
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload};
++use infinidysk_testkit::{Corpus, LoopbackServer};
++use tokio::task::JoinSet;
++
++const SIZE: usize = 10_000;
++const CONNECTIONS: usize = 4;
++const STALL: Duration = Duration::from_secs(20);
++
++fn provider(server: &LoopbackServer, key: &str) -> Provider {
++    let endpoint = Endpoint::new(
++        "127.0.0.1",
++        server.addr().port(),
++        TlsMode::Plain,
++        None,
++        Duration::from_secs(10),
++    )
++    .unwrap();
++    let config = PoolConfig {
++        max_connections: CONNECTIONS,
++        pipeline_depth: 1,
++        idle_timeout: Duration::from_secs(30),
++        min_connections: 0,
++    };
++    Provider {
++        pool: Pool::new(endpoint, config, Downloads::new(16)).unwrap(),
++        key: key.to_owned(),
++        name: key.to_owned(),
++        priority: 0,
++        backbone: None,
++    }
++}
++
++async fn slowed(corpus: &Corpus, delay: Duration) -> LoopbackServer {
++    let server = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    for article in &corpus.articles {
++        server.stall_article(&article.message_id, usize::MAX, delay);
++    }
++    server
++}
++
++/// Reads every article, `lanes` at a time.
++async fn read(client: &Arc<Client>, corpus: &Arc<Corpus>, workload: Workload, lanes: usize) {
++    let mut running = JoinSet::new();
++    for lane in 0..lanes {
++        let (client, corpus) = (Arc::clone(client), Arc::clone(corpus));
++        running.spawn(async move {
++            for article in corpus.articles.iter().skip(lane).step_by(lanes) {
++                let id = &article.message_id;
++                client.body(id, workload, None).await.unwrap();
++            }
++        });
++    }
++    while let Some(lane) = running.join_next().await {
++        lane.unwrap();
++    }
++}
++
++#[tokio::test]
++async fn the_faster_provider_serves_most_articles() {
++    for workload in [Workload::Stream, Workload::Queue] {
++        let corpus = Arc::new(Corpus::generate(1025, 60, SIZE));
++        let slow = slowed(&corpus, Duration::from_millis(400)).await;
++        let fast = slowed(&corpus, Duration::from_millis(20)).await;
++        let client =
++            Arc::new(Client::new([provider(&slow, "slow"), provider(&fast, "fast")]).with_pace());
++        read(&client, &corpus, workload, 2).await;
++        assert!(slow.body_commands() >= 1, "{workload:?}: never measured");
++        assert!(
++            slow.body_commands() <= 10,
++            "{workload:?}: {} went to the slow provider",
++            slow.body_commands()
++        );
++    }
++}
++
++#[tokio::test]
++async fn a_stalled_provider_stops_getting_work_before_its_requests_time_out() {
++    for workload in [Workload::Stream, Workload::Queue] {
++        let corpus = Arc::new(Corpus::generate(1025, 200, SIZE));
++        let stalled = slowed(&corpus, STALL).await;
++        let healthy = slowed(&corpus, Duration::from_millis(100)).await;
++        let client = Arc::new(
++            Client::new([provider(&stalled, "stalled"), provider(&healthy, "healthy")]).with_pace(),
++        );
++        // More lanes than the healthy provider has connections, so there is overflow.
++        let lanes = 3 * CONNECTIONS;
++        let started = Instant::now();
++        let _ = tokio::time::timeout(
++            Duration::from_secs(8),
++            read(&client, &corpus, workload, lanes),
++        )
++        .await;
++        assert!(
++            stalled.body_commands() <= CONNECTIONS + 2,
++            "{workload:?}: {} went to the stalled provider",
++            stalled.body_commands()
++        );
++        assert!(
++            healthy.body_commands() >= 100,
++            "{workload:?}: {} in {:?}",
++            healthy.body_commands(),
++            started.elapsed()
++        );
++    }
++}
++
++#[tokio::test]
++async fn a_provider_that_lacks_everything_is_asked_last() {
++    let corpus = Arc::new(Corpus::generate(1025, 60, SIZE));
++    let empty = LoopbackServer::start(Vec::new()).await.unwrap();
++    let full = slowed(&corpus, Duration::from_millis(60)).await;
++    let client =
++        Arc::new(Client::new([provider(&empty, "empty"), provider(&full, "full")]).with_pace());
++    read(&client, &corpus, Workload::Queue, 2).await;
++    assert!(empty.body_commands() <= 20, "{}", empty.body_commands());
++}
++
++#[tokio::test]
++async fn an_article_stuck_on_a_silent_provider_is_asked_of_a_quick_one() {
++    for workload in Workload::ALL {
++        let corpus = Corpus::generate(1025, 1, SIZE);
++        let stalled = slowed(&corpus, STALL).await;
++        let quick = slowed(&corpus, Duration::from_millis(20)).await;
++        let client =
++            Client::new([provider(&stalled, "stalled"), provider(&quick, "quick")]).with_pace();
++        let id = &corpus.articles[0].message_id;
++        let started = Instant::now();
++        let body = client.body(id, workload, None).await.unwrap();
++        assert_eq!(body.data, corpus.data);
++        let took = started.elapsed();
++        assert!(took < Duration::from_secs(3), "{workload:?}: {took:?}");
++        assert_eq!(quick.body_commands(), 1, "{workload:?}");
++    }
++}
++
++#[tokio::test]
++async fn a_lone_slow_provider_is_asked_once() {
++    let corpus = Corpus::generate(1025, 1, SIZE);
++    let slow = slowed(&corpus, Duration::from_secs(3)).await;
++    let client = Client::new([provider(&slow, "slow")]).with_pace();
++    let id = &corpus.articles[0].message_id;
++    client.body(id, Workload::Queue, None).await.unwrap();
++    assert_eq!(slow.body_commands(), 1);
++}
+-- 
+2.56.1
+

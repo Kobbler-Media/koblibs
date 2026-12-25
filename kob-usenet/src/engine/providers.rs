@@ -26,7 +26,7 @@ impl Providers {
         let providers = accounts.build(&servers, &shape)?;
         let built = providers.iter().map(|p| p.key.clone()).collect();
         Ok(Self {
-            client: Arc::new(Client::new(providers).with_strict_levels()),
+            client: Arc::new(Client::new(providers).with_strict_levels().with_pace()),
             store,
             servers: RwLock::new(servers),
             accounts,

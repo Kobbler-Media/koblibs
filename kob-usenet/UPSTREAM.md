@@ -45,6 +45,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 | 7 | `Rules::workload` and `concurrency`, `Output::crc32`, `Inspection::blocked` and `only_blocked` | A viewer waits on a stream import; the downloader checks members and refuses executable-only releases early |
 | 8 | `Expect::of_parts` and `Segments::total`: an article must belong to a post with that many parts | One id can name another file's article of the same place and size (#1915), which was served as this one |
 | 9 | Read-ahead past the first four articles, and every copy made ahead, also leaves the warm connections free, up to an eighth of the pool | The first seek beside a cache-ahead that fills the line took 4.7 s instead of 1.6 |
+| 10 | `Client::with_pace`: providers on one level are ranked by measured response time, a stalled one gets only probes, and an article stuck on it is asked of a quick peer | Upstream balances by load and demotes for playback only, so a provider that accepted requests and never answered held a download at 1 MB/s beside idle accounts |
 
 `Segments::total` is not in upstream's blob format; `src/store.rs` keeps it beside the blob.
 

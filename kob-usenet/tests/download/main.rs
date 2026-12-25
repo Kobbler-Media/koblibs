@@ -19,6 +19,7 @@ mod nested_names;
 mod nzb;
 mod obfuscated;
 mod outage;
+mod pace;
 #[allow(dead_code)]
 #[path = "../common/par2.rs"]
 mod par2;

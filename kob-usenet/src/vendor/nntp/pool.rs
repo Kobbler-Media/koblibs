@@ -17,6 +17,7 @@ use crate::vendor::nntp::connection::{ConnectionStats, Link, Phase, Timing, vali
 use crate::vendor::nntp::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::vendor::nntp::framing::write_command;
 use crate::vendor::nntp::io_runtime::{IoRuntime, ShardContext, ShardLease};
+use crate::vendor::nntp::pace::{End, Waiting as InFlight};
 use crate::vendor::nntp::sim::Instant;
 use crate::vendor::nntp::stall::{
     PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome,
@@ -55,6 +56,8 @@ const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
 /// How often a background request parked behind retired sockets rechecks whether a busy
 /// same-priority peer has freed capacity.
 const BG_PEER_RECHECK: Duration = Duration::from_millis(50);
+/// How often a request waiting for a slot checks whether its provider has stalled.
+const OUTPACED_RECHECK: Duration = Duration::from_millis(250);
 /// Playback waits at most this long (or half the endpoint timeout) for a new connection
 /// while another is live, then pipelines on that one.
 const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
@@ -880,6 +883,11 @@ impl Tag {
         run: None,
     };
 
+    fn in_flight(&self, command: Command) -> Option<InFlight> {
+        let stats = self.stats.as_ref().filter(|_| command == Command::Body)?;
+        Some(stats.pace.begin())
+    }
+
     fn step(&self, step: Step) {
         if let Some(probe) = &self.probe {
             probe.step(step);
@@ -903,6 +911,8 @@ struct Request {
     tag: Tag,
     started: Instant,
     recorded: bool,
+    /// Its wait, counted in the provider's response time.
+    pace: Option<InFlight>,
     /// Released before a diagnostic completion is sent, so its owner can refill at once.
     ticket: Option<Ticket>,
     /// A diagnostic request pinned to one worker; its completion goes to the lease.
@@ -1038,6 +1048,7 @@ impl Request {
             tag: Tag::UNTRACKED,
             started: Instant::now(),
             recorded: false,
+            pace: None,
             ticket: None,
             diag: None,
         };
@@ -1174,6 +1185,13 @@ impl Request {
 
     fn record(&mut self, outcome: Outcome, bytes: u32, decode: Duration) {
         self.recorded = true;
+        if let Some(pace) = self.pace.take() {
+            pace.end(match outcome {
+                Outcome::Retrieved => End::Served,
+                Outcome::Cancelled => End::Left,
+                _ => End::Fruitless,
+            });
+        }
         if let Some(stats) = &self.tag.stats {
             stats.record(self.tag.workload, outcome, bytes, self.started.elapsed());
         }
@@ -1203,6 +1221,7 @@ impl Drop for Request {
             // Re-dispatched, so not a provider failure; the error that ended the
             // connection is counted on the request it hit.
             self.tag.stats = None;
+            self.pace = None;
             self.record(Outcome::NotRetrieved(Reason::Network), 0, Duration::ZERO);
         }
     }
@@ -1303,6 +1322,8 @@ pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>) 
 
 #[derive(Clone, Copy)]
 pub(crate) struct FetchGuard<'a> {
+    /// Whether a peer now answers so much faster that waiting for a slot here is a loss.
+    pub(crate) outpaced: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub(crate) breaker: &'a Arc<Breaker>,
     pub(crate) force: bool,
     /// Playback stall guard paired with `defer_if_demoted` (only set when an eligible
@@ -2140,6 +2161,7 @@ impl Pool {
             command: Command::Body,
             message_id: message_id.to_owned(),
             reply: Some(tx),
+            pace: tag.in_flight(Command::Body),
             tag,
             started: Instant::now(),
             recorded: false,
@@ -2422,6 +2444,7 @@ impl Pool {
                 .filter(|&(_, defer)| defer && not_probing)
                 .map(|(s, _)| s);
             let peer_ready = guard.and_then(|g| g.peer_ready).filter(|_| not_probing);
+            let outpaced = guard.and_then(|g| g.outpaced).filter(|_| not_probing);
             // A route change, circuit trip, or playback demotion wakes waiters parked in
             // admission so they move immediately onto healthy peers without holding permits.
             let waiting = Waiting::enter(tag.probe.as_ref(), provider);
@@ -2438,6 +2461,12 @@ impl Pool {
                     () = async {
                         match watch_stall {
                             Some(stall) => wait_until_deferred(stall).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Acquire::Deferred,
+                    () = async {
+                        match outpaced {
+                            Some(outpaced) => wait_until_outpaced(outpaced).await,
                             None => std::future::pending().await,
                         }
                     } => Acquire::Deferred,
@@ -2602,6 +2631,7 @@ impl Pool {
                 },
                 started: Instant::now(),
                 recorded: false,
+                pace: tag.in_flight(command),
                 ticket: Some(ticket),
                 diag: None,
             };
@@ -3925,6 +3955,7 @@ impl Pool {
             },
             started: Instant::now(),
             recorded: false,
+            pace: None,
             ticket: Some(ticket),
             diag: Some(Box::new(diag)),
         };
@@ -4971,6 +5002,15 @@ async fn wait_until_skipped(breaker: &Breaker) {
             return;
         }
         notified.await;
+    }
+}
+
+async fn wait_until_outpaced(outpaced: &(dyn Fn() -> bool + Sync)) {
+    loop {
+        tokio::time::sleep(OUTPACED_RECHECK).await;
+        if outpaced() {
+            return;
+        }
     }
 }
 

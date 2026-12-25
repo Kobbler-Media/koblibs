@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::vendor::core::trace::{Outcome, Reason};
 
+use crate::vendor::nntp::pace::Pace;
 use crate::vendor::nntp::{ConnectionStats, Error};
 
 /// Who asked, so playback is not drowned out by imports and health checks.
@@ -49,6 +50,7 @@ pub(crate) struct Stats {
     trips: AtomicU64,
     /// Last warning and warnings held back since, by reply code (`None`: malformed).
     unexpected: Mutex<HashMap<Option<u16>, (Instant, u64)>>,
+    pub(crate) pace: Arc<Pace>,
 }
 
 impl Stats {

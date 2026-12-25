@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use crate::vendor::nntp::connection::validate_message_id;
 use crate::vendor::nntp::downloads::{Demand, Downloads, Lane};
 use crate::vendor::nntp::io_runtime::{IoRuntime, IoRuntimeStats};
 use crate::vendor::nntp::missing::Missing;
+use crate::vendor::nntp::pace::{self, Limits};
 use crate::vendor::nntp::pool::{
     CachePolicy, Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool,
     ProviderSlots, Tag, join_all,
@@ -45,6 +47,10 @@ pub enum RepairKey<'a> {
 
 /// Maximum times one request follows successive [`Client::retire`] swaps.
 const MAX_RETIRE_MOVES: usize = 16;
+/// How often a request in flight checks whether its provider has stalled.
+const RESCUE_RECHECK: Duration = Duration::from_millis(250);
+/// No provider has a request yet; ids are `u16`.
+const NO_HOLDER: usize = usize::MAX;
 
 /// One provider's pool and its place in the cascade.
 pub struct Provider {
@@ -86,6 +92,7 @@ pub struct Client {
     providers: RwLock<Arc<[Entry]>>,
     checks: checks::Checks,
     strict_levels: bool,
+    by_pace: bool,
     /// Every provider ever configured; the index is its id.
     known: Mutex<Vec<Known>>,
     missing: Missing,
@@ -204,15 +211,18 @@ enum CircuitRank {
 }
 
 /// Lower first. Priority always wins, including when only a fallback has spare capacity.
+#[allow(clippy::struct_excessive_bools)] // Independent sort keys, compared in order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Preference {
     priority: u32,
     circuit: CircuitRank,
+    sluggish: bool,
     hedge: HedgeRank,
     demoted: bool,
     probe_not_due: bool,
     saturated: bool,
-    primary_load: usize,
+    /// Expected response time, weighted by load.
+    cost: u64,
     fallback_load: usize,
 }
 
@@ -224,6 +234,7 @@ struct PreferenceQuery<'a> {
     avoid: Option<u32>,
     is_hedge: bool,
     ramping: bool,
+    limits: &'a Limits,
 }
 
 impl Entry {
@@ -236,6 +247,13 @@ impl Entry {
         !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
     }
 
+    /// Whether a peer on its level answers so much faster that this one only gets probes.
+    fn is_sluggish(&self, limits: &Limits) -> bool {
+        limits
+            .get(&self.provider.priority)
+            .is_some_and(|&limit| self.stats.pace.is_sluggish(limit))
+    }
+
     fn preference(&self, query: &PreferenceQuery<'_>) -> Preference {
         let PreferenceQuery {
             workload,
@@ -245,6 +263,7 @@ impl Entry {
             avoid,
             is_hedge,
             ramping,
+            limits,
         } = *query;
         let pool = &self.provider.pool;
         let stream = workload == Workload::Stream;
@@ -261,7 +280,7 @@ impl Entry {
         let priority = self.provider.priority;
         // Background load on other sockets does not slow a stream read that has a
         // free permit and socket; fall back to total load only when saturated.
-        let (saturated, primary_load, fallback_load) = match workload {
+        let (saturated, load, fallback_load) = match workload {
             Workload::Stream => {
                 let saturated = !pool.stream_ready(lane, size, avoid, ramping);
                 let fallback = if saturated { pool.busy_permille() } else { 0 };
@@ -294,13 +313,18 @@ impl Entry {
         Preference {
             priority,
             circuit,
+            sluggish: !due && self.is_sluggish(limits),
             hedge,
             demoted,
             // Ordinary requests put a due breaker, login or stall probe first so a serving
             // peer cannot starve recovery. A ready hedge prefers a serving peer.
             probe_not_due: !due,
             saturated,
-            primary_load,
+            cost: if limits.is_empty() {
+                load as u64
+            } else {
+                pace::cost(self.stats.pace.expected(), load)
+            },
             fallback_load,
         }
     }
@@ -324,6 +348,7 @@ impl Client {
             providers: RwLock::new(Arc::new([])),
             checks: checks::Checks::default(),
             strict_levels: false,
+            by_pace: false,
             known: Mutex::default(),
             missing: Missing::default(),
             sink: Arc::default(),
@@ -348,6 +373,30 @@ impl Client {
     pub const fn with_strict_levels(mut self) -> Self {
         self.strict_levels = true;
         self
+    }
+
+    /// Shares a level's work by measured response time: the quickest provider first, the
+    /// others with what it has no room for, and a stalled one only probes until it recovers.
+    #[must_use]
+    pub const fn with_pace(mut self) -> Self {
+        self.by_pace = true;
+        self
+    }
+
+    /// Per level, how slow a provider may be next to the quickest one that can serve now.
+    /// Empty without [`with_pace`](Self::with_pace), which leaves load to decide.
+    fn limits(&self, providers: &[Entry]) -> Limits {
+        let mut best = Limits::new();
+        for entry in providers.iter().filter(|e| self.by_pace && e.eligible()) {
+            let expected = entry.stats.pace.expected();
+            best.entry(entry.provider.priority)
+                .and_modify(|best| *best = best.min(expected))
+                .or_insert(expected);
+        }
+        for best in best.values_mut() {
+            *best = pace::limit(*best);
+        }
+        best
     }
 
     /// Live utilization and sharding metrics for the dedicated NNTP I/O runtime, if enabled.
@@ -834,6 +883,7 @@ impl Client {
     fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
         let providers = self.snapshot();
         let head = hint.resolve(&providers);
+        let limits = self.limits(&providers);
         providers
             .iter()
             .filter(|entry| {
@@ -851,6 +901,7 @@ impl Client {
                     avoid: hint.connection,
                     is_hedge: true,
                     ramping: false,
+                    limits: &limits,
                 })
             })
             .min()
@@ -1481,7 +1532,7 @@ impl Client {
         let mut providers = self.snapshot();
         let mut moves = 0;
         loop {
-            let outcome = self.cascade(&providers, command, message_id, &base).await;
+            let outcome = self.rescued(&providers, command, message_id, &base).await;
             if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
                 return outcome.result;
             }
@@ -1519,6 +1570,58 @@ impl Client {
         }
     }
 
+    /// [`cascade`](Self::cascade), and a second one once the provider holding the first turns
+    /// sluggish while a peer is quick; the first body wins. A reader's playback requests are
+    /// left to its own hedges.
+    async fn rescued(
+        &self,
+        providers: &Arc<[Entry]>,
+        command: Command,
+        message_id: &str,
+        base: &Tag,
+    ) -> CascadeOutcome {
+        let holder = AtomicUsize::new(NO_HOLDER);
+        let first = self.cascade(providers, command, message_id, base, &holder);
+        let hedged = base.hedge.is_some() || base.demand.is_some() || base.progress.is_some();
+        if !self.by_pace || command != Command::Body || hedged || base.run.is_some() {
+            return first.await;
+        }
+        let mut first = pin!(first);
+        loop {
+            match tokio::time::timeout(RESCUE_RECHECK, &mut first).await {
+                Ok(outcome) => return outcome,
+                Err(_) if self.is_stuck(providers, holder.load(Ordering::Relaxed)) => break,
+                Err(_) => {}
+            }
+        }
+        let unheld = AtomicUsize::new(NO_HOLDER);
+        let mut second = Box::pin(self.cascade(providers, command, message_id, base, &unheld));
+        tokio::select! {
+            outcome = &mut first => match outcome.result {
+                Ok(_) => outcome,
+                Err(_) => second.await,
+            },
+            outcome = &mut second => match outcome.result {
+                Ok(_) => outcome,
+                Err(_) => first.await,
+            },
+        }
+    }
+
+    /// Whether the provider holding a request is sluggish and a quick peer could take it.
+    fn is_stuck(&self, providers: &[Entry], holder: usize) -> bool {
+        let Some(holder) = providers.iter().find(|e| usize::from(e.id) == holder) else {
+            return false;
+        };
+        let limits = self.limits(providers);
+        holder.is_sluggish(&limits)
+            && providers.iter().any(|e| {
+                e.provider.priority == holder.provider.priority
+                    && e.eligible()
+                    && !e.is_sluggish(&limits)
+            })
+    }
+
     /// One pass of [`request`](Self::request) over `providers`; also reports the provider
     /// stats to blame if this error is returned to the caller, and whether any provider
     /// was skipped because its pool was retired.
@@ -1529,6 +1632,7 @@ impl Client {
         command: Command,
         message_id: &str,
         base: &Tag,
+        holder: &AtomicUsize,
     ) -> CascadeOutcome {
         let workload = base.workload;
         if providers.is_empty() {
@@ -1550,6 +1654,7 @@ impl Client {
         };
         let size = base.probe.as_ref().map(|probe| probe.size);
         let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
+        let limits = self.limits(providers);
         let query = PreferenceQuery {
             workload,
             lane,
@@ -1558,6 +1663,7 @@ impl Client {
             avoid: hint.connection,
             is_hedge,
             ramping,
+            limits: &limits,
         };
         let mut order: Vec<_> = providers.iter().collect();
         order.sort_by_cached_key(|entry| entry.preference(&query));
@@ -1575,6 +1681,8 @@ impl Client {
                 force,
                 track_stall,
                 is_hedge,
+                limits: &limits,
+                holder,
             };
             let mut start = 0;
             while start < order.len() {
@@ -1693,6 +1801,7 @@ impl Client {
         peers: &[&Entry],
         message_id: &str,
         missed: &[&str],
+        limits: &Limits,
         ready: Option<(Option<u32>, Option<u32>)>,
     ) -> bool {
         peers.iter().any(|other| {
@@ -1706,6 +1815,7 @@ impl Client {
                 && !other.provider.pool.blocked()
                 && other.breaker.may_attempt(false)
                 && other.stall.may_attempt(false)
+                && !other.is_sluggish(limits)
                 && ready.is_none_or(|(size, avoid)| {
                     other
                         .provider
@@ -1760,12 +1870,13 @@ impl Client {
         let has_peer = req.track_stall
             && !req.force
             && !entry.breaker.probe_due()
-            && self.has_same_priority_peer(peers, req.message_id, &state.missed, None);
+            && self.has_same_priority_peer(peers, req.message_id, &state.missed, req.limits, None);
         let peer_ready = || {
             self.has_same_priority_peer(
                 peers,
                 req.message_id,
                 &state.missed,
+                req.limits,
                 Some((req.size, req.avoid)),
             )
         };
@@ -1784,13 +1895,26 @@ impl Client {
                     && !other.provider.pool.exhausted()
                     && !other.provider.pool.blocked()
                     && other.breaker.may_attempt(false)
+                    && !other.is_sluggish(req.limits)
                     && other
                         .provider
                         .pool
                         .background_ready_for(req.size, held_shared)
             })
         };
+        let outpaced = || {
+            entry.is_sluggish(req.limits)
+                && self.has_same_priority_peer(
+                    peers,
+                    req.message_id,
+                    &state.missed,
+                    req.limits,
+                    None,
+                )
+        };
         let guard = FetchGuard {
+            outpaced: (!req.force && !peers.is_empty())
+                .then_some(&outpaced as &(dyn Fn() -> bool + Sync)),
             breaker: &entry.breaker,
             force: req.force,
             stall: req.track_stall.then_some((&entry.stall, defer)),
@@ -1798,6 +1922,7 @@ impl Client {
             bg_peer_ready: check_bg_peer
                 .then_some(&bg_peer_ready as crate::vendor::nntp::pool::BgPeerReady<'_>),
         };
+        req.holder.store(entry.id.into(), Ordering::Relaxed);
         let guarded = entry
             .provider
             .pool
@@ -1938,6 +2063,9 @@ struct CascadeReq<'a> {
     force: bool,
     track_stall: bool,
     is_hedge: bool,
+    limits: &'a Limits,
+    /// Set to the provider being asked.
+    holder: &'a AtomicUsize,
 }
 
 #[derive(Default)]

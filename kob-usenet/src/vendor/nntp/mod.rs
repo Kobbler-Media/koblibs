@@ -9,6 +9,7 @@ mod downloads;
 pub mod framing;
 mod io_runtime;
 mod missing;
+mod pace;
 pub mod patch;
 mod pool;
 mod resolve;
