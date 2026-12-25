@@ -1,22 +1,22 @@
-From fe8c918d4191bafa91b28959d3180d3a1441270f Mon Sep 17 00:00:00 2001
+From 33113c62e9e133d72b063a61f347a46d98d450e5 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 20:36:21 +1100
-Subject: [PATCH] Providers on a level share its work by response time, and a
- stuck article is asked of a quick peer
+Subject: [PATCH 10/12] Providers on a level share its work by response time,
+ and a stuck article is asked of a quick peer
 
 ---
- crates/nntp/src/client.rs | 171 ++++++++++++++++++++++-
+ crates/nntp/src/client.rs | 179 ++++++++++++++++++++++-
  crates/nntp/src/lib.rs    |   1 +
- crates/nntp/src/pace.rs   | 287 ++++++++++++++++++++++++++++++++++++++
+ crates/nntp/src/pace.rs   | 292 ++++++++++++++++++++++++++++++++++++++
  crates/nntp/src/pool.rs   |  53 +++++++
  crates/nntp/src/stats.rs  |   2 +
- crates/nntp/tests/pace.rs | 211 ++++++++++++++++++++++++++++
- 6 files changed, 719 insertions(+), 6 deletions(-)
+ crates/nntp/tests/pace.rs | 211 +++++++++++++++++++++++++++
+ 6 files changed, 732 insertions(+), 6 deletions(-)
  create mode 100644 crates/nntp/src/pace.rs
  create mode 100644 crates/nntp/tests/pace.rs
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 9e366b05..2510ca38 100644
+index 9e366b05..e3b379d5 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -1,4 +1,5 @@
@@ -40,19 +40,21 @@ index 9e366b05..2510ca38 100644
  use crate::{ArticleFuture, Error, Progress, RunBudget};
  
  mod checks;
-@@ -45,6 +47,11 @@ pub enum RepairKey<'a> {
+@@ -45,6 +47,13 @@ pub enum RepairKey<'a> {
  
  /// Maximum times one request follows successive [`Client::retire`] swaps.
  const MAX_RETIRE_MOVES: usize = 16;
 +/// How often a request in flight checks whether its provider has stalled.
 +const RESCUE_RECHECK: Duration = Duration::from_millis(250);
++/// About twice the round trip to a distant provider.
++const CHECK_PATIENCE: Duration = Duration::from_millis(400);
 +/// How long background work waits for an account at its connection limit when it is the only
 +/// one left that may hold the article: past the pool's first two pauses.
 +const FULL_ACCOUNT_WAIT: Duration = Duration::from_secs(20);
  
  /// One provider's pool and its place in the cascade.
  pub struct Provider {
-@@ -86,6 +93,7 @@ pub struct Client {
+@@ -86,6 +95,7 @@ pub struct Client {
      providers: RwLock<Arc<[Entry]>>,
      checks: checks::Checks,
      strict_levels: bool,
@@ -60,7 +62,7 @@ index 9e366b05..2510ca38 100644
      /// Every provider ever configured; the index is its id.
      known: Mutex<Vec<Known>>,
      missing: Missing,
-@@ -204,15 +212,18 @@ enum CircuitRank {
+@@ -204,15 +214,18 @@ enum CircuitRank {
  }
  
  /// Lower first. Priority always wins, including when only a fallback has spare capacity.
@@ -80,7 +82,7 @@ index 9e366b05..2510ca38 100644
      fallback_load: usize,
  }
  
-@@ -224,6 +235,8 @@ struct PreferenceQuery<'a> {
+@@ -224,6 +237,8 @@ struct PreferenceQuery<'a> {
      avoid: Option<u32>,
      is_hedge: bool,
      ramping: bool,
@@ -89,7 +91,7 @@ index 9e366b05..2510ca38 100644
  }
  
  impl Entry {
-@@ -236,6 +249,19 @@ impl Entry {
+@@ -236,6 +251,19 @@ impl Entry {
          !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
      }
  
@@ -109,7 +111,7 @@ index 9e366b05..2510ca38 100644
      fn preference(&self, query: &PreferenceQuery<'_>) -> Preference {
          let PreferenceQuery {
              workload,
-@@ -245,6 +271,8 @@ impl Entry {
+@@ -245,6 +273,8 @@ impl Entry {
              avoid,
              is_hedge,
              ramping,
@@ -118,7 +120,7 @@ index 9e366b05..2510ca38 100644
          } = *query;
          let pool = &self.provider.pool;
          let stream = workload == Workload::Stream;
-@@ -261,7 +289,7 @@ impl Entry {
+@@ -261,7 +291,7 @@ impl Entry {
          let priority = self.provider.priority;
          // Background load on other sockets does not slow a stream read that has a
          // free permit and socket; fall back to total load only when saturated.
@@ -127,7 +129,7 @@ index 9e366b05..2510ca38 100644
              Workload::Stream => {
                  let saturated = !pool.stream_ready(lane, size, avoid, ramping);
                  let fallback = if saturated { pool.busy_permille() } else { 0 };
-@@ -294,13 +322,18 @@ impl Entry {
+@@ -294,13 +324,18 @@ impl Entry {
          Preference {
              priority,
              circuit,
@@ -147,7 +149,7 @@ index 9e366b05..2510ca38 100644
              fallback_load,
          }
      }
-@@ -324,6 +357,7 @@ impl Client {
+@@ -324,6 +359,7 @@ impl Client {
              providers: RwLock::new(Arc::new([])),
              checks: checks::Checks::default(),
              strict_levels: false,
@@ -155,7 +157,7 @@ index 9e366b05..2510ca38 100644
              known: Mutex::default(),
              missing: Missing::default(),
              sink: Arc::default(),
-@@ -350,6 +384,30 @@ impl Client {
+@@ -350,6 +386,30 @@ impl Client {
          self
      }
  
@@ -186,7 +188,7 @@ index 9e366b05..2510ca38 100644
      /// Live utilization and sharding metrics for the dedicated NNTP I/O runtime, if enabled.
      #[must_use]
      pub fn io_runtime_stats(&self) -> Option<IoRuntimeStats> {
-@@ -834,6 +892,7 @@ impl Client {
+@@ -834,6 +894,7 @@ impl Client {
      fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
          let providers = self.snapshot();
          let head = hint.resolve(&providers);
@@ -194,7 +196,7 @@ index 9e366b05..2510ca38 100644
          providers
              .iter()
              .filter(|entry| {
-@@ -851,6 +910,8 @@ impl Client {
+@@ -851,6 +912,8 @@ impl Client {
                      avoid: hint.connection,
                      is_hedge: true,
                      ramping: false,
@@ -203,7 +205,7 @@ index 9e366b05..2510ca38 100644
                  })
              })
              .min()
-@@ -1480,8 +1541,9 @@ impl Client {
+@@ -1480,8 +1543,9 @@ impl Client {
          // snapshots up to MAX_RETIRE_MOVES times while providers keep changing.
          let mut providers = self.snapshot();
          let mut moves = 0;
@@ -214,7 +216,7 @@ index 9e366b05..2510ca38 100644
              if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
                  return outcome.result;
              }
-@@ -1497,6 +1559,18 @@ impl Client {
+@@ -1497,6 +1561,18 @@ impl Client {
                      continue;
                  }
              }
@@ -233,7 +235,7 @@ index 9e366b05..2510ca38 100644
              let result = match outcome.result {
                  // If retirement migration ran out while a retired provider could still
                  // hold an intact copy, report a transient error rather than a false miss
-@@ -1519,6 +1593,67 @@ impl Client {
+@@ -1519,6 +1595,73 @@ impl Client {
          }
      }
  
@@ -258,10 +260,14 @@ index 9e366b05..2510ca38 100644
 +        };
 +        let mut first = pin!(self.cascade(providers, command, message_id, &tag));
 +        let stuck_on = loop {
-+            if let Ok(outcome) = tokio::time::timeout(RESCUE_RECHECK, &mut first).await {
++            let patience = match command {
++                Command::Body => RESCUE_RECHECK,
++                Command::Stat => CHECK_PATIENCE,
++            };
++            if let Ok(outcome) = tokio::time::timeout(patience, &mut first).await {
 +                return outcome;
 +            }
-+            if let Some(provider) = self.stuck_on(providers, &place) {
++            if let Some(provider) = self.stuck_on(providers, command, &place) {
 +                break provider;
 +            }
 +        };
@@ -283,12 +289,14 @@ index 9e366b05..2510ca38 100644
 +    }
 +
 +    /// The provider a request is stuck on, sluggish or not letting it connect, if a quick
-+    /// peer could take it.
-+    fn stuck_on(&self, providers: &[Entry], place: &Place) -> Option<u16> {
++    /// peer could take it. A check costs a line each way, so its wait alone is enough.
++    fn stuck_on(&self, providers: &[Entry], command: Command, place: &Place) -> Option<u16> {
 +        let id = place.provider()?;
 +        let holder = providers.iter().find(|e| e.id == id)?;
 +        let limits = self.limits(providers);
-+        let stuck = holder.is_sluggish(&limits) || place.is_waiting_to_connect();
++        let stuck = (matches!(command, Command::Stat) && !place.is_connecting())
++            || holder.is_sluggish(&limits)
++            || place.is_waiting_to_connect();
 +        let has_peer = providers.iter().any(|e| {
 +            e.id != id
 +                && e.provider.priority == holder.provider.priority
@@ -301,7 +309,7 @@ index 9e366b05..2510ca38 100644
      /// One pass of [`request`](Self::request) over `providers`; also reports the provider
      /// stats to blame if this error is returned to the caller, and whether any provider
      /// was skipped because its pool was retired.
-@@ -1550,6 +1685,7 @@ impl Client {
+@@ -1550,6 +1693,7 @@ impl Client {
          };
          let size = base.probe.as_ref().map(|probe| probe.size);
          let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
@@ -309,7 +317,7 @@ index 9e366b05..2510ca38 100644
          let query = PreferenceQuery {
              workload,
              lane,
-@@ -1558,6 +1694,8 @@ impl Client {
+@@ -1558,6 +1702,8 @@ impl Client {
              avoid: hint.connection,
              is_hedge,
              ramping,
@@ -318,7 +326,7 @@ index 9e366b05..2510ca38 100644
          };
          let mut order: Vec<_> = providers.iter().collect();
          order.sort_by_cached_key(|entry| entry.preference(&query));
-@@ -1575,6 +1713,7 @@ impl Client {
+@@ -1575,6 +1721,7 @@ impl Client {
                  force,
                  track_stall,
                  is_hedge,
@@ -326,7 +334,7 @@ index 9e366b05..2510ca38 100644
              };
              let mut start = 0;
              while start < order.len() {
-@@ -1693,6 +1832,7 @@ impl Client {
+@@ -1693,6 +1840,7 @@ impl Client {
          peers: &[&Entry],
          message_id: &str,
          missed: &[&str],
@@ -334,7 +342,7 @@ index 9e366b05..2510ca38 100644
          ready: Option<(Option<u32>, Option<u32>)>,
      ) -> bool {
          peers.iter().any(|other| {
-@@ -1706,6 +1846,7 @@ impl Client {
+@@ -1706,6 +1854,7 @@ impl Client {
                  && !other.provider.pool.blocked()
                  && other.breaker.may_attempt(false)
                  && other.stall.may_attempt(false)
@@ -342,7 +350,7 @@ index 9e366b05..2510ca38 100644
                  && ready.is_none_or(|(size, avoid)| {
                      other
                          .provider
-@@ -1760,12 +1901,13 @@ impl Client {
+@@ -1760,12 +1909,13 @@ impl Client {
          let has_peer = req.track_stall
              && !req.force
              && !entry.breaker.probe_due()
@@ -357,7 +365,7 @@ index 9e366b05..2510ca38 100644
                  Some((req.size, req.avoid)),
              )
          };
-@@ -1784,19 +1926,35 @@ impl Client {
+@@ -1784,19 +1934,35 @@ impl Client {
                      && !other.provider.pool.exhausted()
                      && !other.provider.pool.blocked()
                      && other.breaker.may_attempt(false)
@@ -393,7 +401,7 @@ index 9e366b05..2510ca38 100644
          let guarded = entry
              .provider
              .pool
-@@ -1937,6 +2095,7 @@ struct CascadeReq<'a> {
+@@ -1937,6 +2103,7 @@ struct CascadeReq<'a> {
      force: bool,
      track_stall: bool,
      is_hedge: bool,
@@ -415,10 +423,10 @@ index f074e91f..fe47b942 100644
  mod resolve;
 diff --git a/crates/nntp/src/pace.rs b/crates/nntp/src/pace.rs
 new file mode 100644
-index 00000000..90b26f2d
+index 00000000..ff06d564
 --- /dev/null
 +++ b/crates/nntp/src/pace.rs
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,292 @@
 +//! How quickly each provider answers right now, so providers on one level share the work
 +//! by speed and a stalled one stops getting it long before its requests time out.
 +
@@ -496,6 +504,11 @@ index 00000000..90b26f2d
 +        self.lock().map(|(provider, _)| provider)
 +    }
 +
++    pub(crate) fn is_connecting(&self) -> bool {
++        self.lock().is_some_and(|(_, since)| since.is_some())
++    }
++
++    /// For longer than any provider takes.
 +    pub(crate) fn is_waiting_to_connect(&self) -> bool {
 +        self.lock()
 +            .and_then(|(_, since)| since)
@@ -906,7 +919,7 @@ index 3667fa3c..8bee593b 100644
  impl Stats {
 diff --git a/crates/nntp/tests/pace.rs b/crates/nntp/tests/pace.rs
 new file mode 100644
-index 00000000..f5e55826
+index 00000000..43893598
 --- /dev/null
 +++ b/crates/nntp/tests/pace.rs
 @@ -0,0 +1,211 @@
@@ -1065,8 +1078,8 @@ index 00000000..f5e55826
 +}
 +
 +#[tokio::test]
-+async fn an_availability_check_stuck_on_a_silent_provider_is_asked_of_a_quick_one() {
-+    for workload in [Workload::Queue, Workload::Health] {
++async fn an_availability_check_stuck_on_a_silent_provider_is_soon_asked_of_a_quick_one() {
++    for workload in [Workload::Queue, Workload::Health, Workload::Stream] {
 +        let corpus = Corpus::generate(1025, 1, SIZE);
 +        let id = &corpus.articles[0].message_id;
 +        let silent = LoopbackServer::start(corpus.articles.clone())
@@ -1081,7 +1094,7 @@ index 00000000..f5e55826
 +        let started = Instant::now();
 +        client.stat(id, workload, None).await.unwrap();
 +        let took = started.elapsed();
-+        assert!(took < Duration::from_secs(3), "{workload:?}: {took:?}");
++        assert!(took < Duration::from_millis(900), "{workload:?}: {took:?}");
 +    }
 +}
 +

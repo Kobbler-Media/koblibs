@@ -10,7 +10,6 @@ use crate::vendor::nntp::{self, Client, Workload};
 use crate::vendor::queue::import::Error as ImportError;
 
 const CONCURRENCY: usize = 16;
-const QUICK_CONCURRENCY: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HealthSample {
@@ -36,30 +35,7 @@ pub async fn sample(
     .await
 }
 
-pub async fn quick(
-    client: &Arc<Client>,
-    layout: &Layout,
-    articles: usize,
-    output: Option<usize>,
-) -> Result<HealthSample, Error> {
-    let ids = article_ids(layout, output);
-    let picked = spread(ids.len(), articles).map(|i| ids[i].clone());
-    tally(picked, QUICK_CONCURRENCY, |id| {
-        let client = Arc::clone(client);
-        async move { client.provider_stat(&id, Workload::Stream, None).await }
-    })
-    .await
-}
-
-fn spread(len: usize, wanted: usize) -> impl Iterator<Item = usize> {
-    let wanted = wanted.clamp(len.min(2), len);
-    (0..wanted).map(move |i| match wanted {
-        1 => 0,
-        _ => i * (len - 1) / (wanted - 1),
-    })
-}
-
-fn article_ids(layout: &Layout, output: Option<usize>) -> Vec<String> {
+pub fn article_ids(layout: &Layout, output: Option<usize>) -> Vec<String> {
     let mut seen = HashSet::new();
     layout
         .outputs

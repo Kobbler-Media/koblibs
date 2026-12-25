@@ -155,8 +155,8 @@ async fn a_lone_slow_provider_is_asked_once() {
 }
 
 #[tokio::test]
-async fn an_availability_check_stuck_on_a_silent_provider_is_asked_of_a_quick_one() {
-    for workload in [Workload::Queue, Workload::Health] {
+async fn an_availability_check_stuck_on_a_silent_provider_is_soon_asked_of_a_quick_one() {
+    for workload in [Workload::Queue, Workload::Health, Workload::Stream] {
         let corpus = Corpus::generate(1025, 1, SIZE);
         let id = &corpus.articles[0].message_id;
         let silent = LoopbackServer::start(corpus.articles.clone())
@@ -171,7 +171,7 @@ async fn an_availability_check_stuck_on_a_silent_provider_is_asked_of_a_quick_on
         let started = Instant::now();
         client.stat(id, workload, None).await.unwrap();
         let took = started.elapsed();
-        assert!(took < Duration::from_secs(3), "{workload:?}: {took:?}");
+        assert!(took < Duration::from_millis(900), "{workload:?}: {took:?}");
     }
 }
 

@@ -1,5 +1,5 @@
-use kob_usenet::HealthSample;
 use kob_usenet::vendor::testkit::LoopbackServer;
+use kob_usenet::{HealthSample, ImportMode};
 
 use crate::support::{Fixture, engine, import, output, server};
 
@@ -104,10 +104,10 @@ async fn a_quick_check_stats_a_fixed_spread_including_both_ends() {
             .await
             .unwrap();
         assert_eq!(
-            sample,
-            HealthSample { checked, missing },
+            sample.missing, missing,
             "{articles} articles with {gone} gone"
         );
+        assert!((1..=checked).contains(&sample.checked), "{sample:?}");
         assert_eq!(
             damaged.body_commands(),
             0,
@@ -159,4 +159,66 @@ async fn sixty_four_articles_check_in_about_a_second_at_200ms_rtt() {
         took < std::time::Duration::from_millis(1500),
         "took {took:?}"
     );
+}
+
+#[tokio::test]
+async fn a_quick_check_waits_for_the_last_server_only_once_another_said_no() {
+    let fixture = Fixture::season();
+    let episode = &fixture.files[1].articles;
+    let gone = &episode[7].message_id;
+    for (articles, limit, missing) in [
+        (fixture.articles(), 1000, 0),
+        (fixture.without(gone), 4000, 1),
+    ] {
+        let first = LoopbackServer::start(articles.clone()).await.unwrap();
+        let last = LoopbackServer::start(articles).await.unwrap();
+        let healthy = LoopbackServer::start(fixture.articles()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let release = {
+            let engine = engine(dir.path(), vec![server("a", &healthy, 0)]).await;
+            import(&engine, &fixture.standard_nzb(), None).await
+        };
+        let held = last.hold_stat(gone).1;
+        let silent = (missing == 0).then(|| first.hold_stat(gone).1);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            drop((held, silent));
+        });
+        let servers = vec![server("a", &first, 0), server("b", &last, 1)];
+        let engine = engine(dir.path(), servers).await;
+        let index = output(&release, "Show.S01E01.mkv");
+        let check = engine.quick_check(&release.key, 64, Some(index));
+        let sample = tokio::time::timeout(std::time::Duration::from_millis(limit), check)
+            .await
+            .expect("the check has a deadline")
+            .unwrap();
+        assert_eq!(sample.missing, missing);
+        assert!(sample.checked >= episode.len() - 1, "{sample:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_import_checks_its_release_so_a_viewer_does_not_wait_for_it() {
+    let fixture = Fixture::season();
+    let gone = &fixture.files[1].articles[7].message_id;
+    for mode in [ImportMode::Stream, ImportMode::Prewarm] {
+        let nntp = LoopbackServer::start(fixture.without(gone)).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path(), vec![server("a", &nntp, 0)]).await;
+        let release = engine
+            .import(Some(&fixture.standard_nzb()), None, "Show.S01", None, mode)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let asked = nntp.stat_commands();
+        for (name, missing) in [("Show.S01E01.mkv", 1), ("Show.S01E02.mkv", 0)] {
+            let index = Some(output(&release, name));
+            let sample = engine.quick_check(&release.key, 64, index).await.unwrap();
+            assert_eq!(sample.missing, missing, "{mode:?} {name}");
+        }
+        assert!(
+            nntp.stat_commands() - asked <= fixture.files[0].articles.len(),
+            "only the episode too short for the release's sample is asked about again"
+        );
+    }
 }

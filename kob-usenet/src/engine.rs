@@ -3,7 +3,7 @@ mod locks;
 mod maintenance;
 mod providers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use quick_cache::sync::Cache;
@@ -17,10 +17,11 @@ use crate::jobs::{JobSpec, JobStatus, Jobs};
 use crate::providers::Shape;
 use crate::reader::OutputReader;
 use crate::release::{OutputInfo, Release, ReleaseKey};
+use crate::spotcheck::{Spotcheck, spread};
 use crate::stages::{self, StreamWaits};
 use crate::store::{Layout, Store};
 use crate::vendor::core::trace::{Causes, Trace};
-use crate::vendor::nntp::ProviderStats;
+use crate::vendor::nntp::{ProviderStats, Workload};
 use crate::vendor::queue::import::{Error as ImportError, Imported, Progress, Rules, import};
 use crate::vendor::queue::nzb;
 use crate::{Error, ImportMode, Purpose, verify};
@@ -29,11 +30,17 @@ use locks::KeyedLocks;
 use providers::Providers;
 
 const LAYOUTS: usize = 512;
+const SPOTCHECKS: usize = 64;
+/// Articles of one output a release's check must have asked about to speak for it.
+const CHECKED_LEAST: usize = 16;
+/// Not asked about by a release's check, which leaves them to the import.
+const FILE_ENDS: usize = 2;
 
 pub struct Engine {
     providers: Arc<Providers>,
     flights: Flights,
     layouts: Cache<ReleaseKey, Arc<Layout>>,
+    spotchecks: Cache<ReleaseKey, Arc<Spotcheck>>,
     imports: Admission,
     importing: KeyedLocks,
     maintenance: JoinHandle<()>,
@@ -82,6 +89,7 @@ impl Engine {
                 config.read_budget_bytes,
             ),
             layouts: Cache::new(LAYOUTS),
+            spotchecks: Cache::new(SPOTCHECKS),
             imports: Admission::default(),
             importing: KeyedLocks::default(),
             maintenance,
@@ -147,6 +155,11 @@ impl Engine {
         let password = password.or_else(|| parsed.meta("password").next());
         let imported = {
             let _slot = self.imports.enter(mode).await;
+            if mode != ImportMode::Download {
+                let client = &self.providers.client;
+                let check = Spotcheck::of_release(client, &parsed, mode.workload());
+                self.spotchecks.insert(key.clone(), check);
+            }
             import(
                 &self.providers.client,
                 &parsed,
@@ -252,7 +265,18 @@ impl Engine {
         output: Option<usize>,
     ) -> Result<HealthSample, Error> {
         let layout = self.checkable(key, output)?;
-        health::quick(&self.providers.client, &layout, articles, output).await
+        let ids = health::article_ids(&layout, output);
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let least = CHECKED_LEAST.min(wanted.len().saturating_sub(FILE_ENDS));
+        let running = self.spotchecks.get(key);
+        let check = running
+            .filter(|c| c.covers(&wanted) >= least)
+            .unwrap_or_else(|| {
+                let picked = spread(ids.len(), articles).map(|i| ids[i].clone());
+                let client = &self.providers.client;
+                Spotcheck::start(client, picked.collect(), Workload::Stream, articles)
+            });
+        Ok(check.verdict(&self.providers.client, &wanted).await)
     }
 
     fn checkable(&self, key: &ReleaseKey, output: Option<usize>) -> Result<Arc<Layout>, Error> {

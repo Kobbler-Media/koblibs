@@ -47,6 +47,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 | 9 | Read-ahead past the first four articles, and every copy made ahead, also leaves the warm connections free, up to an eighth of the pool | The first seek beside a cache-ahead that fills the line took 4.7 s instead of 1.6 |
 | 10 | `Client::with_pace`: providers on one level are ranked by measured response time, a stalled one gets only probes, and an article stuck on it is asked of a quick peer | Upstream balances by load and demotes for playback only, so a provider that accepted requests and never answered held a download at 1 MB/s beside idle accounts |
 | 11 | `Rules::read_ahead`: an import asks for each file's last article and a RAR volume's later headers while the first articles are on their way | Each step waited for its slowest article, so pressing play took 5–9 s, a third to two thirds of it on steps that could overlap |
+| 12 | `Client::is_doubted`: whether some provider already said an article is gone | A miss is final only once every provider has said so, which takes seconds; a check before playback waits that long only for articles in doubt |
 
 `Segments::total` is not in upstream's blob format; `src/store.rs` keeps it beside the blob.
 

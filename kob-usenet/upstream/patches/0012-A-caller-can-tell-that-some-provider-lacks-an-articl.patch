@@ -1,0 +1,32 @@
+From 48e9b808760e1c7b7aa44099516edcf395dd6fe8 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Sat, 26 Dec 2026 02:29:22 +1100
+Subject: [PATCH 12/12] A caller can tell that some provider lacks an article
+ before all have answered
+
+---
+ crates/nntp/src/client.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
+index e3b379d5..23223b03 100644
+--- a/crates/nntp/src/client.rs
++++ b/crates/nntp/src/client.rs
+@@ -629,6 +629,14 @@ impl Client {
+         self.missing.hits()
+     }
+ 
++    /// Whether a provider recently lacked the article. Another may still have it.
++    #[must_use]
++    pub fn is_doubted(&self, message_id: &str) -> bool {
++        self.snapshot()
++            .iter()
++            .any(|entry| self.missing.peek(entry.group(), message_id))
++    }
++
+     /// Display names by provider id, including providers no longer configured.
+     #[must_use]
+     pub fn provider_names(&self) -> Vec<String> {
+-- 
+2.56.1
+

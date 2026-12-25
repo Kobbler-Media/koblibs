@@ -75,6 +75,11 @@ impl Place {
         self.lock().map(|(provider, _)| provider)
     }
 
+    pub(crate) fn is_connecting(&self) -> bool {
+        self.lock().is_some_and(|(_, since)| since.is_some())
+    }
+
+    /// For longer than any provider takes.
     pub(crate) fn is_waiting_to_connect(&self) -> bool {
         self.lock()
             .and_then(|(_, since)| since)

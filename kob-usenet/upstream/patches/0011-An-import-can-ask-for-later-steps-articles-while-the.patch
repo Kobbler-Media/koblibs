@@ -1,8 +1,8 @@
-From f7dceb526b3ef40a99abf465415067461b2028b3 Mon Sep 17 00:00:00 2001
+From 122bd6caa5f373368bc6aa21da33ba677de31554 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 23:21:23 +1100
-Subject: [PATCH] An import can ask for later steps' articles while the first
- ones are on their way
+Subject: [PATCH 11/12] An import can ask for later steps' articles while the
+ first ones are on their way
 
 Rules::read_ahead asks for every file's last article beside its first, and for the headers a
 RAR volume's first one points at. Steps still place and verify each body as before. The

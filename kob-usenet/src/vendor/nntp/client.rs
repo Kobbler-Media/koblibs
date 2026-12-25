@@ -49,6 +49,8 @@ pub enum RepairKey<'a> {
 const MAX_RETIRE_MOVES: usize = 16;
 /// How often a request in flight checks whether its provider has stalled.
 const RESCUE_RECHECK: Duration = Duration::from_millis(250);
+/// About twice the round trip to a distant provider.
+const CHECK_PATIENCE: Duration = Duration::from_millis(400);
 /// How long background work waits for an account at its connection limit when it is the only
 /// one left that may hold the article: past the pool's first two pauses.
 const FULL_ACCOUNT_WAIT: Duration = Duration::from_secs(20);
@@ -625,6 +627,14 @@ impl Client {
     #[must_use]
     pub fn missing_hits(&self) -> u64 {
         self.missing.hits()
+    }
+
+    /// Whether a provider recently lacked the article. Another may still have it.
+    #[must_use]
+    pub fn is_doubted(&self, message_id: &str) -> bool {
+        self.snapshot()
+            .iter()
+            .any(|entry| self.missing.peek(entry.group(), message_id))
     }
 
     /// Display names by provider id, including providers no longer configured.
@@ -1614,10 +1624,14 @@ impl Client {
         };
         let mut first = pin!(self.cascade(providers, command, message_id, &tag));
         let stuck_on = loop {
-            if let Ok(outcome) = tokio::time::timeout(RESCUE_RECHECK, &mut first).await {
+            let patience = match command {
+                Command::Body => RESCUE_RECHECK,
+                Command::Stat => CHECK_PATIENCE,
+            };
+            if let Ok(outcome) = tokio::time::timeout(patience, &mut first).await {
                 return outcome;
             }
-            if let Some(provider) = self.stuck_on(providers, &place) {
+            if let Some(provider) = self.stuck_on(providers, command, &place) {
                 break provider;
             }
         };
@@ -1639,12 +1653,14 @@ impl Client {
     }
 
     /// The provider a request is stuck on, sluggish or not letting it connect, if a quick
-    /// peer could take it.
-    fn stuck_on(&self, providers: &[Entry], place: &Place) -> Option<u16> {
+    /// peer could take it. A check costs a line each way, so its wait alone is enough.
+    fn stuck_on(&self, providers: &[Entry], command: Command, place: &Place) -> Option<u16> {
         let id = place.provider()?;
         let holder = providers.iter().find(|e| e.id == id)?;
         let limits = self.limits(providers);
-        let stuck = holder.is_sluggish(&limits) || place.is_waiting_to_connect();
+        let stuck = (matches!(command, Command::Stat) && !place.is_connecting())
+            || holder.is_sluggish(&limits)
+            || place.is_waiting_to_connect();
         let has_peer = providers.iter().any(|e| {
             e.id != id
                 && e.provider.priority == holder.provider.priority

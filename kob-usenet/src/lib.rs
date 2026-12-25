@@ -29,6 +29,7 @@ mod reader;
 mod release;
 mod repair;
 mod space;
+mod spotcheck;
 mod stages;
 mod store;
 mod unpack;
