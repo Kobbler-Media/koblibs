@@ -1015,6 +1015,8 @@ async fn serve<S: AsyncRead + AsyncWrite>(
             "DATE" => write.write_all(b"111 20261013000000\r\n").await?,
             "QUIT" => {
                 limit.quits.fetch_add(1, Ordering::SeqCst);
+                // The client can log in again as soon as it reads the reply.
+                drop(limit.authenticated.take());
                 let reply = lock(&limit.sessions.quit).clone();
                 match reply {
                     QuitReply::Closing => write.write_all(b"205 closing connection\r\n").await?,

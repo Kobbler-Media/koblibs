@@ -65,7 +65,7 @@ async fn reconfiguring_never_holds_more_connections_than_the_account_allows() {
         let engine = engine(dir.path(), vec![server("a", &nntp, 0)]).await;
         let release = import(&engine, &fixture.standard_nzb(), None).await;
         read(&engine, &release, &fixture, "Show.S01E01.mkv").await;
-        assert!(nntp.peak_connections() <= 4, "{change}");
+        assert!(nntp.peak_authenticated() <= 4, "{change}");
         let mut changed = server("a", &nntp, 0);
         match change {
             "rename" => changed.name = "renamed".into(),
@@ -75,9 +75,9 @@ async fn reconfiguring_never_holds_more_connections_than_the_account_allows() {
         engine.reconfigure(vec![changed.clone()]).unwrap();
         read(&engine, &release, &fixture, "Show.S01E02.mkv").await;
         assert!(
-            nntp.peak_connections() <= 4,
+            nntp.peak_authenticated() <= 4,
             "{change}: {} over the account cap",
-            nntp.peak_connections()
+            nntp.peak_authenticated()
         );
         drained(&nntp, changed.connections).await;
         let peak = Peak::watch(&nntp);
@@ -155,7 +155,7 @@ async fn a_removed_server_added_back_shares_its_cap_with_the_draining_pool() {
     engine.reconfigure(Vec::new()).unwrap();
     engine.reconfigure(vec![account]).unwrap();
     read(&engine, &release, &fixture, "Show.S01E02.mkv").await;
-    let peak = nntp.peak_connections();
+    let peak = nntp.peak_authenticated();
     unhold.send(()).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(20), draining).await;
     assert!(peak <= 2, "{peak} connections on an account of 2");
