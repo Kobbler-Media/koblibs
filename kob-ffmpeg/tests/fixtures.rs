@@ -69,6 +69,37 @@ pub fn full_hd_60() -> PathBuf {
         .clone()
 }
 
+/// H.264, 20 seconds of a steady pan drawn at `rate`, then put through `filter`.
+pub fn scrolling_video(name: &str, rate: u32, filter: &str) -> PathBuf {
+    let path = fixture_dir().join(format!("scrolling_{name}.mkv"));
+    // Finer than a frame's movement, the texture would stop looking further away after a skip.
+    let source = format!(
+        "gradients=size=640x360:rate={rate}:speed=0.00001:seed=1:nb_colors=8,\
+         scroll=horizontal={},{filter}",
+        0.12 / f64::from(rate)
+    );
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &source,
+            "-t",
+            "20",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &path,
+    );
+    path
+}
+
 /// H.264 320x240 @ 10fps + AAC audio, 2 seconds.
 pub fn basic_video() -> PathBuf {
     BASIC_VIDEO

@@ -49,6 +49,7 @@ pub mod chromaprint;
 pub mod detect;
 pub mod dovi;
 pub(crate) mod downmix_peak;
+pub mod dropped_frames;
 pub(crate) mod h264_level;
 pub(crate) mod hevc_config;
 #[cfg(feature = "hybrid-io")]
