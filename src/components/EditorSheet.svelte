@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import Confirm from './Confirm.svelte';
 	import Modal from './Modal.svelte';
 	import { errorText } from '../utils/error-text';
 
@@ -41,6 +42,14 @@
 	const id = $props.id();
 	let busy = $state(false);
 	let error = $state('');
+	let edited = false;
+	let discarding = $state(false);
+
+	// Cancel is a decision; a stray tap on the backdrop, Escape or Back is not.
+	function canClose(): boolean {
+		if (edited) discarding = true;
+		return !edited;
+	}
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -64,8 +73,14 @@
 	width={art ? `max(${width}, 760px)` : width}
 	sheet
 	{bottomSheet}
+	{canClose}
 >
-	<form id="sheet-{id}" class={['sheet', { 'with-art': !!art }]} onsubmit={submit}>
+	<form
+		id="sheet-{id}"
+		class={['sheet', { 'with-art': !!art }]}
+		onsubmit={submit}
+		oninput={() => (edited = true)}
+	>
 		{#if art}<div class="art">{@render art()}</div>{/if}
 		<div class="fields">
 			{@render children()}
@@ -81,6 +96,17 @@
 		</button>
 	{/snippet}
 </Modal>
+
+{#if discarding}
+	<Confirm
+		title="Discard your changes?"
+		message="What you changed here isn't saved yet."
+		confirmLabel="Discard"
+		cancelLabel="Keep editing"
+		onConfirm={onClose}
+		onCancel={() => (discarding = false)}
+	/>
+{/if}
 
 <style>
 	.start {
