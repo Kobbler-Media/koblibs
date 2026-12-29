@@ -778,6 +778,12 @@ impl Placer {
                     free_mb: c.total_mb.saturating_sub(used),
                     measured_free_mb: inner.measured_free_mb.get(&c.uuid).copied(),
                     reserved_mb: inner.hold.as_ref().map(|h| inner.reserved_on(h, c)),
+                    kept: inner
+                        .kept_mb
+                        .iter()
+                        .filter(|(_, (uuid, mb))| *uuid == c.uuid && *mb > 0)
+                        .map(|(&kind, &(_, mb))| (kind, mb))
+                        .collect(),
                     residents,
                 }
             })
@@ -818,6 +824,9 @@ pub struct CardOccupancy {
     /// The exclusive keeper's reservation on this card while a hold is set
     /// (`total_mb` when the card was not given one). `None` = no hold.
     pub reserved_mb: Option<u32>,
+    /// What services keep here beyond their peak (MiB). Not part of `used_mb`: it
+    /// goes as soon as anyone needs the room.
+    pub kept: Vec<(ServiceKind, u32)>,
     /// Resident services and the peak each reserves.
     pub residents: Vec<(ServiceKind, u32)>,
 }

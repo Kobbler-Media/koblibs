@@ -880,6 +880,10 @@ pub struct GpuCardsResponse {
 pub struct GpuResident {
     pub service: String,
     pub peak_mb: i64,
+    /// Held on top of `peak_mb` while nobody needs the room. Not part of the card's
+    /// `used_mb`. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mb: Option<i64>,
 }
 
 /// One card's live VRAM budget from `GET /api/v1/gpu/scheduler/occupancy`.

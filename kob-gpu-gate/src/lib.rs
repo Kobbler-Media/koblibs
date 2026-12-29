@@ -2071,16 +2071,17 @@ mod tests {
         (g, flito)
     }
 
-    fn measured(g: &GpuLock) -> Option<u32> {
-        g.occupancy()[0].measured_free_mb
-    }
-
     #[tokio::test]
     async fn extras_stay_beside_a_service_that_fits() {
         let (g, flito) = gate_with_extras().await;
         let _stt = g.try_acquire(ServiceKind::Stt).await.unwrap();
         assert!(flito.limits().is_empty());
-        assert_eq!(measured(&g), Some(7300));
+        let occ = g.occupancy();
+        assert_eq!(occ[0].kept, vec![(ServiceKind::Flito, 4000)]);
+        assert_eq!(
+            (occ[0].used_mb, occ[0].measured_free_mb),
+            (1900, Some(7300))
+        );
     }
 
     /// 10000 MiB fit the budget, but only once flito gives up its extras. It is asked
@@ -2094,8 +2095,9 @@ mod tests {
         let krea = g.acquire(ServiceKind::Krea2).await.unwrap();
         assert_eq!(krea.chosen_gpu(), Some(A));
         assert_eq!(flito.limits(), vec![1300]);
-        assert_eq!(measured(&g), Some(11300));
         let occ = g.occupancy();
+        assert_eq!(occ[0].measured_free_mb, Some(11300));
+        assert!(occ[0].kept.is_empty());
         assert!(
             occ[0]
                 .residents
