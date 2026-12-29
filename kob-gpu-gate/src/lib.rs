@@ -374,6 +374,10 @@ fn drain_budget(kind: ServiceKind) -> Duration {
 /// that path spawns rather than cancels.
 const FORCE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long a limit on a service's extras holds without being renewed. Every acquire
+/// of that service renews it; this only ends one that nobody renews.
+const EXTRAS_LIMIT_SECONDS: u32 = 600;
+
 /// Where a service is in the eviction lifecycle, so the reconcile loop never
 /// re-`observe`s it back onto the card its evictor just took. `InProgress` covers
 /// the whole drain+unload (which for a long LLM review can be minutes — a fixed
@@ -422,6 +426,9 @@ pub struct GpuLock {
     /// [`GpuLock::recently_evicted`]) so it can't resurrect a service the gate is
     /// evicting — or just evicted — before its worker has actually unloaded.
     evict_cooldown: Arc<Mutex<HashMap<ServiceKind, EvictPhase>>>,
+    /// When a service last confirmed giving up extras: a status asked for before that
+    /// still tells the old amount. See [`Self::set_kept`].
+    extras_dropped: Arc<Mutex<HashMap<ServiceKind, Instant>>>,
     /// What the queue is about to ask for, pushed each dispatcher tick.
     ///
     /// Without it [`Self::rehome_standing`] re-seeds the LLM onto its home card in
@@ -569,6 +576,7 @@ impl GpuLock {
             decision_lock: Arc::new(tokio::sync::Mutex::new(())),
             vacancy: Arc::new(Notify::new()),
             evict_cooldown: Arc::new(Mutex::new(HashMap::new())),
+            extras_dropped: Arc::new(Mutex::new(HashMap::new())),
             pending_demand: Arc::new(Mutex::new(Vec::new())),
             kept_loaded: Arc::new(Mutex::new(HashSet::new())),
             exclusive: Arc::new(Mutex::new(None)),
@@ -812,7 +820,7 @@ impl GpuLock {
                     return Some(Acquisition::noop());
                 };
                 if let Some(card) = decision.card_uuid.clone() {
-                    if !decision.reused && !self.apply_decision_side_effects(&decision).await {
+                    if !self.settle(service, &card, &decision).await {
                         self.placer.restore_checkpoint(checkpoint);
                         None
                     } else {
@@ -967,7 +975,7 @@ impl GpuLock {
                 Ok(decision) => match decision.card_uuid.clone() {
                     None => Err(AdmitFailure::EvictionUnconfirmed),
                     Some(card) => {
-                        if !decision.reused && !self.apply_decision_side_effects(&decision).await {
+                        if !self.settle(service, &card, &decision).await {
                             self.placer.restore_checkpoint(checkpoint);
                             Err(AdmitFailure::EvictionUnconfirmed)
                         } else {
@@ -1130,6 +1138,9 @@ impl GpuLock {
         keep: ServiceKind,
         spare: &[ServiceKind],
     ) -> Vec<ServiceKind> {
+        for card in self.cards() {
+            self.limit_extras(&card.uuid, None).await;
+        }
         let resident: Vec<ServiceKind> = self
             .occupancy()
             .into_iter()
@@ -1250,6 +1261,66 @@ impl GpuLock {
         true
     }
 
+    /// Make the ledger's decision true on the card. Extras go first: if they cannot
+    /// be confirmed gone, nothing has been evicted yet and the ledger can roll back.
+    ///
+    /// A reused placement counts too. Its worker may be about to grow to its peak,
+    /// and the extras may have come back since it was admitted.
+    async fn settle(&self, service: ServiceKind, card: &str, decision: &PlaceDecision) -> bool {
+        self.limit_extras(card, Some(service)).await
+            && (decision.reused || self.apply_decision_side_effects(decision).await)
+    }
+
+    /// Tell the services that keep extras on `card` how much still fits beside
+    /// `requester`. False if one that keeps too much did not confirm giving it up.
+    async fn limit_extras(&self, card: &str, requester: Option<ServiceKind>) -> bool {
+        let mut fits = true;
+        for (kind, limit_mb) in self.placer.extras_to_limit(card, requester) {
+            match self.post_extras_limit(kind, limit_mb).await {
+                Some(now_mb) => {
+                    self.extras_dropped
+                        .lock()
+                        .unwrap()
+                        .insert(kind, Instant::now());
+                    self.placer.kept_dropped_to(kind, now_mb);
+                }
+                None => {
+                    // Stop counting them as free. Whoever retries is then admitted
+                    // against the card's measured VRAM alone.
+                    self.placer.set_kept(kind, None);
+                    fits &= requester == Some(kind);
+                }
+            }
+        }
+        fits
+    }
+
+    /// What the service keeps now, or `None` if it did not confirm the limit.
+    async fn post_extras_limit(&self, kind: ServiceKind, limit_mb: u32) -> Option<u32> {
+        let base_url = match kind {
+            ServiceKind::Flito => self.service_urls.lock().unwrap().flito.clone()?,
+            _ => return None,
+        };
+        let url = format!("{}/v1/gpu/trim", base_url.trim_end_matches('/'));
+        let body = serde_json::json!({ "keep_mib": limit_mb, "seconds": EXTRAS_LIMIT_SECONDS });
+        let sent = self.http.post(&url).json(&body).send().await;
+        let kept: Option<u32> = match sent.and_then(|resp| resp.error_for_status()) {
+            Ok(resp) => match resp.json::<serde_json::Value>().await {
+                Ok(v) => v["kept_mib"].as_u64().and_then(|mb| u32::try_from(mb).ok()),
+                Err(_) => None,
+            },
+            Err(e) => {
+                warn!(service = ?kind, url = %url, error = %e, "GPU: could not limit what a service keeps loaded");
+                return None;
+            }
+        };
+        if kept.is_none_or(|mb| mb > limit_mb) {
+            warn!(service = ?kind, limit_mb, ?kept, "GPU: a service keeps more than it was told to");
+            return None;
+        }
+        kept
+    }
+
     /// Fire the unload / drain side-effects a placement (or card-disable) decision
     /// requires: SIGKILL evicted non-relocatable victims, drain+unload relocatable
     /// victims so they respawn on the relocation target's card on their next
@@ -1341,7 +1412,15 @@ impl GpuLock {
                 .await
         } else if kind.heavy_kind().is_none() {
             // Light services: SIGKILL their forked worker via their unload URL.
-            self.unload_service(kind).await
+            let gone = self.unload_service(kind).await;
+            if gone {
+                self.extras_dropped
+                    .lock()
+                    .unwrap()
+                    .insert(kind, Instant::now());
+                self.placer.kept_dropped_to(kind, 0);
+            }
+            gone
         } else {
             // No URL means this service has no worker the gate can prove gone.
             false
@@ -1645,6 +1724,22 @@ impl GpuLock {
         self.busy.lock().unwrap().contains(&kind)
     }
 
+    /// What a service's status said it keeps on `card_uuid` beyond its peak and gives
+    /// up when told to (`None` = it does not know that, or did not answer). It counts
+    /// as free VRAM. `asked_at` is when the status was requested: an answer that may
+    /// be older than the service's last give-up is ignored.
+    pub fn set_kept(&self, kind: ServiceKind, kept: Option<(&str, u32)>, asked_at: Instant) {
+        let stale = self
+            .extras_dropped
+            .lock()
+            .unwrap()
+            .get(&kind)
+            .is_some_and(|at| *at >= asked_at);
+        if kept.is_none() || !stale {
+            self.placer.set_kept(kind, kept);
+        }
+    }
+
     /// Push a card's measured real free VRAM (MiB) into the placer so admission
     /// clamps below it (guards against under-set peaks / non-gate VRAM users).
     pub fn set_measured_free(&self, card_uuid: &str, free_mb: u32) {
@@ -1895,6 +1990,208 @@ mod tests {
             }
         });
         url
+    }
+
+    /// A flito that keeps `kept` MiB of extras and drops them all when a limit does not
+    /// leave room for them. Records every limit it hears; answers 500 while `broken`.
+    struct StubFlito {
+        url: String,
+        kept: Arc<StdMutex<u32>>,
+        limits: Arc<StdMutex<Vec<u32>>>,
+        broken: Arc<AtomicBool>,
+    }
+
+    impl StubFlito {
+        async fn start(kept: u32) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stub = StubFlito {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                kept: Arc::new(StdMutex::new(kept)),
+                limits: Arc::default(),
+                broken: Arc::default(),
+            };
+            let (kept, limits, broken) =
+                (stub.kept.clone(), stub.limits.clone(), stub.broken.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut request = String::new();
+                    let mut buf = [0u8; 2048];
+                    // The JSON body is the last thing sent and has no nested object.
+                    while !request.ends_with('}') {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                    let is_broken = broken.load(Ordering::Relaxed);
+                    let limit = request
+                        .split_once("\r\n\r\n")
+                        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+                        .and_then(|v| v["keep_mib"].as_u64());
+                    if let Some(limit) = limit.map(|mb| u32::try_from(mb).unwrap()) {
+                        limits.lock().unwrap().push(limit);
+                        let mut kept = kept.lock().unwrap();
+                        if !is_broken && *kept > limit {
+                            *kept = 0;
+                        }
+                    }
+                    let body = format!("{{\"kept_mib\":{}}}", *kept.lock().unwrap());
+                    let status = if is_broken { "500 Broken" } else { "200 OK" };
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            stub
+        }
+
+        fn limits(&self) -> Vec<u32> {
+            std::mem::take(&mut *self.limits.lock().unwrap())
+        }
+    }
+
+    /// Card A with flito on it, warm and idle, keeping 4000 MiB beyond its peak of 700.
+    async fn gate_with_extras() -> (GpuLock, StubFlito) {
+        let g = GpuLock::new();
+        g.set_cards(cards());
+        g.set_engine_config(ServiceKind::Flito, desc(700, A, &[A], &[], false));
+        g.set_engine_config(ServiceKind::Stt, desc(1200, A, &[A], &[], false));
+        g.set_engine_config(ServiceKind::Krea2, desc(10000, A, &[A], &[], false));
+        g.set_engine_config(ServiceKind::Llm, desc(9000, A, &[A], &[], true));
+        let flito = StubFlito::start(4000).await;
+        g.set_flito_url(Some(flito.url.clone()));
+        g.observe(ServiceKind::Flito, A);
+        g.set_measured_free(A, 7300);
+        g.set_kept(ServiceKind::Flito, Some((A, 4000)), Instant::now());
+        (g, flito)
+    }
+
+    fn measured(g: &GpuLock) -> Option<u32> {
+        g.occupancy()[0].measured_free_mb
+    }
+
+    #[tokio::test]
+    async fn extras_stay_beside_a_service_that_fits() {
+        let (g, flito) = gate_with_extras().await;
+        let _stt = g.try_acquire(ServiceKind::Stt).await.unwrap();
+        assert!(flito.limits().is_empty());
+        assert_eq!(measured(&g), Some(7300));
+    }
+
+    /// 10000 MiB fit the budget, but only once flito gives up its extras. It is asked
+    /// to, and stays loaded.
+    #[tokio::test]
+    async fn extras_make_way_for_a_service_that_needs_the_room() {
+        let (g, flito) = gate_with_extras().await;
+        assert!(g.can_place(ServiceKind::Krea2).is_none());
+        assert!(flito.limits().is_empty(), "a query asks for nothing");
+
+        let krea = g.acquire(ServiceKind::Krea2).await.unwrap();
+        assert_eq!(krea.chosen_gpu(), Some(A));
+        assert_eq!(flito.limits(), vec![1300]);
+        assert_eq!(measured(&g), Some(11300));
+        let occ = g.occupancy();
+        assert!(
+            occ[0]
+                .residents
+                .iter()
+                .any(|(k, _)| *k == ServiceKind::Flito)
+        );
+    }
+
+    /// A program the gate does not manage holds most of the card: the budget has room
+    /// for both, the card does not.
+    #[tokio::test]
+    async fn extras_make_way_when_the_card_is_fuller_than_the_ledger() {
+        let (g, flito) = gate_with_extras().await;
+        g.set_measured_free(A, 500);
+        let _stt = g.try_acquire(ServiceKind::Stt).await.unwrap();
+        assert_eq!(flito.limits(), vec![3300]);
+    }
+
+    /// The extras came back while the other service sat idle. Its next job may grow to
+    /// its full peak, so they have to go again.
+    #[tokio::test]
+    async fn extras_make_way_for_a_service_that_is_already_loaded() {
+        let (g, flito) = gate_with_extras().await;
+        g.observe(ServiceKind::Krea2, A);
+        let _krea = g.try_acquire(ServiceKind::Krea2).await.unwrap();
+        assert_eq!(flito.limits(), vec![1300]);
+    }
+
+    /// Its own jobs are what loads extras, so it hears the limit even with none loaded.
+    #[tokio::test]
+    async fn a_service_with_extras_hears_its_limit_before_its_own_job() {
+        let (g, flito) = gate_with_extras().await;
+        let _krea = g.try_acquire(ServiceKind::Krea2).await.unwrap();
+        flito.limits();
+        let _job = g.try_acquire(ServiceKind::Flito).await.unwrap();
+        assert_eq!(flito.limits(), vec![1300]);
+    }
+
+    /// A limit nobody confirmed is not room. The refused service is then measured
+    /// against the real card.
+    #[tokio::test]
+    async fn extras_that_cannot_be_confirmed_gone_block_admission() {
+        let (g, flito) = gate_with_extras().await;
+        flito.broken.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            g.try_acquire(ServiceKind::Krea2).await,
+            Err(AdmitFailure::EvictionUnconfirmed)
+        ));
+        assert!(matches!(
+            g.try_acquire(ServiceKind::Krea2).await,
+            Err(AdmitFailure::Place(PlaceBlock::NoCardFits { .. }))
+        ));
+        // Its own job goes ahead: at worst it streams.
+        assert!(g.try_acquire(ServiceKind::Flito).await.is_ok());
+    }
+
+    /// The LLM's standing seed is only a reservation. Extras may use that room until a
+    /// request for the LLM arrives.
+    #[tokio::test]
+    async fn an_unused_llm_seed_leaves_room_for_extras() {
+        let (g, flito) = gate_with_extras().await;
+        g.seed_resident(ServiceKind::Llm);
+        let job = g.try_acquire(ServiceKind::Flito).await.unwrap();
+        assert_eq!(flito.limits(), vec![11300]);
+        drop(job);
+        let _llm = g.try_acquire(ServiceKind::Llm).await.unwrap();
+        assert_eq!(flito.limits(), vec![2300]);
+    }
+
+    /// In exclusive mode the LLM lives inside its reservation. Its requests take
+    /// nothing from a card it reserves nothing on.
+    #[tokio::test]
+    async fn requests_to_the_exclusive_keeper_leave_extras_alone() {
+        let (g, flito) = gate_with_extras().await;
+        g.seed_resident(ServiceKind::Llm);
+        g.set_exclusive_with(
+            ServiceKind::Llm,
+            &[ServiceKind::Flito, ServiceKind::Krea2],
+            HashMap::from([(A.to_string(), 0), (B.to_string(), 15700)]),
+        );
+        let _llm = g.try_acquire(ServiceKind::Llm).await.unwrap();
+        assert!(flito.limits().is_empty());
+        let _krea = g.try_acquire(ServiceKind::Krea2).await.unwrap();
+        assert_eq!(flito.limits(), vec![1300]);
+    }
+
+    /// A status that was asked for before the extras went still tells the old amount.
+    #[tokio::test]
+    async fn an_outdated_status_does_not_bring_extras_back() {
+        let (g, _flito) = gate_with_extras().await;
+        let asked_at = Instant::now();
+        let _krea = g.try_acquire(ServiceKind::Krea2).await.unwrap();
+        g.set_measured_free(A, 1000);
+        g.set_kept(ServiceKind::Flito, Some((A, 4000)), asked_at);
+        g.set_engine_config(ServiceKind::Stt, desc(1300, A, &[A], &[], false));
+        assert!(g.try_acquire(ServiceKind::Stt).await.is_err());
     }
 
     /// Put the LLM behind a [`stub_unload_endpoint`] so evicting it can be confirmed.

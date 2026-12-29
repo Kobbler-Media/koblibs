@@ -19,6 +19,9 @@
 //!   consumer can't be scheduled over: `free = min(budget_free, measured)`. No
 //!   headroom is taken off the measurement: each service's `peak_mb` is already
 //!   padded, so a second margin only refuses work that fits.
+//! - Some services keep **extras** beyond their peak while nobody needs the room
+//!   ([`Placer::set_kept`]). Extras count as free here; whoever is admitted, the
+//!   gate first has them cut down to [`Placer::extras_to_limit`].
 //! - Eviction is **named + relational, not numeric**: each service declares, by
 //!   service name, who may evict it (`evictable_by`).
 //! - Each [`Placement`] carries a [`PlacementSource`] and a `holders` refcount.
@@ -258,6 +261,9 @@ struct Inner {
     /// present it clamps admission below the pure-budget free. Absent = fall back
     /// to pure budget (fully back-compatible when no measurement source exists).
     measured_free_mb: HashMap<String, u32>,
+    /// VRAM (MiB) a service holds beyond its peak and gives up when asked, and the
+    /// card it is on. Present for every service that can be asked, even at 0.
+    kept_mb: HashMap<ServiceKind, (String, u32)>,
     /// Exclusive-mode hold: a keeper that spans cards the ledger cannot describe.
     /// `None` = normal scheduling, today's arithmetic exactly.
     hold: Option<Hold>,
@@ -342,6 +348,71 @@ impl Placer {
         if inner.card(uuid).is_some() {
             inner.measured_free_mb.insert(uuid.to_string(), free_mb);
         }
+    }
+
+    /// Record what `kind` keeps on `uuid` beyond its peak; `None` = it cannot be
+    /// asked to give anything up.
+    pub fn set_kept(&self, kind: ServiceKind, kept: Option<(&str, u32)>) {
+        let mut inner = self.inner.lock().unwrap();
+        match kept {
+            Some((uuid, mb)) => {
+                inner.kept_mb.insert(kind, (uuid.to_string(), mb));
+            }
+            None => {
+                inner.kept_mb.remove(&kind);
+            }
+        }
+    }
+
+    /// `kind` confirmed that it now keeps only `now_mb`. The difference is added to
+    /// the card's measurement, which would otherwise lag until the next poll.
+    pub(crate) fn kept_dropped_to(&self, kind: ServiceKind, now_mb: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some((uuid, before)) = inner.kept_mb.get(&kind).cloned() else {
+            return;
+        };
+        if let Some(measured) = inner.measured_free_mb.get_mut(&uuid) {
+            *measured = measured.saturating_add(before.saturating_sub(now_mb));
+        }
+        inner.kept_mb.insert(kind, (uuid, now_mb));
+    }
+
+    /// Who has to be told how much they may keep on `card` (MiB), now that
+    /// `requester` is in the ledger there and about to use its peak. `None` = nobody
+    /// in particular: only what the ledger says.
+    ///
+    /// A service hears its limit whenever it is the requester itself, because it may
+    /// be about to load extras, and otherwise only when it keeps too much.
+    pub(crate) fn extras_to_limit(
+        &self,
+        card: &str,
+        requester: Option<ServiceKind>,
+    ) -> Vec<(ServiceKind, u32)> {
+        let inner = self.inner.lock().unwrap();
+        let Some(total) = inner.card(card).map(|c| c.total_mb as i64) else {
+            return Vec::new();
+        };
+        // The held keeper already sits in its reservation, and a request to it
+        // takes no new VRAM.
+        if requester.is_some() && requester == inner.hold.as_ref().map(|h| h.keeper) {
+            return Vec::new();
+        }
+        inner
+            .kept_mb
+            .iter()
+            .filter(|(_, (uuid, _))| uuid == card)
+            .filter_map(|(&kind, &(_, kept))| {
+                let mut limit = total - inner.claimed_mb(card, kind);
+                if let Some(other) = requester.filter(|r| *r != kind)
+                    && let Some(&measured) = inner.measured_free_mb.get(card)
+                {
+                    let peak = inner.engines.get(&other).map_or(0, |d| d.peak_mb as i64);
+                    limit = limit.min(measured as i64 + kept as i64 - peak);
+                }
+                let limit = u32::try_from(limit.max(0)).unwrap_or(u32::MAX);
+                (requester == Some(kind) || kept > limit).then_some((kind, limit))
+            })
+            .collect()
     }
 
     /// Snapshot the card list (drives the settings UI + occupancy endpoint).
@@ -951,6 +1022,31 @@ impl Inner {
         reserved + peaks
     }
 
+    /// [`Self::used_mb`] as far as extras of `keeping` are concerned: without the
+    /// standing seeds nobody uses, which reserve room for a worker that may not be
+    /// loaded (its next request is an acquire, and that has the extras cut down), and
+    /// always with the peak of `keeping` itself.
+    fn claimed_mb(&self, uuid: &str, keeping: ServiceKind) -> i64 {
+        let keeper = self.hold.as_ref().map(|h| h.keeper);
+        let here: Vec<&Placement> = self
+            .placements
+            .iter()
+            .filter(|p| p.card_uuid == uuid)
+            .collect();
+        let unused: i64 = here
+            .iter()
+            .filter(|p| p.source == PlacementSource::Standing && p.holders == 0)
+            .filter(|p| p.relocatable && Some(p.kind) != keeper)
+            .map(|p| p.peak_mb as i64)
+            .sum();
+        let own = if here.iter().any(|p| p.kind == keeping) {
+            0
+        } else {
+            self.engines.get(&keeping).map_or(0, |d| d.peak_mb as i64)
+        };
+        self.used_mb(uuid) - unused + own
+    }
+
     /// A card's reservation under `hold`: its own entry, or the WHOLE card.
     fn reserved_on(&self, hold: &Hold, card: &Card) -> u32 {
         hold.reserved_mb
@@ -961,14 +1057,22 @@ impl Inner {
 
     /// Effective free VRAM for admission: the pure budget (`total − Σ peaks`)
     /// clamped by the measured real free when a measurement
-    /// exists. Disabled / unknown card → 0 free.
+    /// exists, plus the extras there. Disabled / unknown card → 0 free.
     fn free_mb(&self, uuid: &str) -> i64 {
         let budget_free = match self.card(uuid) {
             Some(c) if c.enabled => c.total_mb as i64 - self.used_mb(uuid),
             _ => return 0,
         };
         match self.measured_free_mb.get(uuid) {
-            Some(&measured) => budget_free.min(measured as i64),
+            Some(&measured) => {
+                let extras: i64 = self
+                    .kept_mb
+                    .values()
+                    .filter(|(on, _)| on == uuid)
+                    .map(|(_, mb)| *mb as i64)
+                    .sum();
+                budget_free.min(measured as i64 + extras)
+            }
             None => budget_free,
         }
     }
