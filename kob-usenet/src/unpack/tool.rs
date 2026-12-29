@@ -110,6 +110,8 @@ async fn run(
 ) -> Result<Finished, Run> {
     let mut child = Command::new(program)
         .args(args)
+        // Without a UTF-8 locale, as in a bare container, unrar cannot create non-ASCII names.
+        .env("LC_ALL", "C.UTF-8")
         .stdin(if password.is_some() {
             Stdio::piped()
         } else {

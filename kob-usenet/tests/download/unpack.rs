@@ -306,6 +306,31 @@ async fn each_extractor_unpacks_a_rar_on_its_own() {
 }
 
 #[tokio::test]
+async fn extractors_run_in_a_utf8_locale_whatever_the_engine_has() {
+    let tools = tempfile::tempdir().unwrap();
+    let tool = script(tools.path(), "tool", "echo \"locale=$LC_ALL\" >&2; exit 2");
+    let missing = Path::new("/nonexistent/tool");
+    for (name, unrar, sevenzip) in [
+        ("unrar", tool.as_path(), missing),
+        ("7z", missing, tool.as_path()),
+    ] {
+        let rar = Posted::new("rar", "Release.rar", RAR4.to_vec());
+        let rig = Rig::new(rar.articles.clone()).await;
+        let engine = rig
+            .engine_with(|c| {
+                c.download.unrar = unrar.into();
+                c.download.sevenzip = sevenzip.into();
+            })
+            .await;
+        let spec = rig.spec("Release", nzb::of(&[&rar]), None);
+        let id = spec.id.clone();
+        engine.add_job(spec).await.unwrap();
+        let error = failed(&finish(&engine, &id).await);
+        assert!(error.contains("locale=C.UTF-8"), "{name}: {error}");
+    }
+}
+
+#[tokio::test]
 async fn a_hung_tool_that_only_prints_is_stopped() {
     let tools = tempfile::tempdir().unwrap();
     let tool = script(
