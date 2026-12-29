@@ -28,7 +28,7 @@ domain types from kobbler or kobload leak in.
 ## Svelte package: `@koblibs/ui`
 
 `@koblibs/ui` (the repo root `src/`) is the shared Svelte 5 package and the single source of
-the Kobbler look: kobbler's web-v2 is built on it, and kobload's redesign and the installer
+the Kobbler look: kobbler's web UI is built on it, and kobload's redesign and the installer
 build on it next. See `src/index.ts` for the full export surface.
 
 ### What's in it
@@ -134,7 +134,7 @@ web, kobload and koblem keep their look until they import `base.css`.
    </html>
    ```
    Switching theme later is `document.documentElement.dataset.theme = 'light'` plus saving it.
-4. Build screens from the classes and components above; `kobbler/web-v2` is the reference.
+4. Build screens from the classes and components above; `kobbler/web` is the reference.
 
 ## Consuming koblibs
 

@@ -11,7 +11,7 @@ export { default as MultiSearchSelect } from './components/MultiSearchSelect.sve
 export { default as WaveformTrim } from './components/WaveformTrim.svelte';
 export { default as FaTranscript } from './components/FaTranscript.svelte';
 
-// Design system (web-v2 look): pair with styles/base.css
+// Design system (the kobbler look): pair with styles/base.css
 export { default as Menu } from './components/Menu.svelte';
 export { default as Tabs } from './components/Tabs.svelte';
 export { default as Confirm } from './components/Confirm.svelte';
