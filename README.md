@@ -1,6 +1,6 @@
 # koblibs
 
-Shared libraries for the Kobbler ecosystem: ten Rust crates plus one Svelte component
+Shared libraries for the Kobbler ecosystem: eleven Rust crates plus one Svelte component
 package, factored out of [kobbler](https://github.com/Kobbler-Media/kobbler),
 [kobload](https://github.com/Kobbler-Media/kobload) and
 [koblem](https://github.com/Kobbler-Media/koblem) so all three can share them.
@@ -24,6 +24,7 @@ domain types from kobbler or kobload leak in.
 | **`kob-ebook`**      | Native ebook conversion. Source format → EPUB in-process via [boko] (built from the [tinyfiddler/boko][boko-fork] fork, which adds the CFI source map and styling support kobbler's reader packs need), and EPUB → KEPUB via a homegrown kepubifier (koboSpan injection, body div wrapping, OPF cover-image fix). Replaces shelling out to Calibre's `ebook-convert` for the formats boko handles; `native_supports` tells callers when to fall back. |
 | **`kob-audio-norm`** | Peak loudness normalisation for short voice-clone reference clips, pure Rust with no FFmpeg dependency. Peak rather than EBU R128 on purpose: clone-from-clip TTS engines reproduce the reference envelope, and R128's dynamic-range compression smears clone character.                                                                                                                                                                              |
 | **`kob-normalize`**  | Canonical title normalisation for scene-style release matching — lowercase, diacritic-free, smart-quote-normalised, with predicates that hide the scene's apostrophe/hyphen ambiguity from callers.                                                                                                                                                                                                                                                   |
+| **`kob-pace`**       | One pace per outside service, shared by everything in a process that asks it: spaced requests or a quota with bursts, and a pause for as long as `Retry-After` says when it answers 429.                                                                                                                                                                                                                                                              |
 
 ## Svelte package: `@koblibs/ui`
 

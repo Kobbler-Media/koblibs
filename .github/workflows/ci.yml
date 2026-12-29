@@ -21,6 +21,7 @@ jobs:
           - kob-ffmpeg
           - kob-gpu-gate
           - kob-normalize
+          - kob-pace
           - kob-providers
           - koblem-client
           - nats-jobs

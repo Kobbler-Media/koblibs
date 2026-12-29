@@ -1,0 +1,18 @@
+[package]
+name = "kob-pace"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "One shared pace per outside service: spacing, bursts, 429 and Retry-After"
+license = "AGPL-3.0-only"
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+reqwest = { version = "0.13.5", default-features = false }
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt", "time"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
+wiremock = "0.6.5"
