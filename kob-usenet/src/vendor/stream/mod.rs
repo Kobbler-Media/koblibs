@@ -79,9 +79,9 @@ const HEAD_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 const LATENCY_SAMPLES: usize = 32;
 /// Past this an exact read's head goes before read-ahead, and is raced when it is silent on
 /// the wire. Callers of exact reads give up on a stream that is quiet for a few seconds.
-const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
-/// How long a hedge may be silent before another provider is asked instead.
-const HEDGE_PATIENCE: Duration = Duration::from_millis(1500);
+const HEAD_PATIENCE: Duration = Duration::from_millis(1500);
+/// A hedge gets longer than the head did when answers are slow everywhere.
+const HEDGE_PATIENCE: Duration = Duration::from_millis(2500);
 /// How often a late head checks again for a later arrival or spare capacity.
 const HEDGE_RECHECK: Duration = Duration::from_millis(50);
 /// Traced reads sample their read-ahead this often, while being read.
@@ -1645,7 +1645,7 @@ impl SegmentReader {
                         && let Some(view) = self.hedge_wait.as_ref().map(|wait| wait.view())
                         && matches!(view.stage, Stage::Reply | Stage::Transfer)
                         && view.quiet
-                            >= self.cached_hedge_delay.clamp(HEDGE_PATIENCE, HEAD_PATIENCE)
+                            >= self.cached_hedge_delay.clamp(HEAD_PATIENCE, HEDGE_PATIENCE)
                         && self.client.has_untried(
                             &self.layout.segments[self.head].message_id,
                             HedgeHint {

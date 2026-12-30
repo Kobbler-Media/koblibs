@@ -1,4 +1,4 @@
-From eec76b2479d1fc54bbf66016b0d2e14c6e61d931 Mon Sep 17 00:00:00 2001
+From afce5b96b22dac55cde82f5e48a0c102daf262b9 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Wed, 30 Dec 2026 17:30:08 +1100
 Subject: [PATCH 15/15] A reader moves on from providers that are silent about
@@ -10,9 +10,9 @@ One other provider is asked once the race is silent too, an early race on the sa
  crates/nntp/src/pool.rs      |  1 +
  crates/nntp/tests/client.rs  |  1 +
  crates/stream/src/early.rs   |  8 ++++
- crates/stream/src/lib.rs     | 64 ++++++++++++++++++++++++-----
+ crates/stream/src/lib.rs     | 66 +++++++++++++++++++++++++-----
  crates/stream/tests/exact.rs | 78 +++++++++++++++++++++++++++++++++---
- 6 files changed, 168 insertions(+), 22 deletions(-)
+ 6 files changed, 169 insertions(+), 23 deletions(-)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
 index d9b48084..70b6f741 100644
@@ -204,15 +204,17 @@ index 7b2bca80..c1605bbf 100644
                  generation: primary.wait.clone().unwrap(),
                  expect: None,
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 28519328..31dc59f8 100644
+index 28519328..8aa2961c 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -80,6 +80,8 @@ const LATENCY_SAMPLES: usize = 32;
+@@ -79,7 +79,9 @@ const HEAD_GATE_TIMEOUT: Duration = Duration::from_secs(2);
+ const LATENCY_SAMPLES: usize = 32;
  /// Past this an exact read's head goes before read-ahead, and is raced when it is silent on
  /// the wire. Callers of exact reads give up on a stream that is quiet for a few seconds.
- const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
-+/// How long a hedge may be silent before another provider is asked instead.
-+const HEDGE_PATIENCE: Duration = Duration::from_millis(1500);
+-const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
++const HEAD_PATIENCE: Duration = Duration::from_millis(1500);
++/// A hedge gets longer than the head did when answers are slow everywhere.
++const HEDGE_PATIENCE: Duration = Duration::from_millis(2500);
  /// How often a late head checks again for a later arrival or spare capacity.
  const HEDGE_RECHECK: Duration = Duration::from_millis(50);
  /// Traced reads sample their read-ahead this often, while being read.
@@ -268,7 +270,7 @@ index 28519328..31dc59f8 100644
 +                        && let Some(view) = self.hedge_wait.as_ref().map(|wait| wait.view())
 +                        && matches!(view.stage, Stage::Reply | Stage::Transfer)
 +                        && view.quiet
-+                            >= self.cached_hedge_delay.clamp(HEDGE_PATIENCE, HEAD_PATIENCE)
++                            >= self.cached_hedge_delay.clamp(HEAD_PATIENCE, HEDGE_PATIENCE)
 +                        && self.client.has_untried(
 +                            &self.layout.segments[self.head].message_id,
 +                            HedgeHint {

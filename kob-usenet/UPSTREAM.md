@@ -39,7 +39,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 |---|---|---|
 | 1 | While someone watches, up to four idle connections get a STAT every 250 ms, and downloads leave them free | A provider restarts TCP slow start on an idle connection, so a seek took 0.84 s instead of 0.42 |
 | 2 | One spare connection stays warm beside a download that fills the pool | Pressing play during a download took 2.3 s |
-| 3 | `SegmentReader::with_exact(Rank)`: reads that fail instead of filling a gap, at playback priority, or after it for a copy made ahead. An article waited on for 2.5 s goes before read-ahead, and is raced if silent | Upstream's strict reads are background work, and its playback fills gaps with zeros. A copy made ahead queued behind all read-ahead again for each provider that lacked an article, and nothing raced a silent one while read-ahead kept every connection busy: streams broke off after 7 s |
+| 3 | `SegmentReader::with_exact(Rank)`: reads that fail instead of filling a gap, at playback priority, or after it for a copy made ahead. An article waited on for 1.5 s goes before read-ahead, and is raced if silent | Upstream's strict reads are background work, and its playback fills gaps with zeros. A copy made ahead queued behind all read-ahead again for each provider that lacked an article, and nothing raced a silent one while read-ahead kept every connection busy: streams broke off after 7 s |
 | 4 | `Client::with_strict_levels`: a level is asked only for articles every provider above it lacks | A primary that is down or slow would spend a paid backup account |
 | 5 | `Endpoint::with_family` | The IPv4/IPv6 preference of a server |
 | 6 | `Rules::workload` and `concurrency`, `Output::crc32`, `Inspection::blocked` and `only_blocked` | A viewer waits on a stream import; the downloader checks members and refuses executable-only releases early |
@@ -51,7 +51,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 | 12 | A fetch looks in memory once more before asking a provider | An article that landed between a reader's look in memory and its look for a fetch to join was fetched again |
 | 13 | testkit: the server lets a login go before it answers QUIT | It counted a login the client had already replaced, one over the account's limit |
 | 14 | A STAT goes to the connection with the fewest requests, not the one with the fewest bytes to come | A STAT brings no bytes, so a connection stuck on a slow one looked free and drew the next checks |
-| 15 | An exact read whose race is silent as well asks one more provider; an early race on the same provider does not hold that up, and a slow spell raises the wait to 2.5 s at most | The race went to one provider and then waited: with two slow ones the stream broke off after 7 s |
+| 15 | An exact read whose race is silent as well asks one more provider; an early race on the same provider does not hold that up, and a slow spell raises the wait to 1.5 s at most | The race went to one provider and then waited: with two slow ones the stream broke off after 7 s |
 
 `Segments::total` is not in upstream's blob format; `src/store.rs` keeps it beside the blob.
 
