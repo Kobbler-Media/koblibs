@@ -46,6 +46,10 @@ fn reader(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
 }
 
 fn streaming(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
+    windowed(client, corpus, rank, 6)
+}
+
+fn windowed(client: &Arc<Client>, corpus: &Corpus, rank: Rank, prefetch: usize) -> SegmentReader {
     let size = u32::try_from(SIZE).unwrap();
     let segments = corpus
         .articles
@@ -58,7 +62,12 @@ fn streaming(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader
             trusted: true,
         })
         .collect();
-    SegmentReader::new(Arc::clone(client), Arc::new(Layout::new(segments)), 6).with_exact(rank)
+    SegmentReader::new(
+        Arc::clone(client),
+        Arc::new(Layout::new(segments)),
+        prefetch,
+    )
+    .with_exact(rank)
 }
 
 #[tokio::test]
@@ -128,6 +137,63 @@ async fn playback_goes_before_a_read_ahead_of_it() {
     drop(held);
     let (played, cached) = (playing.await.unwrap(), ahead.await.unwrap().unwrap());
     assert!(played < cached);
+}
+
+/// How long `ahead` takes beside a playback whose read-ahead fills the server for 6 seconds.
+/// The first `stuck` articles of `ahead` are silent on the connection first asked.
+async fn beside_a_long_read_ahead(connections: usize, stuck: usize) -> Duration {
+    const DELAY: Duration = Duration::from_millis(200);
+    let (played, ahead) = (
+        Corpus::generate(1025, 30, SIZE),
+        Corpus::generate(1026, 2, SIZE),
+    );
+    let articles = [played.articles.clone(), ahead.articles.clone()].concat();
+    let impairment = Impairment {
+        response_delay: DELAY,
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(articles, impairment)
+        .await
+        .unwrap();
+    for article in &ahead.articles[..stuck] {
+        server.stall_article(&article.message_id, 1, TIMEOUT);
+    }
+    let client = client(&server, connections);
+    let mut cached = Vec::new();
+    let mut playback = windowed(&client, &played, Rank::Playback, 30);
+    let mut copy = reader(&client, &ahead, Rank::Ahead);
+    let play = async {
+        if stuck > 0 {
+            tokio::time::sleep(DELAY).await;
+        }
+        playback.read_to_end(&mut Vec::new()).await.unwrap();
+    };
+    let copying = async {
+        if stuck == 0 {
+            tokio::time::sleep(DELAY).await;
+        }
+        let started = Instant::now();
+        let mut head = vec![0; SIZE];
+        copy.read_exact(&mut head).await.unwrap();
+        cached.extend(head);
+        started.elapsed()
+    };
+    let took = tokio::select! {
+        took = copying => took,
+        () = async { play.await; std::future::pending().await } => unreachable!(),
+    };
+    assert_eq!(cached, ahead.data[..SIZE]);
+    took
+}
+
+#[tokio::test]
+async fn a_copy_ahead_does_not_starve_behind_read_ahead() {
+    assert!(beside_a_long_read_ahead(1, 0).await < Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn a_silent_article_is_raced_though_read_ahead_leaves_no_connection_idle() {
+    assert!(beside_a_long_read_ahead(3, 2).await < Duration::from_secs(4));
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-From 178bae4d9d00aca524d4c5de3a3e71c8e11b648c Mon Sep 17 00:00:00 2001
+From ff9023ff126f6c7438089bae0e3660b269d9666b Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:50:15 +1100
 Subject: [PATCH 03/14] Exact reads: strict data at playback priority, for
@@ -6,10 +6,10 @@ Subject: [PATCH 03/14] Exact reads: strict data at playback priority, for
 
 ---
  crates/stream/src/early.rs   |   2 +-
- crates/stream/src/lib.rs     |  59 +++++++++---
- crates/stream/tests/exact.rs | 171 +++++++++++++++++++++++++++++++++++
- crates/vfs/src/reader.rs     |  19 +++-
- 4 files changed, 237 insertions(+), 14 deletions(-)
+ crates/stream/src/lib.rs     |  81 ++++++++++--
+ crates/stream/tests/exact.rs | 237 +++++++++++++++++++++++++++++++++++
+ crates/vfs/src/reader.rs     |  19 ++-
+ 4 files changed, 325 insertions(+), 14 deletions(-)
  create mode 100644 crates/stream/tests/exact.rs
 
 diff --git a/crates/stream/src/early.rs b/crates/stream/src/early.rs
@@ -26,10 +26,20 @@ index c384c35a..7b2bca80 100644
          }
          let last = self.early.last.replace(index);
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 96a98481..dc16d611 100644
+index 96a98481..ac6fa6bf 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -619,6 +619,14 @@ enum WindowState {
+@@ -74,6 +74,9 @@ const MIN_TRANSFER_STALL: Duration = Duration::from_secs(1);
+ const HEAD_GATE_TIMEOUT: Duration = Duration::from_secs(2);
+ /// Fetch times kept for the median.
+ const LATENCY_SAMPLES: usize = 32;
++/// Past this an exact read's head goes before read-ahead, and is raced when it is silent on
++/// the wire. Callers of exact reads give up on a stream that is quiet for a few seconds.
++const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
+ /// How often a late head checks again for a later arrival or spare capacity.
+ const HEDGE_RECHECK: Duration = Duration::from_millis(50);
+ /// Traced reads sample their read-ahead this often, while being read.
+@@ -619,6 +622,14 @@ enum WindowState {
      Steady,
  }
  
@@ -44,7 +54,7 @@ index 96a98481..dc16d611 100644
  /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. A seek inside the current window
  /// keeps the segments already in flight.
  pub struct SegmentReader {
-@@ -630,6 +638,8 @@ pub struct SegmentReader {
+@@ -630,6 +641,8 @@ pub struct SegmentReader {
      prewarm: bool,
      /// Background-priority reads that fail instead of filling, padding or cutting.
      strict: bool,
@@ -53,7 +63,16 @@ index 96a98481..dc16d611 100644
      /// Whether segments wait for decoding to finish and any posted CRC to validate before
      /// any bytes are served.
      delivery: ArticleDelivery,
-@@ -707,6 +717,7 @@ impl SegmentReader {
+@@ -672,6 +685,8 @@ pub struct SegmentReader {
+     early: Early,
+     recheck: Option<Pin<Box<Sleep>>>,
+     recheck_at: Option<Instant>,
++    /// The segment the reader last waited for as its head, and since when.
++    head_since: Option<(usize, Instant)>,
+     /// Earliest time another hedge may start after one failed on this head.
+     hedge_after: Option<Instant>,
+     trace: Option<Arc<Trace>>,
+@@ -707,6 +722,7 @@ impl SegmentReader {
              sequential_prefetch: prefetch,
              prewarm: true,
              strict: false,
@@ -61,7 +80,15 @@ index 96a98481..dc16d611 100644
              delivery: ArticleDelivery::Streamed,
              budget: None,
              cache: None,
-@@ -772,6 +783,24 @@ impl SegmentReader {
+@@ -733,6 +749,7 @@ impl SegmentReader {
+             recheck: None,
+             recheck_at: None,
+             hedge_after: None,
++            head_since: None,
+             trace: None,
+             watch: None,
+             report: None,
+@@ -772,6 +789,24 @@ impl SegmentReader {
          self
      }
  
@@ -86,7 +113,7 @@ index 96a98481..dc16d611 100644
      /// Waits for each article to finish decoding and validate any posted CRC before
      /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
      /// gap handling. Stops any in-flight partial streams while keeping served ranges for
-@@ -894,6 +923,7 @@ impl SegmentReader {
+@@ -894,6 +929,7 @@ impl SegmentReader {
              report: self.report.clone(),
              access: self.access.clone(),
              gaps: self.gaps.clone(),
@@ -94,7 +121,7 @@ index 96a98481..dc16d611 100644
              omitted: self.layout.omitted.get(&index).copied(),
              item: self.item.clone(),
              speculative: false,
-@@ -1145,28 +1175,29 @@ impl SegmentReader {
+@@ -1145,28 +1181,29 @@ impl SegmentReader {
              }
          }
          while self.next < end && self.next - self.head < ahead {
@@ -128,7 +155,7 @@ index 96a98481..dc16d611 100644
                  let demand = Demand::read_ahead();
                  let blocker = demand.block();
                  (
-@@ -1261,7 +1292,7 @@ impl SegmentReader {
+@@ -1261,7 +1298,7 @@ impl SegmentReader {
                          watch: self.watch.clone(),
                      }
                  });
@@ -137,7 +164,7 @@ index 96a98481..dc16d611 100644
              let probe = self.probe(index, wait.clone(), false);
              probe.step(Step::Queued);
              // Bodies stream in once armed below, so a segment is readable before it
-@@ -1417,7 +1448,7 @@ impl SegmentReader {
+@@ -1417,7 +1454,7 @@ impl SegmentReader {
          armed: bool,
          previous: Option<Partial>,
      ) -> (Option<Progress>, Option<Partial>) {
@@ -146,7 +173,7 @@ index 96a98481..dc16d611 100644
              return (None, None);
          }
          if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
-@@ -1461,7 +1492,7 @@ impl SegmentReader {
+@@ -1461,7 +1498,7 @@ impl SegmentReader {
              ..hole
          };
          let demand = Demand::read_ahead();
@@ -155,7 +182,7 @@ index 96a98481..dc16d611 100644
          let task = infinidysk_nntp::spawn_named("playback-fetch", {
              let demand = demand.clone();
              async move {
-@@ -1508,7 +1539,7 @@ impl SegmentReader {
+@@ -1508,7 +1545,7 @@ impl SegmentReader {
              partial,
              urgent: None,
              demand: Some(demand),
@@ -164,15 +191,23 @@ index 96a98481..dc16d611 100644
              wait,
          });
          cx.waker().wake_by_ref();
-@@ -1523,6 +1554,7 @@ impl SegmentReader {
+@@ -1523,6 +1560,15 @@ impl SegmentReader {
          }
          let racing = self.early_target() == Some(self.head);
          let now = Instant::now();
-+        let blocks = self.blocks();
++        let exact = self.rank.is_some();
++        let since = match self.head_since {
++            Some((index, since)) if index == self.head => since,
++            _ => now,
++        };
++        self.head_since = Some((self.head, since));
++        // An article one provider lacks queues for the next one behind all read-ahead.
++        let blocks =
++            self.blocks() || (exact && now.saturating_duration_since(since) >= HEAD_PATIENCE);
          let head = self
              .pending
              .front_mut()
-@@ -1530,7 +1562,8 @@ impl SegmentReader {
+@@ -1530,7 +1576,8 @@ impl SegmentReader {
          if let Some(urgent) = head.urgent.take() {
              urgent.notify_one();
          }
@@ -182,7 +217,7 @@ index 96a98481..dc16d611 100644
              && let Some(demand) = &head.demand
              && !head.task.is_finished()
          {
-@@ -1644,7 +1677,7 @@ impl SegmentReader {
+@@ -1644,7 +1691,7 @@ impl SegmentReader {
                  }
              }
          }
@@ -191,7 +226,30 @@ index 96a98481..dc16d611 100644
              return Poll::Pending;
          }
          // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
-@@ -1835,7 +1868,7 @@ impl SegmentReader {
+@@ -1677,6 +1724,11 @@ impl SegmentReader {
+             Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
+             _ => delay,
+         };
++        let threshold = if exact {
++            threshold.min(HEAD_PATIENCE)
++        } else {
++            threshold
++        };
+         let is_due = !ineligible && !cooling && stalled_for >= threshold;
+         let can_use_spare = view
+             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
+@@ -1699,7 +1751,10 @@ impl SegmentReader {
+             provider: view.and_then(|v| v.provider),
+             connection: view.and_then(|v| v.connection),
+         };
++        // Read-ahead can keep every connection busy, so there may never be spare capacity.
++        let overdue = exact && is_due && stalled_for >= HEAD_PATIENCE;
+         if slow_outlier
++            || overdue
+             || (is_due
+                 && (later
+                     || (can_use_spare
+@@ -1835,7 +1890,7 @@ impl SegmentReader {
          self.head += 1;
          self.deferred = None;
          if let Err(error) = &result
@@ -200,7 +258,7 @@ index 96a98481..dc16d611 100644
              && is_transient(error)
          {
              // No later completion can expose a trickle at the range end. Retry a
-@@ -2273,6 +2306,8 @@ struct Hole {
+@@ -2273,6 +2328,8 @@ struct Hole {
      report: Option<Report>,
      access: Option<Access>,
      gaps: Option<Arc<Gaps>>,
@@ -209,7 +267,7 @@ index 96a98481..dc16d611 100644
      omitted: Option<Omitted>,
      item: Option<Arc<str>>,
      /// A hedge racing a live fetch: a copy posted somewhere else fails the hedge instead
-@@ -2301,7 +2336,7 @@ async fn fetch(
+@@ -2301,7 +2358,7 @@ async fn fetch(
      hole: &Hole,
      mode: Mode,
  ) -> io::Result<(Bytes, bool, bool)> {
@@ -220,10 +278,10 @@ index 96a98481..dc16d611 100644
          Mode::Stream { demand, ramping } => Priority::Stream { demand, ramping },
 diff --git a/crates/stream/tests/exact.rs b/crates/stream/tests/exact.rs
 new file mode 100644
-index 00000000..22f114d2
+index 00000000..5f6d2727
 --- /dev/null
 +++ b/crates/stream/tests/exact.rs
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,237 @@
 +#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 +
 +//! Exact reads fail on a damaged file like analysis reads, but are fetched like playback.
@@ -271,6 +329,10 @@ index 00000000..22f114d2
 +}
 +
 +fn streaming(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
++    windowed(client, corpus, rank, 6)
++}
++
++fn windowed(client: &Arc<Client>, corpus: &Corpus, rank: Rank, prefetch: usize) -> SegmentReader {
 +    let size = u32::try_from(SIZE).unwrap();
 +    let segments = corpus
 +        .articles
@@ -283,7 +345,12 @@ index 00000000..22f114d2
 +            trusted: true,
 +        })
 +        .collect();
-+    SegmentReader::new(Arc::clone(client), Arc::new(Layout::new(segments)), 6).with_exact(rank)
++    SegmentReader::new(
++        Arc::clone(client),
++        Arc::new(Layout::new(segments)),
++        prefetch,
++    )
++    .with_exact(rank)
 +}
 +
 +#[tokio::test]
@@ -353,6 +420,63 @@ index 00000000..22f114d2
 +    drop(held);
 +    let (played, cached) = (playing.await.unwrap(), ahead.await.unwrap().unwrap());
 +    assert!(played < cached);
++}
++
++/// How long `ahead` takes beside a playback whose read-ahead fills the server for 6 seconds.
++/// The first `stuck` articles of `ahead` are silent on the connection first asked.
++async fn beside_a_long_read_ahead(connections: usize, stuck: usize) -> Duration {
++    const DELAY: Duration = Duration::from_millis(200);
++    let (played, ahead) = (
++        Corpus::generate(1025, 30, SIZE),
++        Corpus::generate(1026, 2, SIZE),
++    );
++    let articles = [played.articles.clone(), ahead.articles.clone()].concat();
++    let impairment = Impairment {
++        response_delay: DELAY,
++        ..Impairment::default()
++    };
++    let server = LoopbackServer::start_impaired(articles, impairment)
++        .await
++        .unwrap();
++    for article in &ahead.articles[..stuck] {
++        server.stall_article(&article.message_id, 1, TIMEOUT);
++    }
++    let client = client(&server, connections);
++    let mut cached = Vec::new();
++    let mut playback = windowed(&client, &played, Rank::Playback, 30);
++    let mut copy = reader(&client, &ahead, Rank::Ahead);
++    let play = async {
++        if stuck > 0 {
++            tokio::time::sleep(DELAY).await;
++        }
++        playback.read_to_end(&mut Vec::new()).await.unwrap();
++    };
++    let copying = async {
++        if stuck == 0 {
++            tokio::time::sleep(DELAY).await;
++        }
++        let started = Instant::now();
++        let mut head = vec![0; SIZE];
++        copy.read_exact(&mut head).await.unwrap();
++        cached.extend(head);
++        started.elapsed()
++    };
++    let took = tokio::select! {
++        took = copying => took,
++        () = async { play.await; std::future::pending().await } => unreachable!(),
++    };
++    assert_eq!(cached, ahead.data[..SIZE]);
++    took
++}
++
++#[tokio::test]
++async fn a_copy_ahead_does_not_starve_behind_read_ahead() {
++    assert!(beside_a_long_read_ahead(1, 0).await < Duration::from_secs(4));
++}
++
++#[tokio::test]
++async fn a_silent_article_is_raced_though_read_ahead_leaves_no_connection_idle() {
++    assert!(beside_a_long_read_ahead(3, 2).await < Duration::from_secs(4));
 +}
 +
 +#[tokio::test]

@@ -1,4 +1,4 @@
-From 424e33906ca1a57cce692415e9a6168df04f38a4 Mon Sep 17 00:00:00 2001
+From 9c4fe60ba59dc31b0304e417797b6af383d84728 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:51:45 +1100
 Subject: [PATCH 05/14] An endpoint can prefer or require IPv4 or IPv6

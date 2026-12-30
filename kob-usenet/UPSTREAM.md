@@ -39,7 +39,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 |---|---|---|
 | 1 | While someone watches, up to four idle connections get a STAT every 250 ms, and downloads leave them free | A provider restarts TCP slow start on an idle connection, so a seek took 0.84 s instead of 0.42 |
 | 2 | One spare connection stays warm beside a download that fills the pool | Pressing play during a download took 2.3 s |
-| 3 | `SegmentReader::with_exact(Rank)`: reads that fail instead of filling a gap, at playback priority, or after it for a copy made ahead | Upstream's strict reads are background work, and its playback fills gaps with zeros |
+| 3 | `SegmentReader::with_exact(Rank)`: reads that fail instead of filling a gap, at playback priority, or after it for a copy made ahead. An article waited on for 2.5 s goes before read-ahead, and is raced if silent | Upstream's strict reads are background work, and its playback fills gaps with zeros. A copy made ahead queued behind all read-ahead again for each provider that lacked an article, and nothing raced a silent one while read-ahead kept every connection busy: streams broke off after 7 s |
 | 4 | `Client::with_strict_levels`: a level is asked only for articles every provider above it lacks | A primary that is down or slow would spend a paid backup account |
 | 5 | `Endpoint::with_family` | The IPv4/IPv6 preference of a server |
 | 6 | `Rules::workload` and `concurrency`, `Output::crc32`, `Inspection::blocked` and `only_blocked` | A viewer waits on a stream import; the downloader checks members and refuses executable-only releases early |

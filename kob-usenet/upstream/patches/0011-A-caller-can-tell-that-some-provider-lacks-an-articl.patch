@@ -1,4 +1,4 @@
-From a76e6ecce2f72e769e4c64111a122dad7252a999 Mon Sep 17 00:00:00 2001
+From 803d19f038dd747406ac83d9cd2ffcc61cadaa8b Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sat, 26 Dec 2026 02:29:22 +1100
 Subject: [PATCH 11/14] A caller can tell that some provider lacks an article

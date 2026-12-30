@@ -1,4 +1,4 @@
-From 29bdfa2f40f9d54757c3c08ada41505110a5efd6 Mon Sep 17 00:00:00 2001
+From 5539048f5a02c92d49f9111e59535331141d1860 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:51:32 +1100
 Subject: [PATCH 04/14] Strict levels: a backup is asked only for articles the

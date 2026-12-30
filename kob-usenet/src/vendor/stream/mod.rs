@@ -77,6 +77,9 @@ const MIN_TRANSFER_STALL: Duration = Duration::from_secs(1);
 const HEAD_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Fetch times kept for the median.
 const LATENCY_SAMPLES: usize = 32;
+/// Past this an exact read's head goes before read-ahead, and is raced when it is silent on
+/// the wire. Callers of exact reads give up on a stream that is quiet for a few seconds.
+const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
 /// How often a late head checks again for a later arrival or spare capacity.
 const HEDGE_RECHECK: Duration = Duration::from_millis(50);
 /// Traced reads sample their read-ahead this often, while being read.
@@ -685,6 +688,8 @@ pub struct SegmentReader {
     early: Early,
     recheck: Option<Pin<Box<Sleep>>>,
     recheck_at: Option<Instant>,
+    /// The segment the reader last waited for as its head, and since when.
+    head_since: Option<(usize, Instant)>,
     /// Earliest time another hedge may start after one failed on this head.
     hedge_after: Option<Instant>,
     trace: Option<Arc<Trace>>,
@@ -747,6 +752,7 @@ impl SegmentReader {
             recheck: None,
             recheck_at: None,
             hedge_after: None,
+            head_since: None,
             trace: None,
             watch: None,
             report: None,
@@ -1561,7 +1567,15 @@ impl SegmentReader {
         }
         let racing = self.early_target() == Some(self.head);
         let now = Instant::now();
-        let blocks = self.blocks();
+        let exact = self.rank.is_some();
+        let since = match self.head_since {
+            Some((index, since)) if index == self.head => since,
+            _ => now,
+        };
+        self.head_since = Some((self.head, since));
+        // An article one provider lacks queues for the next one behind all read-ahead.
+        let blocks =
+            self.blocks() || (exact && now.saturating_duration_since(since) >= HEAD_PATIENCE);
         let head = self
             .pending
             .front_mut()
@@ -1717,6 +1731,11 @@ impl SegmentReader {
             Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
             _ => delay,
         };
+        let threshold = if exact {
+            threshold.min(HEAD_PATIENCE)
+        } else {
+            threshold
+        };
         let is_due = !ineligible && !cooling && stalled_for >= threshold;
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
@@ -1739,7 +1758,10 @@ impl SegmentReader {
             provider: view.and_then(|v| v.provider),
             connection: view.and_then(|v| v.connection),
         };
+        // Read-ahead can keep every connection busy, so there may never be spare capacity.
+        let overdue = exact && is_due && stalled_for >= HEAD_PATIENCE;
         if slow_outlier
+            || overdue
             || (is_due
                 && (later
                     || (can_use_spare

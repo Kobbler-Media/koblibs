@@ -1,4 +1,4 @@
-From 4c9044221b53c82e5fb6db3be8cc5629a50bcb7c Mon Sep 17 00:00:00 2001
+From 3f49445ec99dd7b02661cbc5c1551fdc19186757 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 13:27:35 +1100
 Subject: [PATCH 08/14] Far read-ahead leaves the warm connections free for the
@@ -115,7 +115,7 @@ index 52f306d2..766dd939 100644
          self.kept.load(Ordering::Relaxed) > self.wanted()
      }
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index dc16d611..c31396ff 100644
+index ac6fa6bf..28519328 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
 @@ -59,6 +59,9 @@ const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -128,7 +128,7 @@ index dc16d611..c31396ff 100644
  /// Reads shorter than this (to end of file) do not prewarm connections.
  const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
  /// A head fetch slower than this multiple of the reader's median fetch time, and at
-@@ -1209,7 +1212,11 @@ impl SegmentReader {
+@@ -1215,7 +1218,11 @@ impl SegmentReader {
                      Some(blocker),
                  )
              } else {
@@ -141,7 +141,7 @@ index dc16d611..c31396ff 100644
                  (
                      Mode::Stream {
                          demand: demand.clone(),
-@@ -1491,7 +1498,7 @@ impl SegmentReader {
+@@ -1497,7 +1504,7 @@ impl SegmentReader {
              expect: ExpectPolicy::Head(Arc::clone(&expect)),
              ..hole
          };
@@ -151,7 +151,7 @@ index dc16d611..c31396ff 100644
          let task = infinidysk_nntp::spawn_named("playback-fetch", {
              let demand = demand.clone();
 diff --git a/crates/stream/tests/exact.rs b/crates/stream/tests/exact.rs
-index 22f114d2..d286f376 100644
+index 5f6d2727..2c186607 100644
 --- a/crates/stream/tests/exact.rs
 +++ b/crates/stream/tests/exact.rs
 @@ -2,6 +2,7 @@
@@ -173,7 +173,7 @@ index 22f114d2..d286f376 100644
  
  const SIZE: usize = 64 * 1024;
  /// Far above every limit under test, so waiting it out shows as a failure.
-@@ -169,3 +170,51 @@ async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
+@@ -235,3 +236,51 @@ async fn an_exact_read_ends_in_an_error_when_a_streamed_copy_proves_corrupt() {
      assert!(reader.read_to_end(&mut rest).await.is_err());
      assert!(rest.len() < SIZE);
  }
