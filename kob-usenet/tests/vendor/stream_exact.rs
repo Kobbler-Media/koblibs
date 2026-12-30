@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use kob_usenet::vendor::nntp::{
     Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode, Workload,
 };
-use kob_usenet::vendor::stream::{Layout, Rank, Segment, SegmentReader};
+use kob_usenet::vendor::stream::{Budget, Layout, Rank, Segment, SegmentReader};
 use kob_usenet::vendor::testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -17,7 +17,7 @@ const SIZE: usize = 64 * 1024;
 /// Far above every limit under test, so waiting it out shows as a failure.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
+fn provider(server: &LoopbackServer, connections: usize) -> Provider {
     let endpoint = Endpoint::new(
         "127.0.0.1",
         server.addr().port(),
@@ -32,13 +32,17 @@ fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
         idle_timeout: Duration::from_secs(30),
         min_connections: 0,
     };
-    Arc::new(Client::new([Provider {
+    Provider {
         pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
-        key: "main".into(),
+        key: server.addr().to_string(),
         name: String::new(),
         priority: 0,
         backbone: None,
-    }]))
+    }
+}
+
+fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
+    Arc::new(Client::new([provider(server, connections)]))
 }
 
 fn reader(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
@@ -194,6 +198,70 @@ async fn a_copy_ahead_does_not_starve_behind_read_ahead() {
 #[tokio::test]
 async fn a_silent_article_is_raced_though_read_ahead_leaves_no_connection_idle() {
     assert!(beside_a_long_read_ahead(3, 2).await < Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn a_race_that_is_silent_too_moves_on_to_another_provider() {
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let mut servers = Vec::new();
+    for silent in [true, true, false] {
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        if silent {
+            server.stall_article(&corpus.articles[0].message_id, usize::MAX, TIMEOUT);
+        }
+        servers.push(server);
+    }
+    let client = Client::new(servers.iter().map(|server| provider(server, 4))).with_pace();
+    let started = Instant::now();
+    let mut read = Vec::new();
+    reader(&Arc::new(client), &corpus, Rank::Playback)
+        .read_to_end(&mut read)
+        .await
+        .unwrap();
+    assert_eq!(read, corpus.data);
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn a_slow_provider_does_not_put_off_the_race_for_a_silent_article() {
+    const DELAY: Duration = Duration::from_secs(2);
+    let corpus = Corpus::generate(1025, 9, SIZE);
+    let impairment = Impairment {
+        response_delay: DELAY,
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    server.stall_article(&corpus.articles[7].message_id, 1, TIMEOUT);
+    let mut reader = reader(&client(&server, 16), &corpus, Rank::Playback);
+    let mut before = vec![0; 7 * SIZE];
+    reader.read_exact(&mut before).await.unwrap();
+    let started = Instant::now();
+    reader.read_exact(&mut vec![0; SIZE]).await.unwrap();
+    assert!(started.elapsed() < DELAY * 13 / 8);
+}
+
+#[tokio::test]
+async fn an_early_race_does_not_hold_up_the_next_one() {
+    let corpus = Corpus::generate(1025, 10, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    server.stall_article(&corpus.articles[6].message_id, 2, TIMEOUT);
+    let client = client(&server, 8);
+    let mut reader = reader(&client, &corpus, Rank::Playback).with_budget(Budget::new(64 * SIZE));
+    let mut head = vec![0; 5 * SIZE + 1];
+    reader.read_exact(&mut head).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    reader.read_exact(&mut head[..1]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.stalled(&corpus.articles[6].message_id), 2);
+    let started = Instant::now();
+    reader.read_to_end(&mut Vec::new()).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]

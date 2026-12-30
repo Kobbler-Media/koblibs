@@ -1,7 +1,7 @@
 From e3fb69377a48a5252693e58f090b45c5e9e1ba81 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 20:36:21 +1100
-Subject: [PATCH 09/14] Providers on a level share its work by response time,
+Subject: [PATCH 09/15] Providers on a level share its work by response time,
  and a stuck article is asked of a quick peer
 
 ---

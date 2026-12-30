@@ -80,6 +80,8 @@ const LATENCY_SAMPLES: usize = 32;
 /// Past this an exact read's head goes before read-ahead, and is raced when it is silent on
 /// the wire. Callers of exact reads give up on a stream that is quiet for a few seconds.
 const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
+/// How long a hedge may be silent before another provider is asked instead.
+const HEDGE_PATIENCE: Duration = Duration::from_millis(1500);
 /// How often a late head checks again for a later arrival or spare capacity.
 const HEDGE_RECHECK: Duration = Duration::from_millis(50);
 /// Traced reads sample their read-ahead this often, while being read.
@@ -688,6 +690,10 @@ pub struct SegmentReader {
     early: Early,
     recheck: Option<Pin<Box<Sleep>>>,
     recheck_at: Option<Instant>,
+    /// What the running hedge waits on.
+    hedge_wait: Option<Arc<Wait>>,
+    /// The provider of a hedge given up on for this head; there is one such retry per head.
+    hedge_silent: Option<u16>,
     /// The segment the reader last waited for as its head, and since when.
     head_since: Option<(usize, Instant)>,
     /// Earliest time another hedge may start after one failed on this head.
@@ -752,6 +758,8 @@ impl SegmentReader {
             recheck: None,
             recheck_at: None,
             hedge_after: None,
+            hedge_wait: None,
+            hedge_silent: None,
             head_since: None,
             trace: None,
             watch: None,
@@ -1570,7 +1578,10 @@ impl SegmentReader {
         let exact = self.rank.is_some();
         let since = match self.head_since {
             Some((index, since)) if index == self.head => since,
-            _ => now,
+            _ => {
+                self.hedge_silent = None;
+                now
+            }
         };
         self.head_since = Some((self.head, since));
         // An article one provider lacks queues for the next one behind all read-ahead.
@@ -1609,7 +1620,7 @@ impl SegmentReader {
         // Poll an active hedge first so a winning hedge is never aborted by a concurrent
         // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
-            match Pin::new(hedge).poll(cx) {
+            match Pin::new(&mut *hedge).poll(cx) {
                 Poll::Ready(Ok(Ok((data, filled, _)))) => {
                     self.hedge = None;
                     self.recheck_at = None;
@@ -1626,6 +1637,27 @@ impl SegmentReader {
                 Poll::Ready(_) => {
                     self.hedge = None;
                     self.hedge_after = Some(now + self.hedge_delay());
+                }
+                Poll::Pending
+                    if exact
+                        && head.failed.is_none()
+                        && self.hedge_silent.is_none()
+                        && let Some(view) = self.hedge_wait.as_ref().map(|wait| wait.view())
+                        && matches!(view.stage, Stage::Reply | Stage::Transfer)
+                        && view.quiet
+                            >= self.cached_hedge_delay.clamp(HEDGE_PATIENCE, HEAD_PATIENCE)
+                        && self.client.has_untried(
+                            &self.layout.segments[self.head].message_id,
+                            HedgeHint {
+                                provider: head.wait.as_ref().and_then(|wait| wait.view().provider),
+                                connection: None,
+                                silent: view.provider,
+                            },
+                        ) =>
+                {
+                    self.hedge_silent = view.provider;
+                    hedge.abort();
+                    self.hedge = None;
                 }
                 Poll::Pending => {}
             }
@@ -1698,7 +1730,12 @@ impl SegmentReader {
                 }
             }
         }
+        // An early race asks the provider that is silent already.
+        let racing = racing && !(exact && self.early_age() >= MIN_HEDGE_DELAY);
         if self.analysis() || self.hedge.is_some() || racing {
+            if exact {
+                self.recheck_head(now + HEDGE_RECHECK, cx);
+            }
             return Poll::Pending;
         }
         // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
@@ -1708,7 +1745,12 @@ impl SegmentReader {
                 Stage::Budget | Stage::Permit | Stage::Disk | Stage::Shared | Stage::Done
             )
         });
-        let delay = self.hedge_delay();
+        // A slow spell raises the median past what the reader can wait for.
+        let delay = if exact {
+            self.hedge_delay().min(HEAD_PATIENCE)
+        } else {
+            self.hedge_delay()
+        };
         let total_elapsed = now.saturating_duration_since(started);
         let raw_stalled_for = if ineligible {
             Duration::ZERO
@@ -1731,11 +1773,6 @@ impl SegmentReader {
             Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
             _ => delay,
         };
-        let threshold = if exact {
-            threshold.min(HEAD_PATIENCE)
-        } else {
-            threshold
-        };
         let is_due = !ineligible && !cooling && stalled_for >= threshold;
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
@@ -1757,6 +1794,7 @@ impl SegmentReader {
         let hint = HedgeHint {
             provider: view.and_then(|v| v.provider),
             connection: view.and_then(|v| v.connection),
+            silent: self.hedge_silent,
         };
         // Read-ahead can keep every connection busy, so there may never be spare capacity.
         let overdue = exact && is_due && stalled_for >= HEAD_PATIENCE;
@@ -1795,7 +1833,9 @@ impl SegmentReader {
             self.note(Event::Hedge {
                 segment: segment_id(index),
             });
-            let probe = self.probe(index, None, true);
+            let wait = Arc::new(Wait::default());
+            self.hedge_wait = Some(Arc::clone(&wait));
+            let probe = self.probe(index, Some(wait), true);
             self.hedge = Some(crate::vendor::nntp::spawn_named(
                 "hedge-fetch",
                 async move {
@@ -1835,6 +1875,11 @@ impl SegmentReader {
             };
             now + wait_for
         };
+        self.recheck_head(at, cx);
+        Poll::Pending
+    }
+
+    fn recheck_head(&mut self, at: Instant, cx: &mut Context<'_>) {
         let recheck = self
             .recheck
             .get_or_insert_with(|| Box::pin(sleep_until(at)));
@@ -1849,7 +1894,6 @@ impl SegmentReader {
             self.recheck_at = None;
             cx.waker().wake_by_ref();
         }
-        Poll::Pending
     }
 }
 

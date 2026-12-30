@@ -37,6 +37,7 @@ pub(super) struct Early {
 
 struct Race {
     target: usize,
+    started: Instant,
     // Each fetch owns a distinct Wait, even after seeking back to the same index.
     generation: Arc<Wait>,
     expect: Option<Expect>,
@@ -384,6 +385,7 @@ impl SegmentReader {
         let deadline = Instant::now() + candidate.threshold;
         self.early.active = Some(Race {
             target,
+            started: Instant::now(),
             generation: Arc::clone(wait),
             expect,
             task: crate::vendor::nntp::spawn_named("read-ahead-hedge", async move {
@@ -405,6 +407,11 @@ impl SegmentReader {
 
     pub(super) fn early_target(&self) -> Option<usize> {
         self.early.active.as_ref().map(|r| r.target)
+    }
+
+    pub(super) fn early_age(&self) -> Duration {
+        let race = self.early.active.as_ref();
+        race.map_or(Duration::ZERO, |race| race.started.elapsed())
     }
 
     pub(super) fn cancel_early(&mut self) {
@@ -561,6 +568,7 @@ mod tests {
             primary.waited = already_waited;
             let (release, held) = tokio::sync::oneshot::channel();
             reader.early.active = Some(Race {
+                started: Instant::now(),
                 target: 0,
                 generation: primary.wait.clone().unwrap(),
                 expect: None,

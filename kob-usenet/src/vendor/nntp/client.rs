@@ -74,13 +74,15 @@ pub struct Provider {
 pub struct HedgeHint {
     pub provider: Option<u16>,
     pub connection: Option<u32>,
+    /// Another provider that was silent about the article.
+    pub silent: Option<u16>,
 }
 
 impl From<Option<u32>> for HedgeHint {
     fn from(connection: Option<u32>) -> Self {
         Self {
-            provider: None,
             connection,
+            ..Self::default()
         }
     }
 }
@@ -238,7 +240,7 @@ struct PreferenceQuery<'a> {
     is_hedge: bool,
     ramping: bool,
     limits: &'a Limits,
-    shunned: Option<u16>,
+    shunned: [Option<u16>; 2],
 }
 
 impl Entry {
@@ -324,7 +326,7 @@ impl Entry {
         Preference {
             priority,
             circuit,
-            sluggish: shunned == Some(self.id) || (!due && self.is_sluggish(limits)),
+            sluggish: shunned.contains(&Some(self.id)) || (!due && self.is_sluggish(limits)),
             hedge,
             demoted,
             // Ordinary requests put a due breaker, login or stall probe first so a serving
@@ -899,6 +901,21 @@ impl Client {
         !message_id.is_empty() && self.hedge_capacity(Some(message_id), size, hint)
     }
 
+    /// Whether a provider beside those in `hint`, on the level of the first, may have the article.
+    #[must_use]
+    pub fn has_untried(&self, message_id: &str, hint: HedgeHint) -> bool {
+        let providers = self.snapshot();
+        let Some(head) = hint.resolve(&providers) else {
+            return false;
+        };
+        providers.iter().any(|entry| {
+            ![hint.provider, hint.silent].contains(&Some(entry.id))
+                && entry.provider.priority == head.provider.priority
+                && entry.eligible()
+                && !self.missing.peek(entry.group(), message_id)
+        })
+    }
+
     fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
         let providers = self.snapshot();
         let head = hint.resolve(&providers);
@@ -921,7 +938,7 @@ impl Client {
                     is_hedge: true,
                     ramping: false,
                     limits: &limits,
-                    shunned: None,
+                    shunned: [None; 2],
                 })
             })
             .min()
@@ -1416,6 +1433,7 @@ impl Client {
             hedge: Some(HedgeHint {
                 provider: Some(provider),
                 connection: Some(connection),
+                silent: None,
             }),
             // A drained duplicate never passes the reader's exact-size check.
             sink: None,
@@ -1756,9 +1774,11 @@ impl Client {
             ramping,
             limits: &limits,
             // It is slow with this very article, so another connection to it seldom helps.
-            shunned: base
-                .shunned
-                .or_else(|| hint.provider.filter(|_| self.by_pace)),
+            shunned: if self.by_pace {
+                [base.shunned.or(hint.provider), hint.silent]
+            } else {
+                [None; 2]
+            },
         };
         let mut order: Vec<_> = providers.iter().collect();
         order.sort_by_cached_key(|entry| entry.preference(&query));
@@ -2254,6 +2274,7 @@ mod tests {
         let hint = HedgeHint {
             provider: observed,
             connection: None,
+            silent: None,
         };
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -2333,6 +2354,7 @@ mod tests {
         let hint = HedgeHint {
             provider: Some(0),
             connection: None,
+            silent: None,
         };
         let held = tokio::time::timeout(
             Duration::from_secs(1),
@@ -2386,6 +2408,7 @@ mod tests {
         let hint = HedgeHint {
             provider: Some(0),
             connection: None,
+            silent: None,
         };
         assert!(client.can_hedge_for(id, 1024, hint));
         let body = hedge_from(&client, id, hint.provider).await;
@@ -4263,6 +4286,7 @@ mod tests {
         let hint = HedgeHint {
             provider: Some(p1_id),
             connection: Some(p1_conn),
+            silent: None,
         };
         assert!(
             client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint),

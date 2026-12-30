@@ -51,6 +51,7 @@ One change each, in the order they apply. All are ours and candidates to offer u
 | 12 | A fetch looks in memory once more before asking a provider | An article that landed between a reader's look in memory and its look for a fetch to join was fetched again |
 | 13 | testkit: the server lets a login go before it answers QUIT | It counted a login the client had already replaced, one over the account's limit |
 | 14 | A STAT goes to the connection with the fewest requests, not the one with the fewest bytes to come | A STAT brings no bytes, so a connection stuck on a slow one looked free and drew the next checks |
+| 15 | An exact read whose race is silent as well asks one more provider; an early race on the same provider does not hold that up, and a slow spell raises the wait to 2.5 s at most | The race went to one provider and then waited: with two slow ones the stream broke off after 7 s |
 
 `Segments::total` is not in upstream's blob format; `src/store.rs` keeps it beside the blob.
 

@@ -1,7 +1,7 @@
 From 87f19b8685ee7282e36798c7f9907f004b9a4684 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:14:29 +1100
-Subject: [PATCH 02/14] One spare connection stays warm beside a download that
+Subject: [PATCH 02/15] One spare connection stays warm beside a download that
  fills the pool
 
 ---

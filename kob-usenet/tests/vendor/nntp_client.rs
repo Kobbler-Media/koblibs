@@ -1880,6 +1880,7 @@ async fn used_up_quota_falls_back_and_is_never_forced() {
     let hint = HedgeHint {
         provider: Some(0),
         connection: None,
+        silent: None,
     };
     assert!(!client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint));
     assert!(matches!(

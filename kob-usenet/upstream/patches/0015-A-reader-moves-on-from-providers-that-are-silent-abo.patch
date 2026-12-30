@@ -1,0 +1,482 @@
+From eec76b2479d1fc54bbf66016b0d2e14c6e61d931 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Wed, 30 Dec 2026 17:30:08 +1100
+Subject: [PATCH 15/15] A reader moves on from providers that are silent about
+ an article
+
+One other provider is asked once the race is silent too, an early race on the same provider does not hold that up, and a slow spell does not raise the wait past what a stream lasts.
+---
+ crates/nntp/src/client.rs    | 38 ++++++++++++++----
+ crates/nntp/src/pool.rs      |  1 +
+ crates/nntp/tests/client.rs  |  1 +
+ crates/stream/src/early.rs   |  8 ++++
+ crates/stream/src/lib.rs     | 64 ++++++++++++++++++++++++-----
+ crates/stream/tests/exact.rs | 78 +++++++++++++++++++++++++++++++++---
+ 6 files changed, 168 insertions(+), 22 deletions(-)
+
+diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
+index d9b48084..70b6f741 100644
+--- a/crates/nntp/src/client.rs
++++ b/crates/nntp/src/client.rs
+@@ -74,13 +74,15 @@ pub struct Provider {
+ pub struct HedgeHint {
+     pub provider: Option<u16>,
+     pub connection: Option<u32>,
++    /// Another provider that was silent about the article.
++    pub silent: Option<u16>,
+ }
+ 
+ impl From<Option<u32>> for HedgeHint {
+     fn from(connection: Option<u32>) -> Self {
+         Self {
+-            provider: None,
+             connection,
++            ..Self::default()
+         }
+     }
+ }
+@@ -238,7 +240,7 @@ struct PreferenceQuery<'a> {
+     is_hedge: bool,
+     ramping: bool,
+     limits: &'a Limits,
+-    shunned: Option<u16>,
++    shunned: [Option<u16>; 2],
+ }
+ 
+ impl Entry {
+@@ -324,7 +326,7 @@ impl Entry {
+         Preference {
+             priority,
+             circuit,
+-            sluggish: shunned == Some(self.id) || (!due && self.is_sluggish(limits)),
++            sluggish: shunned.contains(&Some(self.id)) || (!due && self.is_sluggish(limits)),
+             hedge,
+             demoted,
+             // Ordinary requests put a due breaker, login or stall probe first so a serving
+@@ -899,6 +901,21 @@ impl Client {
+         !message_id.is_empty() && self.hedge_capacity(Some(message_id), size, hint)
+     }
+ 
++    /// Whether a provider beside those in `hint`, on the level of the first, may have the article.
++    #[must_use]
++    pub fn has_untried(&self, message_id: &str, hint: HedgeHint) -> bool {
++        let providers = self.snapshot();
++        let Some(head) = hint.resolve(&providers) else {
++            return false;
++        };
++        providers.iter().any(|entry| {
++            ![hint.provider, hint.silent].contains(&Some(entry.id))
++                && entry.provider.priority == head.provider.priority
++                && entry.eligible()
++                && !self.missing.peek(entry.group(), message_id)
++        })
++    }
++
+     fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
+         let providers = self.snapshot();
+         let head = hint.resolve(&providers);
+@@ -921,7 +938,7 @@ impl Client {
+                     is_hedge: true,
+                     ramping: false,
+                     limits: &limits,
+-                    shunned: None,
++                    shunned: [None; 2],
+                 })
+             })
+             .min()
+@@ -1416,6 +1433,7 @@ impl Client {
+             hedge: Some(HedgeHint {
+                 provider: Some(provider),
+                 connection: Some(connection),
++                silent: None,
+             }),
+             // A drained duplicate never passes the reader's exact-size check.
+             sink: None,
+@@ -1756,9 +1774,11 @@ impl Client {
+             ramping,
+             limits: &limits,
+             // It is slow with this very article, so another connection to it seldom helps.
+-            shunned: base
+-                .shunned
+-                .or_else(|| hint.provider.filter(|_| self.by_pace)),
++            shunned: if self.by_pace {
++                [base.shunned.or(hint.provider), hint.silent]
++            } else {
++                [None; 2]
++            },
+         };
+         let mut order: Vec<_> = providers.iter().collect();
+         order.sort_by_cached_key(|entry| entry.preference(&query));
+@@ -2253,6 +2273,7 @@ mod tests {
+         let hint = HedgeHint {
+             provider: observed,
+             connection: None,
++            silent: None,
+         };
+         tokio::time::timeout(
+             Duration::from_secs(2),
+@@ -2332,6 +2353,7 @@ mod tests {
+         let hint = HedgeHint {
+             provider: Some(0),
+             connection: None,
++            silent: None,
+         };
+         let held = tokio::time::timeout(
+             Duration::from_secs(1),
+@@ -2385,6 +2407,7 @@ mod tests {
+         let hint = HedgeHint {
+             provider: Some(0),
+             connection: None,
++            silent: None,
+         };
+         assert!(client.can_hedge_for(id, 1024, hint));
+         let body = hedge_from(&client, id, hint.provider).await;
+@@ -4260,6 +4283,7 @@ mod tests {
+         let hint = HedgeHint {
+             provider: Some(p1_id),
+             connection: Some(p1_conn),
++            silent: None,
+         };
+         assert!(
+             client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint),
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index 7cbfdca2..0aa906b9 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -5779,6 +5779,7 @@ mod tests {
+                 .iter()
+                 .find(|w| w.load.load(Ordering::Relaxed) != 0)
+                 .map(|w| w.link.id),
++            silent: None,
+         });
+         let attempt = |reserve| pool.try_early_body(&id, tag.clone(), Duration::ZERO, reserve);
+         // Local admission succeeds, but shared admission would leave no headroom.
+diff --git a/crates/nntp/tests/client.rs b/crates/nntp/tests/client.rs
+index 2627ccfc..4ab84e91 100644
+--- a/crates/nntp/tests/client.rs
++++ b/crates/nntp/tests/client.rs
+@@ -1869,6 +1869,7 @@ async fn used_up_quota_falls_back_and_is_never_forced() {
+     let hint = HedgeHint {
+         provider: Some(0),
+         connection: None,
++        silent: None,
+     };
+     assert!(!client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint));
+     assert!(matches!(
+diff --git a/crates/stream/src/early.rs b/crates/stream/src/early.rs
+index 7b2bca80..c1605bbf 100644
+--- a/crates/stream/src/early.rs
++++ b/crates/stream/src/early.rs
+@@ -37,6 +37,7 @@ pub(super) struct Early {
+ 
+ struct Race {
+     target: usize,
++    started: Instant,
+     // Each fetch owns a distinct Wait, even after seeking back to the same index.
+     generation: Arc<Wait>,
+     expect: Option<Expect>,
+@@ -384,6 +385,7 @@ impl SegmentReader {
+         let deadline = Instant::now() + candidate.threshold;
+         self.early.active = Some(Race {
+             target,
++            started: Instant::now(),
+             generation: Arc::clone(wait),
+             expect,
+             task: infinidysk_nntp::spawn_named("read-ahead-hedge", async move {
+@@ -407,6 +409,11 @@ impl SegmentReader {
+         self.early.active.as_ref().map(|r| r.target)
+     }
+ 
++    pub(super) fn early_age(&self) -> Duration {
++        let race = self.early.active.as_ref();
++        race.map_or(Duration::ZERO, |race| race.started.elapsed())
++    }
++
+     pub(super) fn cancel_early(&mut self) {
+         if let Some(race) = self.early.active.take() {
+             self.record_rescue(race.target, Rescue::Cancelled);
+@@ -561,6 +568,7 @@ mod tests {
+             primary.waited = already_waited;
+             let (release, held) = tokio::sync::oneshot::channel();
+             reader.early.active = Some(Race {
++                started: Instant::now(),
+                 target: 0,
+                 generation: primary.wait.clone().unwrap(),
+                 expect: None,
+diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
+index 28519328..31dc59f8 100644
+--- a/crates/stream/src/lib.rs
++++ b/crates/stream/src/lib.rs
+@@ -80,6 +80,8 @@ const LATENCY_SAMPLES: usize = 32;
+ /// Past this an exact read's head goes before read-ahead, and is raced when it is silent on
+ /// the wire. Callers of exact reads give up on a stream that is quiet for a few seconds.
+ const HEAD_PATIENCE: Duration = Duration::from_millis(2500);
++/// How long a hedge may be silent before another provider is asked instead.
++const HEDGE_PATIENCE: Duration = Duration::from_millis(1500);
+ /// How often a late head checks again for a later arrival or spare capacity.
+ const HEDGE_RECHECK: Duration = Duration::from_millis(50);
+ /// Traced reads sample their read-ahead this often, while being read.
+@@ -688,6 +690,10 @@ pub struct SegmentReader {
+     early: Early,
+     recheck: Option<Pin<Box<Sleep>>>,
+     recheck_at: Option<Instant>,
++    /// What the running hedge waits on.
++    hedge_wait: Option<Arc<Wait>>,
++    /// The provider of a hedge given up on for this head; there is one such retry per head.
++    hedge_silent: Option<u16>,
+     /// The segment the reader last waited for as its head, and since when.
+     head_since: Option<(usize, Instant)>,
+     /// Earliest time another hedge may start after one failed on this head.
+@@ -752,6 +758,8 @@ impl SegmentReader {
+             recheck: None,
+             recheck_at: None,
+             hedge_after: None,
++            hedge_wait: None,
++            hedge_silent: None,
+             head_since: None,
+             trace: None,
+             watch: None,
+@@ -1570,7 +1578,10 @@ impl SegmentReader {
+         let exact = self.rank.is_some();
+         let since = match self.head_since {
+             Some((index, since)) if index == self.head => since,
+-            _ => now,
++            _ => {
++                self.hedge_silent = None;
++                now
++            }
+         };
+         self.head_since = Some((self.head, since));
+         // An article one provider lacks queues for the next one behind all read-ahead.
+@@ -1609,7 +1620,7 @@ impl SegmentReader {
+         // Poll an active hedge first so a winning hedge is never aborted by a concurrent
+         // failure on the stalled head fetch.
+         if let Some(hedge) = &mut self.hedge {
+-            match Pin::new(hedge).poll(cx) {
++            match Pin::new(&mut *hedge).poll(cx) {
+                 Poll::Ready(Ok(Ok((data, filled, _)))) => {
+                     self.hedge = None;
+                     self.recheck_at = None;
+@@ -1627,6 +1638,27 @@ impl SegmentReader {
+                     self.hedge = None;
+                     self.hedge_after = Some(now + self.hedge_delay());
+                 }
++                Poll::Pending
++                    if exact
++                        && head.failed.is_none()
++                        && self.hedge_silent.is_none()
++                        && let Some(view) = self.hedge_wait.as_ref().map(|wait| wait.view())
++                        && matches!(view.stage, Stage::Reply | Stage::Transfer)
++                        && view.quiet
++                            >= self.cached_hedge_delay.clamp(HEDGE_PATIENCE, HEAD_PATIENCE)
++                        && self.client.has_untried(
++                            &self.layout.segments[self.head].message_id,
++                            HedgeHint {
++                                provider: head.wait.as_ref().and_then(|wait| wait.view().provider),
++                                connection: None,
++                                silent: view.provider,
++                            },
++                        ) =>
++                {
++                    self.hedge_silent = view.provider;
++                    hedge.abort();
++                    self.hedge = None;
++                }
+                 Poll::Pending => {}
+             }
+         }
+@@ -1698,7 +1730,12 @@ impl SegmentReader {
+                 }
+             }
+         }
++        // An early race asks the provider that is silent already.
++        let racing = racing && !(exact && self.early_age() >= MIN_HEDGE_DELAY);
+         if self.analysis() || self.hedge.is_some() || racing {
++            if exact {
++                self.recheck_head(now + HEDGE_RECHECK, cx);
++            }
+             return Poll::Pending;
+         }
+         // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
+@@ -1708,7 +1745,12 @@ impl SegmentReader {
+                 Stage::Budget | Stage::Permit | Stage::Disk | Stage::Shared | Stage::Done
+             )
+         });
+-        let delay = self.hedge_delay();
++        // A slow spell raises the median past what the reader can wait for.
++        let delay = if exact {
++            self.hedge_delay().min(HEAD_PATIENCE)
++        } else {
++            self.hedge_delay()
++        };
+         let total_elapsed = now.saturating_duration_since(started);
+         let raw_stalled_for = if ineligible {
+             Duration::ZERO
+@@ -1731,11 +1773,6 @@ impl SegmentReader {
+             Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
+             _ => delay,
+         };
+-        let threshold = if exact {
+-            threshold.min(HEAD_PATIENCE)
+-        } else {
+-            threshold
+-        };
+         let is_due = !ineligible && !cooling && stalled_for >= threshold;
+         let can_use_spare = view
+             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
+@@ -1757,6 +1794,7 @@ impl SegmentReader {
+         let hint = HedgeHint {
+             provider: view.and_then(|v| v.provider),
+             connection: view.and_then(|v| v.connection),
++            silent: self.hedge_silent,
+         };
+         // Read-ahead can keep every connection busy, so there may never be spare capacity.
+         let overdue = exact && is_due && stalled_for >= HEAD_PATIENCE;
+@@ -1795,7 +1833,9 @@ impl SegmentReader {
+             self.note(Event::Hedge {
+                 segment: segment_id(index),
+             });
+-            let probe = self.probe(index, None, true);
++            let wait = Arc::new(Wait::default());
++            self.hedge_wait = Some(Arc::clone(&wait));
++            let probe = self.probe(index, Some(wait), true);
+             self.hedge = Some(infinidysk_nntp::spawn_named("hedge-fetch", async move {
+                 let source = Source::Hedge {
+                     cache: cache.as_ref(),
+@@ -1832,6 +1872,11 @@ impl SegmentReader {
+             };
+             now + wait_for
+         };
++        self.recheck_head(at, cx);
++        Poll::Pending
++    }
++
++    fn recheck_head(&mut self, at: Instant, cx: &mut Context<'_>) {
+         let recheck = self
+             .recheck
+             .get_or_insert_with(|| Box::pin(sleep_until(at)));
+@@ -1846,7 +1891,6 @@ impl SegmentReader {
+             self.recheck_at = None;
+             cx.waker().wake_by_ref();
+         }
+-        Poll::Pending
+     }
+ }
+ 
+diff --git a/crates/stream/tests/exact.rs b/crates/stream/tests/exact.rs
+index 2c186607..a21dde2c 100644
+--- a/crates/stream/tests/exact.rs
++++ b/crates/stream/tests/exact.rs
+@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
+ use infinidysk_nntp::{
+     Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode, Workload,
+ };
+-use infinidysk_stream::{Layout, Rank, Segment, SegmentReader};
++use infinidysk_stream::{Budget, Layout, Rank, Segment, SegmentReader};
+ use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
+ use tokio::io::{AsyncReadExt, AsyncSeekExt};
+ 
+@@ -17,7 +17,7 @@ const SIZE: usize = 64 * 1024;
+ /// Far above every limit under test, so waiting it out shows as a failure.
+ const TIMEOUT: Duration = Duration::from_secs(15);
+ 
+-fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
++fn provider(server: &LoopbackServer, connections: usize) -> Provider {
+     let endpoint = Endpoint::new(
+         "127.0.0.1",
+         server.addr().port(),
+@@ -32,13 +32,17 @@ fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
+         idle_timeout: Duration::from_secs(30),
+         min_connections: 0,
+     };
+-    Arc::new(Client::new([Provider {
++    Provider {
+         pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+-        key: "main".into(),
++        key: server.addr().to_string(),
+         name: String::new(),
+         priority: 0,
+         backbone: None,
+-    }]))
++    }
++}
++
++fn client(server: &LoopbackServer, connections: usize) -> Arc<Client> {
++    Arc::new(Client::new([provider(server, connections)]))
+ }
+ 
+ fn reader(client: &Arc<Client>, corpus: &Corpus, rank: Rank) -> SegmentReader {
+@@ -196,6 +200,70 @@ async fn a_silent_article_is_raced_though_read_ahead_leaves_no_connection_idle()
+     assert!(beside_a_long_read_ahead(3, 2).await < Duration::from_secs(4));
+ }
+ 
++#[tokio::test]
++async fn a_race_that_is_silent_too_moves_on_to_another_provider() {
++    let corpus = Corpus::generate(1025, 1, SIZE);
++    let mut servers = Vec::new();
++    for silent in [true, true, false] {
++        let server = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        if silent {
++            server.stall_article(&corpus.articles[0].message_id, usize::MAX, TIMEOUT);
++        }
++        servers.push(server);
++    }
++    let client = Client::new(servers.iter().map(|server| provider(server, 4))).with_pace();
++    let started = Instant::now();
++    let mut read = Vec::new();
++    reader(&Arc::new(client), &corpus, Rank::Playback)
++        .read_to_end(&mut read)
++        .await
++        .unwrap();
++    assert_eq!(read, corpus.data);
++    assert!(started.elapsed() < Duration::from_secs(4));
++}
++
++#[tokio::test]
++async fn a_slow_provider_does_not_put_off_the_race_for_a_silent_article() {
++    const DELAY: Duration = Duration::from_secs(2);
++    let corpus = Corpus::generate(1025, 9, SIZE);
++    let impairment = Impairment {
++        response_delay: DELAY,
++        ..Impairment::default()
++    };
++    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
++        .await
++        .unwrap();
++    server.stall_article(&corpus.articles[7].message_id, 1, TIMEOUT);
++    let mut reader = reader(&client(&server, 16), &corpus, Rank::Playback);
++    let mut before = vec![0; 7 * SIZE];
++    reader.read_exact(&mut before).await.unwrap();
++    let started = Instant::now();
++    reader.read_exact(&mut vec![0; SIZE]).await.unwrap();
++    assert!(started.elapsed() < DELAY * 13 / 8);
++}
++
++#[tokio::test]
++async fn an_early_race_does_not_hold_up_the_next_one() {
++    let corpus = Corpus::generate(1025, 10, SIZE);
++    let server = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    server.stall_article(&corpus.articles[6].message_id, 2, TIMEOUT);
++    let client = client(&server, 8);
++    let mut reader = reader(&client, &corpus, Rank::Playback).with_budget(Budget::new(64 * SIZE));
++    let mut head = vec![0; 5 * SIZE + 1];
++    reader.read_exact(&mut head).await.unwrap();
++    tokio::time::sleep(Duration::from_millis(1600)).await;
++    reader.read_exact(&mut head[..1]).await.unwrap();
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    assert_eq!(server.stalled(&corpus.articles[6].message_id), 2);
++    let started = Instant::now();
++    reader.read_to_end(&mut Vec::new()).await.unwrap();
++    assert!(started.elapsed() < Duration::from_secs(1));
++}
++
+ #[tokio::test]
+ async fn an_exact_read_streams_an_article_unless_it_must_be_whole() {
+     let corpus = Corpus::generate(1025, 1, SIZE);
+-- 
+2.98.0
+

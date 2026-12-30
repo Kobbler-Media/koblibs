@@ -5784,6 +5784,7 @@ mod tests {
                 .iter()
                 .find(|w| w.load.load(Ordering::Relaxed) != 0)
                 .map(|w| w.link.id),
+            silent: None,
         });
         let attempt = |reserve| pool.try_early_body(&id, tag.clone(), Duration::ZERO, reserve);
         // Local admission succeeds, but shared admission would leave no headroom.
