@@ -1,4 +1,4 @@
-From 758fd80430f67b9c16715aad4b422cbcbdcaae11 Mon Sep 17 00:00:00 2001
+From 4a179fa036c013e14646b2fc8f86ce4c03bdc17c Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 13:01:46 +1100
 Subject: [PATCH 07/14] An expectation can name how many parts the post has
@@ -26,13 +26,13 @@ Subject: [PATCH 07/14] An expectation can name how many parts the post has
  crates/infinidysk/tests/packaged_repair.rs    |  1 +
  crates/infinidysk/tests/repair_mount.rs       |  1 +
  crates/mount/tests/mount.rs                   |  2 +
- crates/nntp/src/article.rs                    | 27 +++++++-
- crates/nntp/src/framing.rs                    | 41 +++++++-----
- crates/nntp/tests/part_count.rs               | 66 +++++++++++++++++++
+ crates/nntp/src/article.rs                    | 29 +++++++-
+ crates/nntp/src/framing.rs                    | 41 +++++++----
+ crates/nntp/tests/part_count.rs               | 68 +++++++++++++++++++
  crates/queue/src/import.rs                    |  4 +-
  crates/queue/src/import/articles.rs           | 13 +++-
  crates/queue/src/import/inspect.rs            |  1 +
- crates/queue/src/import/layout.rs             | 11 +++-
+ crates/queue/src/import/layout.rs             | 11 ++-
  crates/queue/src/import/tests.rs              |  2 +
  crates/queue/src/import/volume.rs             |  1 +
  crates/queue/src/repair/metadata.rs           |  1 +
@@ -45,7 +45,7 @@ Subject: [PATCH 07/14] An expectation can name how many parts the post has
  crates/vfs/tests/retire.rs                    |  2 +
  crates/vfs/tests/vfs.rs                       |  2 +
  crates/webdav/tests/webdav.rs                 |  3 +
- 41 files changed, 209 insertions(+), 21 deletions(-)
+ 41 files changed, 213 insertions(+), 21 deletions(-)
  create mode 100644 crates/nntp/tests/part_count.rs
 
 diff --git a/crates/bench/src/bin/vfs.rs b/crates/bench/src/bin/vfs.rs
@@ -459,7 +459,7 @@ index aa9a857b..e9743d16 100644
                  .articles
                  .iter()
 diff --git a/crates/nntp/src/article.rs b/crates/nntp/src/article.rs
-index 4d279713..c4dbdcf6 100644
+index 4d279713..0a22d5a4 100644
 --- a/crates/nntp/src/article.rs
 +++ b/crates/nntp/src/article.rs
 @@ -160,6 +160,19 @@ pub struct Expect {
@@ -506,7 +506,17 @@ index 4d279713..c4dbdcf6 100644
          }
      }
  
-@@ -227,17 +243,21 @@ impl Expect {
+@@ -203,7 +219,9 @@ impl Expect {
+     /// Whether a body is the one expected.
+     #[must_use]
+     pub fn admits_body(&self, body: &Body) -> bool {
++        let parts = self.total.zip(body.total);
+         self.admits(body.offset, body.data.len() as u64)
++            && parts.is_none_or(|(wanted, posted)| wanted == posted)
+     }
+ 
+     /// What each segment of a run posted from `offset` expects of its article, when a
+@@ -227,17 +245,21 @@ impl Expect {
              .map(|segment| {
                  let (start, size) = (at, segment.size);
                  at = at.saturating_add(u64::from(size));
@@ -531,7 +541,7 @@ index 4d279713..c4dbdcf6 100644
                  })
              })
              .collect()
-@@ -323,6 +343,7 @@ mod tests {
+@@ -323,6 +345,7 @@ mod tests {
              fallbacks: Vec::new(),
          };
          let mut run = infinidysk_core::Segments {
@@ -668,10 +678,10 @@ index a88072a3..7a3d0aa4 100644
          Self {
 diff --git a/crates/nntp/tests/part_count.rs b/crates/nntp/tests/part_count.rs
 new file mode 100644
-index 00000000..77c3af83
+index 00000000..eab68880
 --- /dev/null
 +++ b/crates/nntp/tests/part_count.rs
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 +
 +//! One id can name the first part of different posts on different providers.
@@ -736,7 +746,9 @@ index 00000000..77c3af83
 +    let (neither, _servers) = client([vec![stray.clone()], vec![stray]]).await;
 +    let body = |expect| neither.body_with(id, Workload::Queue, None, None, Some(expect));
 +    assert!(matches!(body(expect).await, Err(Error::Placement(_))));
-+    assert!(body(Expect::at(0)).await.unwrap().data == other.data[..SIZE]);
++    let kept = body(Expect::at(0)).await.unwrap();
++    assert!(kept.data == other.data[..SIZE]);
++    assert!(!expect.admits_body(&kept) && Expect::at(0).admits_body(&kept));
 +}
 diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
 index 9c60866b..b195cac1 100644

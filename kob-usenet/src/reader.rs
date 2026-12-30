@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use crate::Purpose;
 use crate::distrust::Distrust;
 use crate::release::ReleaseKey;
-use crate::stages::StreamWaits;
+use crate::stages::{self, StreamWaits};
 use crate::vendor::core::trace::Trace;
 use crate::vendor::vfs::Reader;
 
@@ -37,6 +37,12 @@ impl OutputReader {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Why a read has not been answered: what became of the requests it waits for.
+    #[must_use]
+    pub fn waiting_for(&self) -> String {
+        stages::explain(&self.trace)
     }
 
     pub fn set_end(&mut self, end: u64) {

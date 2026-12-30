@@ -1,4 +1,4 @@
-From f8e6494a3cf48b1f5d9a047d9f1456f47b7f2e43 Mon Sep 17 00:00:00 2001
+From e1caca61f8ea0f7984890ff688beb4e8c4a9e143 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 23:21:23 +1100
 Subject: [PATCH 10/14] An import can ask for later steps' articles while the

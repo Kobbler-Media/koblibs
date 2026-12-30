@@ -219,7 +219,9 @@ impl Expect {
     /// Whether a body is the one expected.
     #[must_use]
     pub fn admits_body(&self, body: &Body) -> bool {
+        let parts = self.total.zip(body.total);
         self.admits(body.offset, body.data.len() as u64)
+            && parts.is_none_or(|(wanted, posted)| wanted == posted)
     }
 
     /// What each segment of a run posted from `offset` expects of its article, when a

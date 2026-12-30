@@ -62,5 +62,7 @@ async fn a_first_part_of_a_post_with_another_part_count_fails_over() {
     let (neither, _servers) = client([vec![stray.clone()], vec![stray]]).await;
     let body = |expect| neither.body_with(id, Workload::Queue, None, None, Some(expect));
     assert!(matches!(body(expect).await, Err(Error::Placement(_))));
-    assert!(body(Expect::at(0)).await.unwrap().data == other.data[..SIZE]);
+    let kept = body(Expect::at(0)).await.unwrap();
+    assert!(kept.data == other.data[..SIZE]);
+    assert!(!expect.admits_body(&kept) && Expect::at(0).admits_body(&kept));
 }

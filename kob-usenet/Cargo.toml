@@ -7,7 +7,7 @@ description = "Usenet engine: NNTP pool with priority lanes, streaming reader, a
 license = "AGPL-3.0-only"
 
 [features]
-testkit = ["dep:rcgen"]
+testkit = ["dep:rcgen", "dep:tokio-rustls"]
 
 [dependencies]
 aes = "0.9.4"
@@ -37,7 +37,7 @@ simd-yenc = "0.2.1"
 socket2 = "0.6.7"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = "0.26.6"
+tokio-rustls = { version = "0.26.6", optional = true }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tracing = "0.1"
 uuid = { version = "1.29.3", features = ["serde", "v4", "v7"] }
