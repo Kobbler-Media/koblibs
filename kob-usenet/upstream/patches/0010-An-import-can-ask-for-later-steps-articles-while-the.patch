@@ -1,28 +1,28 @@
-From 122bd6caa5f373368bc6aa21da33ba677de31554 Mon Sep 17 00:00:00 2001
+From f8e6494a3cf48b1f5d9a047d9f1456f47b7f2e43 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 23:21:23 +1100
-Subject: [PATCH 11/12] An import can ask for later steps' articles while the
+Subject: [PATCH 10/14] An import can ask for later steps' articles while the
  first ones are on their way
 
 Rules::read_ahead asks for every file's last article beside its first, and for the headers a
 RAR volume's first one points at. Steps still place and verify each body as before. The
 existence sample leaves out articles the import holds.
 ---
- crates/queue/src/import.rs          |  65 ++++++++++++++----
+ crates/queue/src/import.rs          |  59 ++++++++++++----
  crates/queue/src/import/ahead.rs    | 103 ++++++++++++++++++++++++++++
  crates/queue/src/import/archive.rs  |   5 ++
- crates/queue/src/import/articles.rs |   3 +
+ crates/queue/src/import/articles.rs |  13 +++-
  crates/queue/src/import/check.rs    |   7 ++
  crates/queue/src/import/inspect.rs  |   3 +-
  crates/queue/src/import/tests.rs    |   9 ++-
- 7 files changed, 176 insertions(+), 19 deletions(-)
+ 7 files changed, 180 insertions(+), 19 deletions(-)
  create mode 100644 crates/queue/src/import/ahead.rs
 
 diff --git a/crates/queue/src/import.rs b/crates/queue/src/import.rs
-index 17427a85..215adc37 100644
+index b195cac1..bb959d45 100644
 --- a/crates/queue/src/import.rs
 +++ b/crates/queue/src/import.rs
-@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
+@@ -26,6 +26,7 @@ use tokio::sync::Semaphore;
  use crate::names::{self, Kind};
  use crate::nzb::{self, Nzb};
  
@@ -30,7 +30,7 @@ index 17427a85..215adc37 100644
  mod archive;
  mod articles;
  mod check;
-@@ -100,6 +101,9 @@ pub struct Rules {
+@@ -101,6 +102,9 @@ pub struct Rules {
      pub owners: HashMap<String, Vec<media::Kind>>,
      /// Requests in flight per import, across all its steps.
      pub concurrency: usize,
@@ -40,7 +40,7 @@ index 17427a85..215adc37 100644
      /// Whom the import's requests are for: a viewer waiting on it ranks above downloads.
      pub workload: Workload,
  }
-@@ -112,6 +116,7 @@ impl Default for Rules {
+@@ -113,6 +117,7 @@ impl Default for Rules {
              blocklist: Vec::new(),
              owners: HashMap::new(),
              concurrency: CONCURRENCY,
@@ -48,7 +48,7 @@ index 17427a85..215adc37 100644
              workload: Workload::Queue,
          }
      }
-@@ -362,6 +367,8 @@ fn tail_from(resume: u64, at: u64, len: usize) -> usize {
+@@ -372,6 +377,8 @@ fn tail_from(resume: u64, at: u64, len: usize) -> usize {
  
  /// What a RAR scan reads of a volume whose first article is `head`.
  struct Scan {
@@ -57,7 +57,7 @@ index 17427a85..215adc37 100644
      /// The first member continues from the volume before and runs past `head`: a later
      /// volume, of which only headers are read again.
      later: bool,
-@@ -370,11 +377,18 @@ struct Scan {
+@@ -380,11 +387,18 @@ struct Scan {
      /// Where the scan reads next past `head`, or at a header that crosses its end;
      /// `u64::MAX` when the archive ends in it.
      resume: u64,
@@ -78,7 +78,7 @@ index 17427a85..215adc37 100644
      if !matches!(
          infinidysk_archive::detect(head),
          Some(Format::Rar4 | Format::Rar5)
-@@ -386,6 +400,7 @@ fn scan(head: &[u8]) -> Option<Scan> {
+@@ -396,6 +410,7 @@ fn scan(head: &[u8]) -> Option<Scan> {
      let (mut at, mut buf, mut read) = (0, &head[..0], 0);
      // The first entry decides, not the main header: RAR 2.x never flags the first volume.
      let mut later = None;
@@ -86,7 +86,7 @@ index 17427a85..215adc37 100644
      loop {
          match scanner.next(at, buf).ok()? {
              rar::Step::Need { offset, len } => {
-@@ -393,9 +408,11 @@ fn scan(head: &[u8]) -> Option<Scan> {
+@@ -403,9 +418,11 @@ fn scan(head: &[u8]) -> Option<Scan> {
                  if end > size {
                      let later = later.unwrap_or(false);
                      return Some(Scan {
@@ -98,7 +98,7 @@ index 17427a85..215adc37 100644
                      });
                  }
                  if offset == at && buf.len() as u64 >= len {
-@@ -406,22 +423,21 @@ fn scan(head: &[u8]) -> Option<Scan> {
+@@ -416,22 +433,21 @@ fn scan(head: &[u8]) -> Option<Scan> {
                  buf = &head[usize::try_from(offset).ok()?..usize::try_from(end).ok()?];
              }
              rar::Step::Entry(e) => {
@@ -126,7 +126,7 @@ index 17427a85..215adc37 100644
                  });
              }
              rar::Step::Key(_) => return None,
-@@ -526,7 +542,8 @@ struct Job {
+@@ -536,7 +552,8 @@ struct Job {
      /// Full offset verification applies to imports only. Dry runs keep their own budget.
      verify_article_offsets: bool,
      workload: Workload,
@@ -136,7 +136,7 @@ index 17427a85..215adc37 100644
      progress: Arc<Progress>,
      /// Extra filename globs to drop.
      blocklist: Vec<String>,
-@@ -674,6 +691,11 @@ impl Articles for Job {
+@@ -684,6 +701,11 @@ impl Articles for Job {
              {
                  return Ok(data.clone());
              }
@@ -148,7 +148,7 @@ index 17427a85..215adc37 100644
              let (_slot, probe) = self.slot().await;
              self.progress.request();
              let body = async {
-@@ -753,7 +775,9 @@ fn job(
+@@ -771,7 +793,9 @@ fn job(
          repair,
          verify_article_offsets: rules.verify_article_offsets && inspection.is_none(),
          workload: rules.workload,
@@ -159,44 +159,30 @@ index 17427a85..215adc37 100644
          progress,
          blocklist: rules.blocklist.clone(),
          bodies: Mutex::default(),
-@@ -818,8 +842,9 @@ async fn plan(
-             percent,
-         );
-     job.step(Step::Headers, nzb.files.len() + rest);
--    let firsts = join_all(nzb.files.iter().map(|f| {
-+    let headers = join_all(nzb.files.iter().map(|f| {
-         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
+@@ -864,11 +888,20 @@ async fn plan(
+             .filter(|s| !job.inspected() && s.id != id)
+             .map(|s| s.id.clone());
+         let verify = job.verify_article_offsets || !disputed[i].is_empty();
 +        let ids: Vec<String> = f.segments.iter().map(|s| s.id.clone()).collect();
          let distinct: HashSet<_> = f.segments.iter().map(|s| s.id.as_str()).collect();
          let parts = u32::try_from(n).ok().filter(|_| distinct.len() == n);
-         async move {
-@@ -833,12 +858,22 @@ async fn plan(
-                 let listed = Expect::at(0).of_parts(parts);
-                 body = fetch(&job, &id, Some(listed)).await?.or(body);
-             }
-+            for index in body.iter().flat_map(ahead::later_headers) {
-+                if let Some(id) = ids.get(index) {
-+                    job.ask_ahead(id);
-+                }
-+            }
-             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
-         }
+-        async move { articles::header(&job, id, next, n, parts, verify).await }
 -    }))
--    .await
--    .into_iter()
--    .collect::<Result<Vec<_>, _>>()?;
+-    .await;
++        async move { articles::header(&job, id, next, &ids, parts, verify).await }
 +    }));
 +    // Polled after the first articles, so those are asked for first.
 +    let tails = async {
-+        for f in data.iter().filter(|f| f.segments.len() > 1) {
-+            job.ask_ahead(&f.segments[f.segments.len() - 1].id);
++        for f in data.iter().map(|&i| &nzb.files[i]) {
++            if let [_, .., last] = f.segments.as_slice() {
++                job.ask_ahead(&last.id);
++            }
 +        }
 +    };
-+    let (firsts, ()) = tokio::join!(headers, tails);
-+    let firsts = firsts.into_iter().collect::<Result<Vec<_>, _>>()?;
++    let (headers, ()) = tokio::join!(headers, tails);
+     let (firsts, misplaced): (Vec<_>, Vec<_>) = headers.into_iter().collect::<Result<_, _>>()?;
      at.headers = Some(started.elapsed());
  
-     job.step(Step::Par2, rest);
 diff --git a/crates/queue/src/import/ahead.rs b/crates/queue/src/import/ahead.rs
 new file mode 100644
 index 00000000..edd7e80c
@@ -307,7 +293,7 @@ index 00000000..edd7e80c
 +    }
 +}
 diff --git a/crates/queue/src/import/archive.rs b/crates/queue/src/import/archive.rs
-index b91ad434..757d2fcb 100644
+index c299e2fd..1fb4cb90 100644
 --- a/crates/queue/src/import/archive.rs
 +++ b/crates/queue/src/import/archive.rs
 @@ -13,6 +13,7 @@ use infinidysk_archive::{Format, rar, sevenzip};
@@ -318,7 +304,7 @@ index b91ad434..757d2fcb 100644
  use super::articles::join_all;
  use super::{
      ArchiveSet, ArchiveType, DERIVATIONS, Encrypted, Error, Job, NameSource, Origin, Output,
-@@ -372,6 +373,7 @@ async fn scan_rar(
+@@ -1105,6 +1106,7 @@ async fn scan_rar(
      let mut scanner = rar::Scanner::new();
      let mut entries = Vec::new();
      let (mut at, mut buf) = (0, Vec::new());
@@ -326,7 +312,7 @@ index b91ad434..757d2fcb 100644
      loop {
          match scanner
              .next(at, &buf)
-@@ -396,10 +398,13 @@ async fn scan_rar(
+@@ -1129,10 +1131,13 @@ async fn scan_rar(
                  // In RAR5, `volume.number` comes from the main header and no file header
                  // can follow a `split_after` entry in the same volume.
                  let stop = scanner.format() == Some(Format::Rar5) && entry.split_after;
@@ -341,15 +327,50 @@ index b91ad434..757d2fcb 100644
              rar::Step::Key(kdf) => {
                  job.note_set(set, |s| {
 diff --git a/crates/queue/src/import/articles.rs b/crates/queue/src/import/articles.rs
-index 0fface0e..ce23c6bf 100644
+index 3d4a4e21..335143d6 100644
 --- a/crates/queue/src/import/articles.rs
 +++ b/crates/queue/src/import/articles.rs
-@@ -97,6 +97,9 @@ async fn read(
-     scan: bool,
- ) -> Result<Option<Body>, Error> {
+@@ -8,7 +8,7 @@ use infinidysk_nntp::{Body, Expect};
+ use sha2::{Digest as _, Sha256};
+ use tokio::task::JoinSet;
+ 
+-use super::{Error, First, Job, STAT_ATTEMPTS, WINDOW};
++use super::{Error, First, Job, STAT_ATTEMPTS, WINDOW, ahead};
+ 
+ /// What placement keeps of a decoded article copy instead of its bytes.
+ #[derive(Clone, Copy)]
+@@ -111,11 +111,12 @@ pub(super) async fn header(
+     job: &Job,
+     id: String,
+     next: Option<String>,
+-    count: usize,
++    ids: &[String],
+     parts: Option<u32>,
+     verify: bool,
+ ) -> Result<(Option<First>, bool), Error> {
+     let at_start = Some(Expect::at(0));
++    let count = ids.len();
+     match request(job, &id, at_start, false).await? {
+         Reply::Found(mut body) => {
+             // One id can name another post's first part on some provider (#1915).
+@@ -126,6 +127,11 @@ pub(super) async fn header(
+                 let listed = Expect::at(0).of_parts(parts);
+                 body = fetch(job, &id, Some(listed)).await?.unwrap_or(body);
+             }
++            for index in ahead::later_headers(&body) {
++                if let Some(id) = ids.get(index) {
++                    job.ask_ahead(id);
++                }
++            }
+             Ok((Some(First::keep(job, id, body, count, 0, verify)), false))
+         }
+         Reply::Misplaced => {
+@@ -181,6 +187,9 @@ async fn read(
+ 
+ async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Result<Reply, Error> {
      use infinidysk_nntp::Error as E;
 +    if !scan && let Some(body) = job.taken_ahead(id, expect).await {
-+        return Ok(Some(body));
++        return Ok(Reply::Found(body));
 +    }
      let (_slot, probe) = job.slot().await;
      // After the slot: only the requests in flight can pass the budget.
@@ -373,10 +394,10 @@ index bf65e4f5..4f0362f3 100644
      missed.extend(stat_all(job, &ids, &first, &fatal).await?);
      if !missed.is_empty() && !missed.iter().any(|&k| fatal[k]) {
 diff --git a/crates/queue/src/import/inspect.rs b/crates/queue/src/import/inspect.rs
-index 02cca125..449e84b0 100644
+index ea418987..ae5a8fb2 100644
 --- a/crates/queue/src/import/inspect.rs
 +++ b/crates/queue/src/import/inspect.rs
-@@ -1037,7 +1037,8 @@ mod tests {
+@@ -1048,7 +1048,8 @@ mod tests {
              repair: false,
              inspection: Some(Arc::clone(&Inspector::default().run)),
              workload: infinidysk_nntp::Workload::Queue,
@@ -387,10 +408,10 @@ index 02cca125..449e84b0 100644
              verify_article_offsets: false,
              blocklist: vec![],
 diff --git a/crates/queue/src/import/tests.rs b/crates/queue/src/import/tests.rs
-index d6ad6653..9f2dfd04 100644
+index 34371170..647355f4 100644
 --- a/crates/queue/src/import/tests.rs
 +++ b/crates/queue/src/import/tests.rs
-@@ -576,7 +576,8 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
+@@ -612,7 +612,8 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
          repair: true,
          inspection: None,
          workload: Workload::Queue,
@@ -400,7 +421,7 @@ index d6ad6653..9f2dfd04 100644
          progress: Arc::new(Progress::default()),
          verify_article_offsets: false,
          blocklist: vec![],
-@@ -951,7 +952,8 @@ async fn key_derivations_wait_for_a_free_slot() {
+@@ -1029,7 +1030,8 @@ async fn key_derivations_wait_for_a_free_slot() {
          source: None,
          repair: false,
          workload: Workload::Queue,
@@ -410,7 +431,7 @@ index d6ad6653..9f2dfd04 100644
          progress: Arc::new(Progress::default()),
          verify_article_offsets: false,
          blocklist: Vec::new(),
-@@ -997,7 +999,8 @@ async fn a_dropped_key_derivation_frees_its_slot() {
+@@ -1075,7 +1077,8 @@ async fn a_dropped_key_derivation_frees_its_slot() {
          source: None,
          repair: false,
          workload: Workload::Queue,
@@ -421,5 +442,5 @@ index d6ad6653..9f2dfd04 100644
          verify_article_offsets: false,
          blocklist: Vec::new(),
 -- 
-2.56.1
+2.98.0
 

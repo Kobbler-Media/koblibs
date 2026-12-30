@@ -10,11 +10,35 @@ use crate::vendor::nntp::{Articles, Body, Expect};
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 
-use super::articles::{Placed, digest, fetch, join_all, position};
+use super::articles::{Placed, digest, fetch, join_all, position, prove_body};
 use super::par2::{Par2, proof};
 use super::{CONCURRENCY, Error, First, HEAD, Held, Input, Job, Volume, lacks, missing, tail_from};
 
 use crate::vendor::queue::nzb;
+
+pub(super) struct Probes {
+    pub(super) pairs: Vec<[usize; 2]>,
+    pub(super) disputed: Vec<usize>,
+}
+
+/// Only the retained ID can supply a part. Repeated XML entries are a reason
+/// to check its placement, never evidence that the file is missing bytes.
+pub(super) fn disputed(job: &Job, listing: &[nzb::Segment]) -> Vec<usize> {
+    let [_, middle @ .., _] = listing else {
+        return Vec::new();
+    };
+    if job.inspected() || job.verify_article_offsets {
+        return Vec::new();
+    }
+    // ponytail: bound harmless double posts to four extra reads per file.
+    // Enable offset verification to check every position.
+    middle
+        .iter()
+        .zip(1..)
+        .filter_map(|(s, i)| s.disputed.then_some(i))
+        .take(4)
+        .collect()
+}
 
 /// NZB sizes include yEnc escapes. Their variation on random data grows with
 /// the square root of the size. Allow for the spread across large postings
@@ -54,8 +78,17 @@ async fn check_pair(
     ids: &[String],
     part: u64,
     [i, j]: [usize; 2],
+    known: &[(usize, Option<Placed>)],
 ) -> Result<Option<[u64; 2]>, Error> {
-    let (left, right) = tokio::try_join!(fetch(job, &ids[i], None), fetch(job, &ids[j], None))?;
+    let probe = async |index: usize| {
+        if let Some((_, copy)) = known.iter().find(|(i, _)| *i == index) {
+            return Ok::<_, Error>(*copy);
+        }
+        Ok(fetch(job, &ids[index], None)
+            .await?
+            .map(|b| Placed::from_body(&b, false)))
+    };
+    let (left, right) = tokio::try_join!(probe(i), probe(j))?;
     let (left, right) = match (left, right) {
         (Some(left), Some(right)) => (left, right),
         probes => {
@@ -67,7 +100,7 @@ async fn check_pair(
             for (index, body) in [(i, probes.0), (j, probes.1)] {
                 let expected = Expect::exact(index as u64 * part, len);
                 match body {
-                    Some(b) if !expected.admits_body(&b) => {
+                    Some(b) if !expected.admits(b.offset, b.len) => {
                         if fetch(job, &ids[index], Some(expected)).await?.is_none() {
                             return Err(missing(name));
                         }
@@ -88,11 +121,10 @@ async fn check_pair(
     let end = (j as u64 + 1) * part;
     // A shift through either outer edge also moves a neighboring article.
     // Fitting backups for this pair alone cannot place that neighbor.
-    if left.offset != start || right.offset.checked_add(right.data.len() as u64) != Some(end) {
+    let (a, b) = (left.len, right.len);
+    if left.offset != start || right.offset.checked_add(b) != Some(end) {
         return Ok(None);
     }
-    let a = left.data.len() as u64;
-    let b = right.data.len() as u64;
     if j != i + 1 {
         return Ok((a == part && b == part).then_some([a, b]));
     }
@@ -103,10 +135,10 @@ async fn check_pair(
             continue;
         }
         let b = 2 * part - a;
-        for (index, body, offset, len) in [(i, &left, start, a), (j, &right, end - b, b)] {
+        for (index, body, offset, len) in [(i, left, start, a), (j, right, end - b, b)] {
             let len = u32::try_from(len).expect("twice MAX_DECODED_LEN fits in u32");
             let expected = Expect::exact(offset, len);
-            if !expected.admits_body(body)
+            if !expected.admits(body.offset, body.len)
                 && fetch(job, &ids[index], Some(expected)).await?.is_none()
             {
                 continue 'boundary;
@@ -117,24 +149,68 @@ async fn check_pair(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+struct Coverage {
+    end: u64,
+    placed: usize,
+    all_present: bool,
+    unused_empty: bool,
+    /// What the copies placed so far, and unused repeats of them, posted about the whole file.
+    posted: Posted,
+}
+
+/// The `=ybegin size=` and `total=` that placed copies posted. A first part without them
+/// says nothing, but a later part that has them still bounds the file.
+#[derive(Clone, Copy, Default)]
+struct Posted {
+    /// Smallest and largest nonzero `size=`.
+    size: Option<(u64, u64)>,
+    /// Largest nonzero `total=`.
+    total: Option<u32>,
+}
+
+impl Posted {
+    fn add(&mut self, copy: &Placed) {
+        if copy.file_size > 0 {
+            let (low, high) = self.size.unwrap_or((copy.file_size, copy.file_size));
+            self.size = Some((low.min(copy.file_size), high.max(copy.file_size)));
+        }
+        if let Some(total) = copy.total.filter(|&t| t > 0) {
+            self.total = Some(self.total.map_or(total, |t| t.max(total)));
+        }
+    }
+}
+
+/// The layout of a file with committed repairs, and its first bytes, both proved.
+pub(super) async fn repaired(
+    job: &Job,
+    name: String,
+    ids: &[String],
+    proof: Option<Par2Proof>,
+    repairs: &[Omitted],
+) -> Result<(Volume, Vec<u8>), Error> {
+    let proof = proof.ok_or_else(|| lacks(&name))?;
+    let (sizes, head) = verified(job, &name, ids, &proof, repairs, Vec::new(), None).await?;
+    Ok((volume(name, sizes, true, Some(proof)), head))
+}
+
 /// Decoded segment sizes. Posters split files into equal parts, so the first part's size
 /// and the file size give every offset; the last segment's yEnc header confirms it. Some
 /// posters write a wrong `=ybegin size=` but right offsets: a last segment ending past it
 /// counts when the file is a RAR volume or matches its PAR2 length. Skipped numbers, repeated
 /// IDs or a conflicting read can expose a repost even when both ends fit. With offset
 /// verification enabled, check the interior even without those signals.
-#[allow(clippy::too_many_arguments)] // File evidence and the committed repairs for that file.
+#[allow(clippy::too_many_arguments)] // Each is separate evidence about the file.
 pub(super) async fn layout(
     job: &Arc<Job>,
     name: String,
     ids: Vec<String>,
-    pairs: &[[usize; 2]],
+    probes: &Probes,
     first: First,
     proof: Option<Par2Proof>,
     gap: bool,
     conflict: bool,
     archive: bool,
-    repairs: &[Omitted],
 ) -> Result<Volume, Error> {
     let n = ids.len() as u64;
     let part = first.len;
@@ -143,7 +219,6 @@ pub(super) async fn layout(
         .checked_sub(part * (n - 1))
         .filter(|&last| first.offset == 0 && last > 0 && last <= part);
     let proven = proof.as_ref().map(|p| p.file_length);
-    let complete = |end: u64| end == total || proven == Some(end) || (archive && end > total);
     let tail = usize::try_from(n - 1).expect("segment count came from a Vec");
     // The listing is then not the posted order, and only decoded offsets can place it.
     // For a RAR volume or a file PAR2 sizes, the last article is still read first: it can
@@ -162,100 +237,109 @@ pub(super) async fn layout(
         );
     }
     // Keep the early exit when both the numbering and size show a short
-    // listing. If the count fits, let the decoded offsets decide.
+    // listing. If the count fits, let the decoded offsets decide. Without a posted
+    // size, a PAR2 proof binds only when the listed bytes cover its length, so measure:
+    // `complete` then requires that exact length. The first article's width says nothing
+    // about the others.
     let gap = gap && !repeated;
     let unordered = repeated || gap || conflict;
     let count_short = first.total.is_some_and(|t| u64::from(t) > n);
-    let mut short = (gap || count_short) && !(last.is_some() && (gap || conflict));
-    let verify = job.verify_article_offsets && n > 2;
-    // Taken before the body is cut. Only offset verification compares it.
-    let placed = |b: &Body| Placed {
-        offset: b.offset,
-        len: b.data.len() as u64,
-        digest: verify.then(|| digest(&b.data)),
+    let proof_decides = total == 0 && proven.is_some();
+    let mut short =
+        (gap || count_short) && !(last.is_some() && (gap || conflict)) && !proof_decides;
+    let can_complete_without_size = !gap && !count_short;
+    let complete = |c: Coverage| {
+        if total > 0 {
+            c.end == total || proven == Some(c.end) || (archive && c.end > total)
+        } else if proven == Some(c.end) {
+            true
+        } else if proven.is_none() && c.all_present && can_complete_without_size {
+            // Sizes that disagree leave no end to stop at, unless a RAR volume runs past them.
+            let sized = c.posted.size.is_none_or(|(low, high)| {
+                (low == high && c.end == high) || (archive && c.end > high)
+            });
+            sized
+                // The largest count posted: a later part can show the first one's too low.
+                && match first.total.filter(|&t| t > 0).max(c.posted.total) {
+                    Some(t) => c.placed >= t as usize,
+                    None => c.unused_empty,
+                }
+        } else {
+            false
+        }
     };
+    let head = Placed {
+        offset: first.offset,
+        len: part,
+        digest: first.digest,
+        file_size: total,
+        total: first.total,
+    };
+    let file_size = proven.unwrap_or(total);
+    // The head came from inside the listing. Even a fitting count and
+    // tail could hide a hole. Place the very copy used to identify the
+    // file and check every other entry, including the displaced one.
+    if first.index != 0 {
+        let known = [(first.index, Some(head))];
+        let sizes = fit_positions(job, &name, &ids, &first, &known, file_size, complete).await?;
+        return Ok(volume(name, sizes, true, proof));
+    }
+    let verify = job.verify_article_offsets && n > 2;
+    // Keep both end digests in case a disputed number forces verification.
+    let placed = |b: &Body| Placed::from_body(b, verify || !probes.disputed.is_empty());
     // A fitting tail proves the combined length of the preceding articles,
     // but two interior lengths can change by opposite amounts. `last_copy`
     // is the decoded tail, or `None` when it is unavailable.
-    let fit = async |ids: Vec<String>, last: u64, last_copy: Option<Placed>| {
+    let mut prefix_verified = false;
+    let mut fit = async |ids: Vec<String>, last: u64, last_copy: Option<Placed>| {
+        // Observe the first decoded copy without an expectation. A backup
+        // that fits the listing could hide a swap on the first provider.
+        let mut known = Vec::new();
+        let mut verify = verify;
+        if !unordered {
+            for &i in &probes.disputed {
+                let copy = position(job, &ids[i], None, true).await?;
+                known.push((i, copy));
+                if copy.is_some_and(|b| (b.offset, b.len) != (part * i as u64, part)) {
+                    verify = true;
+                    job.progress.expect_more(tail - 1 - probes.disputed.len());
+                    break;
+                }
+            }
+            if verify || !known.is_empty() {
+                known.push((0, Some(head)));
+                if last_copy.is_some() {
+                    known.push((tail, last_copy));
+                }
+            }
+        }
         let fallback = async || {
             if last_copy.is_some() {
-                return measure(job, &name, &ids, complete, false, &[]).await;
+                return measure(job, &name, &ids, complete, false, &known).await;
             }
             // Infer only the unavailable tail. Prove every preceding byte.
-            let prefix = |end| end == total - last;
-            let mut sizes = measure(job, &name, &ids[..tail], prefix, false, &[]).await?;
+            let prefix = |c: Coverage| c.end == total - last;
+            let mut sizes = measure(job, &name, &ids[..tail], prefix, false, &known).await?;
             sizes.push((ids[tail].clone(), last));
             Ok(sizes)
         };
         if unordered || (verify && last_copy.is_none()) {
-            return fallback().await;
+            let sizes = fallback().await?;
+            prefix_verified = verify;
+            return Ok(sizes);
         }
         if verify {
-            // STAT cannot distinguish a repost with a new ID. Reuse both ends
-            // and place the interior by decoded offset before building outputs.
-            // ponytail: each retry reads the file again. Persist verified ranges
-            // per NZB generation if retries prove too costly.
-            let mut bodies = positions(job, &ids[1..tail]).await?;
-            bodies.insert(
-                0,
-                Some(Placed {
-                    offset: 0,
-                    len: part,
-                    digest: first.digest,
-                }),
-            );
-            bodies.push(last_copy);
-            // A complete permutation needs no more requests. Before trying
-            // individual gaps, check the listed order in bounded batches.
-            match place(job, &name, &ids, &bodies, complete, &[], false).await {
-                Err(Error::Missing(_)) => {}
-                result => return result,
+            return fit_positions(job, &name, &ids, &first, &known, file_size, complete).await;
+        }
+        for &(i, copy) in &known {
+            if copy.is_none() {
+                job.bodies().unavailable_tails.insert(ids[i].clone());
             }
-            let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
-            let disputed = (1..tail)
-                .filter(|&i| bodies[i].is_none_or(|b| (b.offset, b.len) != (part * i as u64, part)))
-                .map(|i| {
-                    let (job, id) = (Arc::clone(job), ids[i].clone());
-                    async move {
-                        let expected = Expect::exact(part * i as u64, len);
-                        (i, position(&job, &id, Some(expected)).await)
-                    }
-                });
-            let mut copies = HashMap::new();
-            let mut fixed = Vec::new();
-            for (i, copy) in join_all(disputed).await {
-                if let Some(copy) = copy? {
-                    copies.insert(copy.offset, (i, copy));
-                } else {
-                    fixed.push(i);
-                }
-            }
-            // An ID with no listed copy must keep its decoded position. That
-            // can force another ID to keep its position too, as in a swap.
-            while let Some(i) = fixed.pop() {
-                if let Some(body) = bodies[i]
-                    && let Some((j, _)) = copies.remove(&body.offset)
-                {
-                    fixed.push(j);
-                }
-            }
-            if !copies.is_empty() {
-                let mut fitted = bodies.clone();
-                for (i, copy) in copies.into_values() {
-                    fitted[i] = Some(copy);
-                }
-                match place(job, &name, &ids, &fitted, complete, &[], false).await {
-                    Err(Error::Missing(_)) => {}
-                    result => return result,
-                }
-            }
-            return place(job, &name, &ids, &bodies, complete, &[], true).await;
         }
         let mut lengths = vec![part; ids.len()];
         lengths[tail] = last;
-        for &[i, j] in pairs {
-            let Some([a, b]) = check_pair(job, &name, &ids, part, [i, j]).await? else {
+        for &pair @ [i, j] in &probes.pairs {
+            let Some([a, b]) = check_pair(job, &name, &ids, part, pair, &known).await? else {
                 return fallback().await;
             };
             lengths[i] = a;
@@ -276,14 +360,19 @@ pub(super) async fn layout(
     let mut cached = Vec::new();
     let mut trusted = false;
     let sizes: Vec<(String, u64)> = match last {
-        // The original listing can still have a plausible count and both ends.
-        _ if !repairs.is_empty() => {
-            trusted = true;
-            measure(job, &name, &ids, complete, false, repairs).await?
-        }
         Some(last) if n == 1 => {
             trusted = true;
             ids.into_iter().map(|id| (id, last)).collect()
+        }
+        // Single-article file without `=ybegin size=`: accept `first` directly when PAR2
+        // gives its exact length or, without PAR2, when nothing says more parts are missing.
+        _ if n == 1
+            && total == 0
+            && first.offset == 0
+            && proven.map_or(!short, |p| p == first.len) =>
+        {
+            trusted = true;
+            ids.into_iter().map(|id| (id, first.len)).collect()
         }
         // No expected offset: a wrong part must reach `measure`, not look missing.
         _ if n > 1
@@ -299,6 +388,18 @@ pub(super) async fn layout(
                     trusted = true;
                     fit(ids, last, Some(copy)).await?
                 }
+                // A truncated copy can have a valid CRC and the right offset.
+                // Keep it for placement, but never cache it as the volume end.
+                (Some(last), Some(b))
+                    if !job.inspected()
+                        && !unordered
+                        && b.offset == part * (n - 1)
+                        && (b.data.len() as u64) < last =>
+                {
+                    let known = [(0, Some(head)), (tail, Some(Placed::from_body(&b, true)))];
+                    trusted = true;
+                    fit_positions(job, &name, &ids, &first, &known, file_size, complete).await?
+                }
                 // A tail can hold only closing headers. Keep the failed BODY probe
                 // until check_articles knows which segments the outputs use.
                 (Some(last), None) if !repeated => {
@@ -312,9 +413,17 @@ pub(super) async fn layout(
                         && b.offset == part * (n - 1)
                         && (1..=part).contains(&(b.data.len() as u64))
                         && b.offset + b.data.len() as u64 > total
-                        && complete(b.offset + b.data.len() as u64) =>
+                        && complete(Coverage {
+                            end: b.offset + b.data.len() as u64,
+                            placed: 0,
+                            all_present: false,
+                            unused_empty: false,
+                            posted: Posted::default(),
+                        }) =>
                 {
-                    tracing::debug!(target: "crate::vendor::queue::import", file = name, claimed = total, "posted size disproved");
+                    if total > 0 {
+                        tracing::debug!(target: "crate::vendor::queue::import", file = name, claimed = total, "posted size disproved");
+                    }
                     let copy = placed(&b);
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
@@ -322,6 +431,7 @@ pub(super) async fn layout(
                 }
                 (_, b) => {
                     if (archive || proven.is_some())
+                        && total > 0
                         && let Some(b) = b
                         && b.offset + b.data.len() as u64 > total
                     {
@@ -338,22 +448,35 @@ pub(super) async fn layout(
     }
     // After measurement require the decoded offsets. Otherwise a read
     // could fall back to a copy posted elsewhere.
-    let trusted = trusted || unordered || job.verify_article_offsets;
-    let prefix = proof
-        .as_ref()
-        .filter(|_| !repairs.is_empty() && first.len < HEAD as u64)
-        .map(|p| p.md5_16k);
+    let trusted = trusted || unordered || job.verify_article_offsets || prefix_verified;
     let mut volume = volume(name, sizes, trusted, proof);
+    // Articles that post no size, or more parts than are listed, need not agree on the count.
+    let agreed = first
+        .total
+        .filter(|&parts| total > 0 && u64::from(parts) == n);
     for part in &mut volume.parts {
-        part.segments.total = first.total;
-    }
-    if let Some(hash) = prefix {
-        let head = volume.read(job, 0, HEAD as u64).await?;
-        if crate::vendor::par2::hash_16k(&head) != hash {
-            return Err(lacks(&volume.name));
-        }
+        part.segments.total = agreed;
     }
     Ok(volume)
+}
+
+/// Without a posted size a listing that lost its tail looks whole. If PAR2 describes sources
+/// with this opening, the articles must add up to the length of one of them.
+pub(super) async fn check_length(job: &Job, volume: &Volume, par2: &Par2) -> Result<(), Error> {
+    if par2.files.is_empty() {
+        return Ok(());
+    }
+    let hash = crate::vendor::par2::hash_16k(&volume.read(job, 0, HEAD as u64).await?);
+    let mut lengths = par2
+        .files
+        .iter()
+        .filter(|(_, _, f)| f.hash_16k == hash)
+        .map(|(_, _, f)| f.length)
+        .peekable();
+    if lengths.peek().is_some() && !lengths.any(|length| length == volume.size()) {
+        return Err(lacks(&volume.name));
+    }
+    Ok(())
 }
 
 fn volume(
@@ -402,15 +525,29 @@ pub(super) async fn recovered(
     let ids = &input.ids;
     // A leading spare may have expired since repair. Probe one more ID
     // for the posted size without scanning an unrelated expired listing.
-    let mut bodies = Vec::with_capacity(ids.len());
+    let mut read = Vec::with_capacity(2);
     let mut probes = ids.iter().take(2);
-    let first = loop {
-        let id = probes.next().ok_or_else(|| missing(name))?;
-        let expect = (bodies.is_empty() && input.first.is_some()).then_some(Expect::at(0));
-        if let Some(body) = fetch(job, id, expect).await? {
-            break body;
+    let (first, mut hidden) = loop {
+        let Some(id) = probes.next() else {
+            let mut outages = read.into_iter().filter_map(|(_, hidden)| hidden);
+            return Err(outages.next().unwrap_or_else(|| missing(name)));
+        };
+        let expect = input
+            .first
+            .as_ref()
+            .is_some_and(|b| b.index == read.len())
+            .then_some(Expect::at(0));
+        let (body, hidden) = prove_body(job, id, expect, false).await?;
+        if let Some(body) = body {
+            break (body, hidden);
         }
-        bodies.push(None);
+        read.push((None, hidden));
+    };
+    // Nothing read or missed in an outage decides which posting this is.
+    let probed = !read.is_empty();
+    let mut refuse = |error| {
+        let mut outages = read.iter_mut().filter_map(|(_, hidden)| hidden.take());
+        hidden.take().or_else(|| outages.next()).unwrap_or(error)
     };
     let length = first.file_size;
     // ponytail: without an existing proof, reject multiple first patches of
@@ -425,43 +562,114 @@ pub(super) async fn recovered(
     });
     let start = match (starts.next(), starts.next()) {
         (Some(start), None) => start,
-        (None, _) if !bodies.is_empty() => return Err(missing(name)),
-        _ => return Err(lacks(name)),
+        (None, _) if probed => return Err(refuse(missing(name))),
+        _ => return Err(refuse(lacks(name))),
     };
-    let (header, begin) = if first.offset == 0 {
-        (first.data.clone(), 0)
+    let header = if first.offset == 0 {
+        None
     } else {
-        (patch(job, name, start).await?, start.range.end)
+        Some(patch(job, name, start).await.map_err(&mut refuse)?)
     };
-    // Equal-sized volumes can have distinct prefixes. A short patch still
-    // needs a unique length until the posted bytes complete the prefix.
-    let hash = (header.len() >= HEAD).then(|| crate::vendor::par2::hash_16k(&header));
-    let mut candidates = par2
-        .files
-        .iter()
-        .filter(|(_, _, f)| f.length == length && hash.is_none_or(|h| h == f.hash_16k));
+    let prefix = header.as_ref().unwrap_or(&first.data);
+    // A short prefix has no hash to compare. The whole-file proof below still decides.
+    let hash = (prefix.len() >= HEAD).then(|| crate::vendor::par2::hash_16k(prefix));
+    // Several sets can protect this one file, and one set can list files that share a
+    // length and a prefix. The repair names the set and the file.
+    let mut candidates = par2.files.iter().filter(|(set, _, f)| {
+        (*set, f.id, f.length) == (Some(start.set), start.file, length)
+            && hash.is_none_or(|h| h == f.hash_16k)
+    });
     let (Some((Some(set), size, file)), None) = (candidates.next(), candidates.next()) else {
-        return Err(lacks(name));
+        return Err(refuse(lacks(name)));
     };
-    if (*set, file.id) != (start.set, start.file) {
-        return Err(lacks(name));
+    let proof = proof(Some(*set), *size, file).ok_or_else(|| refuse(lacks(name)))?;
+    read.push((Some(first), hidden));
+    let (sizes, head) = verified(job, name, ids, &proof, omitted, read, header).await?;
+    Ok((volume(file.name.clone(), sizes, true, Some(proof)), head))
+}
+
+/// The layout of a posting with committed omissions, and the start of its bytes. A
+/// provider can serve other bytes under the same IDs since the repair, so the articles
+/// and patches the layout uses must together pass the file's whole PAR2 proof.
+/// `read` holds the leading entries already fetched. `header` is the patch for an
+/// omitted first article when the posting was identified by it.
+async fn verified(
+    job: &Job,
+    name: &str,
+    ids: &[String],
+    proof: &Par2Proof,
+    omitted: &[Omitted],
+    read: Vec<(Option<Body>, Option<Error>)>,
+    header: Option<Bytes>,
+) -> Result<(Vec<(String, u64)>, Vec<u8>), Error> {
+    let mut unread = None;
+    let result = prove(job, name, ids, proof, omitted, read, header, &mut unread).await;
+    match (result, unread) {
+        // The patch may still complete the file once its storage answers, so a failed
+        // attempt without it is no verdict.
+        (Err(Error::Missing(_)), Some(error)) => Err(error),
+        (result, _) => result,
     }
-    let proof = proof(Some(*set), *size, file).ok_or_else(|| lacks(name))?;
-    let repairs: Vec<_> = omitted
+}
+
+/// [`verified`], leaving in `unread` why a patch could not be read.
+#[allow(clippy::too_many_arguments)] // The arguments of `verified` and its deferred error.
+async fn prove(
+    job: &Job,
+    name: &str,
+    ids: &[String],
+    proof: &Par2Proof,
+    omitted: &[Omitted],
+    mut read: Vec<(Option<Body>, Option<Error>)>,
+    header: Option<Bytes>,
+    unread: &mut Option<Error>,
+) -> Result<(Vec<(String, u64)>, Vec<u8>), Error> {
+    // An outage can pass, so it outranks a lost patch.
+    let mut defer = |error: Option<Error>| {
+        if error.is_some() && !matches!(unread, Some(Error::Retry(_))) {
+            *unread = error;
+        }
+    };
+    // The header is checked before these entries are.
+    for (_, hidden) in &mut read {
+        defer(hidden.take());
+    }
+    let length = proof.file_length;
+    let mut repairs: Vec<_> = omitted
         .iter()
         .copied()
-        .filter(|k| k.set == *set && k.file == file.id && k.file_length == length)
+        .filter(|k| (Some(k.set), k.file, k.file_length) == (proof.set_id, proof.file_id, length))
         .collect();
-    let mut verifier = crate::vendor::par2::Verifier::new(length, file.hash, *size, &file.slices)
-        .map_err(|_| lacks(name))?;
+    let slices: Vec<_> = proof
+        .slice_md5
+        .iter()
+        .zip(&proof.slice_crc32)
+        // PAR2 data without its Main packet gives no slice size. The whole-file hash decides.
+        .filter(|_| proof.slice_size != 0)
+        .map(|(&md5, &crc32)| crate::vendor::par2::Slice { md5, crc32 })
+        .collect();
+    let mut verifier = crate::vendor::par2::Verifier::new(
+        length,
+        proof.file_md5,
+        u64::from(proof.slice_size),
+        &slices,
+    )
+    .map_err(|_| lacks(name))?;
     let mut head = Vec::with_capacity(HEAD);
-    let mut verify = |data: &[u8]| {
+    let mut at = 0;
+    let mut verify = |id: &str, data: &Bytes| {
+        // Later steps read the bodies the job keeps. Replace one from before the proof.
+        if let Some(held) = job.bodies().entries.get_mut(id) {
+            *held = Held::whole(at, data.clone());
+        }
+        at += data.len() as u64;
         head.extend_from_slice(&data[..data.len().min(HEAD - head.len())]);
         verifier.push(data, || false).map_err(|_| lacks(name))
     };
     let mut checked = Vec::new();
-    if begin != 0 {
-        verify(&header)?;
+    let begin = header.as_ref().map_or(0, |h| h.len() as u64);
+    if let Some(header) = &header {
+        verify("", header)?;
         checked.push((String::new(), begin));
     }
 
@@ -469,42 +677,88 @@ pub(super) async fn recovered(
     // offset can wait for its other copy. Keep only the placement of each
     // body, even for a listing that is entirely out of order.
     let mut end = begin;
-    let rest = stream::iter(bodies.len() + 1..ids.len())
-        .map(|i| fetch(job, &ids[i], None))
-        .buffered(CONCURRENCY);
-    let mut reads = stream::once(std::future::ready(Ok(Some(first))))
-        .chain(rest)
-        .boxed();
-    while let Some(result) = reads.next().await {
+    let mut hashing = true;
+    let mut bodies = Vec::with_capacity(ids.len());
+    // Finish each batch before using its bodies. Reads left pending here would keep
+    // the job's slots, and two files could then wait forever for a slot in `patch`.
+    let rest = stream::iter(ids[read.len()..].chunks(CONCURRENCY))
+        .then(|batch| {
+            let reads = batch
+                .iter()
+                .map(|id| prove_body(job, id, None, job.verify_article_offsets));
+            futures_util::future::join_all(reads)
+        })
+        .flat_map(stream::iter);
+    let mut reads = stream::iter(read).map(Ok).chain(rest).boxed();
+    loop {
+        let Some(result) = reads.next().await else {
+            // Placement may use only readable patches. The second pass reads the ones it
+            // needs again, so memory stays bounded.
+            let ahead: Vec<_> = repairs.extract_if(.., |k| k.range.start >= end).collect();
+            for key in ahead {
+                match patch(job, name, &key).await {
+                    Ok(_) => repairs.push(key),
+                    Err(error) => defer(Some(error)),
+                }
+            }
+            break;
+        };
         let id = &ids[bodies.len()];
-        let Some(body) = result? else {
+        let (body, hidden) = result?;
+        defer(hidden);
+        let Some(body) = body else {
             bodies.push(None);
             continue;
         };
         let len = body.data.len() as u64;
-        if body.file_size != length
-            || (body.offset < begin && (body.offset != 0 || body.data != header))
-            || body.offset.checked_add(len).is_none_or(|n| n > length)
-            || len == 0
-        {
+        if len == 0 || body.offset.checked_add(len).is_none() {
             return Err(lacks(name));
         }
+        // This body lies in the gap or bounds it. Hash the patch now, or every article
+        // after the gap would need a second read. Gaps can be adjacent.
+        while hashing
+            && let Some(key) = repairs
+                .iter()
+                .copied()
+                .find(|k| k.range.start == end && (end..=k.range.end).contains(&body.offset))
+        {
+            match patch(job, name, &key).await {
+                Ok(data) => {
+                    verify("", &data)?;
+                    checked.push((String::new(), key.range.len()));
+                    end = key.range.end;
+                }
+                // Placement can still find a provider copy of the gap. Only measure
+                // from here on: the rest is hashed once every position is known.
+                Err(error) => {
+                    repairs.retain(|k| *k != key);
+                    hashing = false;
+                    defer(Some(error));
+                }
+            }
+        }
         // A later ID may now supply the exact header we already verified.
-        if body.offset < begin && checked[0].0.is_empty() {
+        if body.offset == 0 && Some(&body.data) == header.as_ref() {
             checked[0].0.clone_from(id);
-        } else if body.offset == end {
-            verify(&body.data)?;
+        } else if hashing && body.offset == end && end + len <= length {
+            verify(id, &body.data)?;
             checked.push((id.clone(), len));
             end += len;
         }
         // The whole-source hash below decides, not a comparison of copies.
-        bodies.push(Some(Placed {
-            offset: body.offset,
-            len,
-            digest: None,
-        }));
+        bodies.push(Some(Placed::from_body(&body, false)));
     }
-    let (mut sizes, _) = arrange(job, name, ids, &bodies, |n| n == length, &repairs, true).await?;
+    let proved = Some((length, &repairs[..]));
+    let (mut sizes, _) = arrange(
+        job,
+        name,
+        ids,
+        &bodies,
+        |c| c.end == length,
+        proved,
+        Copies::Probe,
+    )
+    .await?;
     if sizes.len() < checked.len() || sizes.iter().zip(&checked).any(|(s, c)| s.1 != c.1) {
         return Err(lacks(name));
     }
@@ -513,7 +767,7 @@ pub(super) async fn recovered(
     for ((id, _), (verified, _)) in sizes.iter_mut().zip(&checked) {
         id.clone_from(verified);
     }
-    // Only a displaced suffix or another omission needs a second read.
+    // Only a displaced suffix or an omission not yet bounded is read here.
     for (id, len) in &sizes[checked.len()..] {
         let data = if id.is_empty() {
             let key = repairs
@@ -522,22 +776,23 @@ pub(super) async fn recovered(
                 .ok_or_else(|| lacks(name))?;
             patch(job, name, key).await?
         } else {
-            let body = fetch(job, id, Some(Expect::at(end)))
-                .await?
-                .ok_or_else(|| missing(name))?;
-            if body.file_size != length || body.data.len() as u64 != *len {
+            let size = u32::try_from(*len).map_err(|_| lacks(name))?;
+            let (body, hidden) = prove_body(job, id, Some(Expect::exact(end, size)), false).await?;
+            defer(hidden);
+            let body = body.ok_or_else(|| missing(name))?;
+            if body.data.len() as u64 != *len {
                 return Err(lacks(name));
             }
             body.data
         };
-        verify(&data)?;
+        verify(id, &data)?;
         end += len;
     }
     verifier.finish(|| false).map_err(|_| lacks(name))?;
-    if hash.is_none() && crate::vendor::par2::hash_16k(&head) != file.hash_16k {
+    if crate::vendor::par2::hash_16k(&head) != proof.md5_16k {
         return Err(lacks(name));
     }
-    Ok((volume(file.name.clone(), sizes, true, Some(proof)), head))
+    Ok((sizes, head))
 }
 
 pub(super) async fn patch(job: &Job, name: &str, key: &Omitted) -> Result<Bytes, Error> {
@@ -557,26 +812,196 @@ async fn measure(
     job: &Arc<Job>,
     name: &str,
     ids: &[String],
-    complete: impl Fn(u64) -> bool,
+    complete: impl Fn(Coverage) -> bool,
     short: bool,
-    repairs: &[Omitted],
+    known: &[(usize, Option<Placed>)],
 ) -> Result<Vec<(String, u64)>, Error> {
     if short {
         return Err(lacks(name));
     }
-    let bodies = positions(job, ids).await?;
-    place(job, name, ids, &bodies, complete, repairs, true).await
+    let bodies = positions(job, ids, known).await?;
+    let copies = if known.is_empty() {
+        Copies::Probe
+    } else {
+        Copies::Scan
+    };
+    place(job, name, ids, &bodies, complete, copies).await
+}
+
+/// Place the decoded copies first. A complete permutation needs no other reads.
+/// If it fails, try exact ranges before looking for copies at individual gaps.
+// ponytail: each retry reads the file again. Persist verified ranges per NZB
+// generation if retries prove too costly.
+async fn fit_positions(
+    job: &Arc<Job>,
+    name: &str,
+    ids: &[String],
+    first: &First,
+    known: &[(usize, Option<Placed>)],
+    file_size: u64,
+    complete: impl Fn(Coverage) -> bool,
+) -> Result<Vec<(String, u64)>, Error> {
+    let bodies = positions(job, ids, known).await?;
+    match place(job, name, ids, &bodies, &complete, Copies::Skip).await {
+        Err(Error::Missing(_)) => {}
+        result => return result,
+    }
+
+    // A gap or overlap can follow any entry, including one before the
+    // header. Ask for a copy that reaches the next decoded start or the
+    // known file end before a gap scan consumes that ID.
+    let boundaries: BTreeSet<_> = bodies
+        .iter()
+        .flatten()
+        .map(|b| b.offset)
+        .chain([file_size])
+        .collect();
+    let span = |offset: u64| {
+        let end = *boundaries.range(offset.checked_add(1)?..).next()?;
+        let len = end - offset;
+        (len <= crate::vendor::nntp::MAX_DECODED_LEN as u64).then_some(len)
+    };
+    let probe = |i: usize, offset, len| {
+        let len = u32::try_from(len).expect("MAX_DECODED_LEN fits in u32");
+        let expected = Expect::exact(offset, len);
+        // A later attempt can need the original copy again.
+        let original = bodies[i].filter(|b| expected.admits(b.offset, b.len));
+        let (job, id) = (Arc::clone(job), ids[i].clone());
+        async move {
+            let copy = match original {
+                Some(body) => Ok(Some(body)),
+                None => position(&job, &id, Some(expected), true).await,
+            };
+            (i, copy)
+        }
+    };
+    // A misplaced interior entry can suggest a boundary inside the
+    // last part. Also try the known end for every copy of that range,
+    // including a copy listed before the header.
+    let mut fitted = bodies.clone();
+    for to_end in [false, true] {
+        let ranges = fitted.iter().enumerate().filter_map(|(i, body)| {
+            let body = body.as_ref()?;
+            let len = if to_end {
+                let rest = file_size.checked_sub(body.offset)?;
+                if rest > first.len || rest <= span(body.offset)? {
+                    return None;
+                }
+                rest
+            } else {
+                span(body.offset)?
+            };
+            (i != first.index && body.len != len).then(|| probe(i, body.offset, len))
+        });
+        let mut replaced = false;
+        for (i, copy) in join_all(ranges).await {
+            if let Some(copy) = copy? {
+                fitted[i] = Some(copy);
+                replaced = true;
+            }
+        }
+        if replaced {
+            // Keep the complete ranges while looking for other missing parts.
+            match place(job, name, ids, &fitted, &complete, Copies::Scan).await {
+                Err(Error::Missing(_)) => {}
+                result => return result,
+            }
+        }
+    }
+
+    // The leading entry can be surplus or a part the file needs. Use the
+    // decoded tail only to suggest alternate positions for misplaced IDs.
+    let tail = ids.len() - 1;
+    let part = first.len;
+    let Some(base) = [first.index, 0].into_iter().find(|&base| {
+        bodies[tail]
+            .is_some_and(|b| b.offset == (tail - base) as u64 * part && (1..=part).contains(&b.len))
+    }) else {
+        return place(job, name, ids, &bodies, complete, Copies::Scan).await;
+    };
+    let disputed = (first.index + 1..tail).filter_map(|i| {
+        let offset = (i - base) as u64 * part;
+        // Skip an exact fit and any same-range probe already attempted above.
+        if fitted[i]
+            .is_some_and(|b| b.offset == offset && (b.len == part || span(offset) == Some(part)))
+        {
+            return None;
+        }
+        Some(probe(i, offset, part))
+    });
+    let mut copies = HashMap::new();
+    // When the count leaves no spare, the entry before the header already
+    // occupies its decoded range. A backup must not displace it.
+    let mut fixed: Vec<_> = (base..first.index).collect();
+    for (i, copy) in join_all(disputed).await {
+        if let Some(copy) = copy? {
+            copies.insert(copy.offset, (i, copy));
+        } else {
+            fixed.push(i);
+        }
+    }
+    // An ID with no listed copy must keep its decoded position. That
+    // can force another ID to keep its position too, as in a swap.
+    while let Some(i) = fixed.pop() {
+        if let Some(body) = bodies[i]
+            && let Some((j, _)) = copies.remove(&body.offset)
+        {
+            fixed.push(j);
+        }
+    }
+    if !copies.is_empty() {
+        for (i, copy) in copies.into_values() {
+            fitted[i] = Some(copy);
+        }
+        match place(job, name, ids, &fitted, &complete, Copies::Skip).await {
+            Err(Error::Missing(_)) => {}
+            result => return result,
+        }
+    }
+    place(job, name, ids, &bodies, complete, Copies::Scan).await
 }
 
 /// The decoded copy per entry, or `None` when no provider has a usable one.
-async fn positions(job: &Arc<Job>, ids: &[String]) -> Result<Vec<Option<Placed>>, Error> {
-    join_all(ids.iter().map(|id| {
+async fn positions(
+    job: &Arc<Job>,
+    ids: &[String],
+    known: &[(usize, Option<Placed>)],
+) -> Result<Vec<Option<Placed>>, Error> {
+    let scan = !known.is_empty();
+    join_all(ids.iter().enumerate().map(|(i, id)| {
         let (job, id) = (Arc::clone(job), id.clone());
-        async move { position(&job, &id, None).await }
+        let observed = known.iter().find(|(index, _)| *index == i).copied();
+        async move {
+            let expected = match observed {
+                // An unexpected short tail can force placement after we
+                // kept the header without hashing it. A repeat must still
+                // match its bytes. An archive may keep only a prefix.
+                Some((_, Some(mut copy))) if copy.digest.is_none() => {
+                    let data = job.head(&id);
+                    if data.len() as u64 == copy.len {
+                        copy.digest = Some(digest(&data));
+                        return Ok(Some(copy));
+                    }
+                    let len = u32::try_from(copy.len).expect("MAX_DECODED_LEN fits in u32");
+                    Some(Expect::exact(copy.offset, len))
+                }
+                Some((_, copy)) => return Ok(copy),
+                None => None,
+            };
+            position(&job, &id, expected, scan).await
+        }
     }))
     .await
     .into_iter()
     .collect()
+}
+
+/// Whether placement can try other providers and warm the playback cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    Skip,
+    Probe,
+    Scan,
 }
 
 /// [`arrange`], refusing a file whose surplus copies differ from the ones it uses:
@@ -586,11 +1011,10 @@ async fn place(
     name: &str,
     ids: &[String],
     bodies: &[Option<Placed>],
-    complete: impl Fn(u64) -> bool,
-    repairs: &[Omitted],
-    probe_copies: bool,
+    complete: impl Fn(Coverage) -> bool,
+    probe_copies: Copies,
 ) -> Result<Vec<(String, u64)>, Error> {
-    let (sizes, agreed) = arrange(job, name, ids, bodies, complete, repairs, probe_copies).await?;
+    let (sizes, agreed) = arrange(job, name, ids, bodies, complete, None, probe_copies).await?;
     if !agreed {
         return Err(Error::Missing(format!(
             "{name}: the NZB lists copies of a segment that disagree"
@@ -600,19 +1024,22 @@ async fn place(
 }
 
 /// The entries that make up the file, in decoded order, and whether every surplus
-/// decoded copy repeats the exact range and bytes of one of them.
+/// decoded copy repeats the exact range and bytes of one of them. `proved` holds the
+/// length and patches of a file that the caller then checks as a whole. An entry past
+/// that length is only surplus.
 async fn arrange(
     job: &Job,
     name: &str,
     ids: &[String],
     bodies: &[Option<Placed>],
-    complete: impl Fn(u64) -> bool,
-    repairs: &[Omitted],
-    probe_copies: bool,
+    complete: impl Fn(Coverage) -> bool,
+    proved: Option<(u64, &[Omitted])>,
+    probe_copies: Copies,
 ) -> Result<(Vec<(String, u64)>, bool), Error> {
+    let (length, repairs) = proved.unwrap_or((u64::MAX, &[]));
     // Only use neighboring offsets to resolve gaps or overlaps in a post
     // whose decoded order matches the listing and has no omitted repairs.
-    let ordered = probe_copies
+    let ordered = probe_copies != Copies::Skip
         && repairs.is_empty()
         && bodies
             .windows(2)
@@ -626,16 +1053,42 @@ async fn arrange(
     }
     // Whether an unused entry reaches past `end`: bytes before it are lacking.
     let beyond = |unused: &HashMap<u64, BTreeSet<usize>>, end: u64| {
-        unused.iter().any(|(&offset, at)| {
-            at.iter()
-                .any(|&i| bodies[i].is_some_and(|b| offset + b.len > end))
-        })
+        proved.is_none()
+            && unused.iter().any(|(&offset, at)| {
+                at.iter()
+                    .any(|&i| bodies[i].is_some_and(|b| offset + b.len > end))
+            })
     };
+    let lost = bodies.iter().any(Option::is_none);
+    let mut posted = Posted::default();
     let mut sizes = Vec::with_capacity(ids.len());
     // The copies used at an offset that other entries still claimed.
     let mut contested: HashSet<Placed> = HashSet::new();
+    // What the used copies posted, plus the unused ones that repeat their bytes: a repeat
+    // can show a higher part count. Counted when asked, as a probe can still replace a repeat.
+    let claims = |mut posted: Posted,
+                  unused: &HashMap<u64, BTreeSet<usize>>,
+                  contested: &HashSet<Placed>| {
+        for copy in unused.values().flatten().filter_map(|&i| bodies[i]) {
+            if contested.contains(&copy) {
+                posted.add(&copy);
+            }
+        }
+        posted
+    };
     let (mut end, mut next) = (0, 0);
-    loop {
+    while end < length {
+        // A committed patch fills its gap, whatever a provider now serves there. The id of
+        // such a copy stays unused: it can still hold a later place. Only the range is
+        // checked here. `verified` must read and hash the patch for every empty ID.
+        if let Some(key) = repairs
+            .iter()
+            .find(|k| k.range.start == end && k.range.end > end)
+        {
+            sizes.push((String::new(), key.range.len()));
+            end = key.range.end;
+            continue;
+        }
         // Unused entries from the one listed after the last used, wrapping around.
         let listed = || {
             (next..ids.len()).chain(0..next).filter_map(|i| {
@@ -655,10 +1108,15 @@ async fn arrange(
         // those claiming a later place alone, only the first. A miss rules an entry out
         // at this place only; it may still hold the bytes of a later one. At the file's
         // end nothing is asked unless an unused entry reaches past it.
-        if probe_copies
+        if probe_copies != Copies::Skip
             && found.is_none()
-            && (!complete(end) || beyond(&unused, end))
-            && !(end == 0 && repairs.iter().any(|k| k.range.start == 0))
+            && (!complete(Coverage {
+                end,
+                placed: sizes.len(),
+                all_present: !lost,
+                unused_empty: unused.values().all(BTreeSet::is_empty),
+                posted: claims(posted, &unused, &contested),
+            }) || beyond(&unused, end))
         {
             let mut spare = true;
             // An id listed twice names one article: asked once here.
@@ -670,40 +1128,42 @@ async fn arrange(
                 if !asked.insert(ids[i].as_str()) {
                     continue;
                 }
-                if let Some(copy) = position(job, &ids[i], Some(Expect::at(end))).await? {
+                if let Some(copy) = position(
+                    job,
+                    &ids[i],
+                    Some(Expect::at(end)),
+                    probe_copies == Copies::Scan,
+                )
+                .await?
+                {
                     found = Some((i, copy));
                     break;
                 }
             }
         }
         let Some((i, mut copy)) = found else {
-            // A committed omission has no provider ID. Accept it only between
-            // the same decoded boundaries the repair verified for this source.
-            let Some(key) = repairs.iter().find(|key| key.range.start == end) else {
-                break;
-            };
-            let boundary = unused
-                .iter()
-                .filter(|(at, entries)| **at > end && !entries.is_empty())
-                .map(|(&at, _)| at)
-                .min()
-                .unwrap_or(key.file_length);
-            if key.range.end != boundary {
-                return Err(lacks(name));
-            }
-            patch(job, name, key).await?;
-            sizes.push((String::new(), key.range.len()));
-            end = boundary;
-            continue;
+            break;
         };
         if ordered
-            && !complete(end + copy.len)
+            && !complete(Coverage {
+                end: end + copy.len,
+                placed: sizes.len() + 1,
+                all_present: false,
+                unused_empty: false,
+                posted,
+            })
             && !unused.contains_key(&(end + copy.len))
             && let Some(Some(after)) = bodies.get(i + 1)
             && let Some(span) = after.offset.checked_sub(end)
             && (1..=crate::vendor::nntp::MAX_DECODED_LEN as u64).contains(&span)
             && let Ok(size) = u32::try_from(span)
-            && let Some(fitting) = position(job, &ids[i], Some(Expect::exact(end, size))).await?
+            && let Some(fitting) = position(
+                job,
+                &ids[i],
+                Some(Expect::exact(end, size)),
+                probe_copies == Copies::Scan,
+            )
+            .await?
         {
             copy = fitting;
         }
@@ -715,10 +1175,18 @@ async fn arrange(
         }
         end += copy.len;
         next = i + 1;
+        posted.add(&copy);
         sizes.push((ids[i].clone(), copy.len));
     }
-    if beyond(&unused, end) || !complete(end) {
-        let lost = bodies.iter().any(Option::is_none);
+    if beyond(&unused, end)
+        || !complete(Coverage {
+            end,
+            placed: sizes.len(),
+            all_present: !lost,
+            unused_empty: unused.values().all(BTreeSet::is_empty),
+            posted: claims(posted, &unused, &contested),
+        })
+    {
         return Err(if lost { missing(name) } else { lacks(name) });
     }
     let surplus: usize = unused.values().map(BTreeSet::len).sum();

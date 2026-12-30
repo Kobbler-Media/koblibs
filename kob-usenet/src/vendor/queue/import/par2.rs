@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::vendor::core::Par2Proof;
+use crate::vendor::nntp::Body;
 
 use super::articles::fetch;
 use super::{
@@ -21,6 +22,9 @@ pub(super) struct Par2 {
         u64,
         crate::vendor::par2::File,
     )>,
+    /// Where each set's description of a file is in `files`, also when an unread volume
+    /// cleared the set there. Descriptions of one set that disagree are left out.
+    pub(super) by_id: HashMap<(Option<crate::vendor::par2::Id>, crate::vendor::par2::Id), usize>,
     pub(super) parity: Vec<bool>,
     /// Files whose interior bodies already contradict uniform placement.
     pub(super) nonuniform: HashSet<usize>,
@@ -29,11 +33,14 @@ pub(super) struct Par2 {
 }
 
 /// Files described by every PAR2 index file of the release, with their set's slice size;
-/// the smallest recovery volume stands in when no index file describes any.
+/// the smallest recovery volume stands in when no index file describes any. A volume is also
+/// read, past its recovery slices, while its set has not described a file of that set in
+/// `repaired`: the set may have lost its index.
 pub(super) async fn read_par2(
     job: &Job,
     nzb: &Nzb,
     firsts: &[Option<First>],
+    repaired: &HashSet<(crate::vendor::par2::Id, crate::vendor::par2::Id)>,
 ) -> Result<Par2, Error> {
     // PAR2 bodies are held whole.
     let par2 = |i: usize| {
@@ -41,11 +48,11 @@ pub(super) async fn read_par2(
         let data = job
             .bodies()
             .entries
-            .get(&nzb.files[i].segments[0].id)
+            .get(&nzb.files[i].segments[first.index].id)
             .and_then(Held::data)
             .filter(|data| data.starts_with(PAR2_MAGIC))
             .cloned()?;
-        Some((data, first.file_size))
+        Some((data, first.file_size, first.index))
     };
     let mut candidates: Vec<usize> = (0..firsts.len()).filter(|&i| par2(i).is_some()).collect();
     candidates.sort_by_key(|&i| {
@@ -63,18 +70,22 @@ pub(super) async fn read_par2(
     let mut parity = vec![false; nzb.files.len()];
     let mut split_hashes = HashMap::new();
     let mut nonuniform = HashSet::new();
-    let mut seen: HashMap<_, usize> = HashMap::new();
+    let mut by_id: HashMap<_, usize> = HashMap::new();
     let (mut articles, mut bytes) = (0, 0);
     let mut skipped = Vec::new();
     for i in candidates {
         let vol = nzb.files[i].name().to_ascii_lowercase().contains(".vol");
-        if vol && !files.is_empty() {
+        let Some((data, file_size, start)) = par2(i) else {
+            continue;
+        };
+        let wanted = repaired.iter().filter(|(set, file)| {
+            data.get(32..48) == Some(&set[..]) && !by_id.contains_key(&(Some(*set), *file))
+        });
+        let wanted: Vec<_> = wanted.map(|(_, file)| *file).collect();
+        if vol && !files.is_empty() && wanted.is_empty() {
             skipped.push(i);
             continue;
         }
-        let Some((data, file_size)) = par2(i) else {
-            continue;
-        };
         let max_size = file_size.max(nzb.files[i].bytes());
         let mut reader = crate::vendor::par2::Reader::default();
         let limit = PAR2_MAX_BYTES.min(PAR2_TOTAL_BYTES - bytes);
@@ -89,23 +100,67 @@ pub(super) async fn read_par2(
         // only from contiguous bytes the index reader already needs.
         let mut prefix = Cow::Borrowed(data.as_ref());
         let mut segments_read = 1usize;
-        for segment in nzb.files[i]
-            .segments
+        let posting = &nzb.files[i].segments;
+        // Header discovery has already tried every entry through `start`.
+        let mut remaining = posting[..start]
             .iter()
-            .skip(1)
-            .take(PAR2_MAX_ARTICLES - 1)
-        {
-            if reader.reached_recovery()
-                || reader.buffered() >= PAR2_MAX_BYTES
-                || articles >= PAR2_TOTAL_ARTICLES
+            .chain(&posting[start + 1..])
+            .take(PAR2_MAX_ARTICLES.saturating_sub(start + 1));
+        let mut pending: HashMap<u64, Body> = HashMap::new();
+        let mut admitted = data.len();
+        loop {
+            let described = || {
+                let index = reader.index();
+                let whole = |id| {
+                    let mut files = index.files.iter();
+                    files.any(|f| f.id == id && !f.slices.is_empty())
+                };
+                index.slice_size != 0 && wanted.iter().all(|&id| whole(id))
+            };
+            if (reader.reached_recovery() && (wanted.is_empty() || described()))
+                || reader.buffered() >= limit
             {
                 break;
             }
-            let Some(body) = fetch(job, &segment.id, None).await? else {
-                break;
+            // The entry before a displaced header can be the next part,
+            // a later part or a repost. Feed only contiguous bytes to the
+            // packet reader. Waiting articles share its byte limit.
+            let at = reader.buffered() as u64;
+            let body = if let Some(body) = pending.remove(&at) {
+                body
+            } else {
+                if articles >= PAR2_TOTAL_ARTICLES || admitted >= limit {
+                    break;
+                }
+                let Some(segment) = remaining.next() else {
+                    break;
+                };
+                articles += 1;
+                let Some(body) = fetch(job, &segment.id, None).await? else {
+                    if start != 0 {
+                        continue;
+                    }
+                    break;
+                };
+                if body.data.len() > limit - admitted {
+                    break;
+                }
+                admitted += body.data.len();
+                if start != 0 && body.offset != at {
+                    // Prefer the posting's width when two copies are
+                    // waiting at the same offset. Keep the first on ties.
+                    if body.offset > at
+                        && pending.get(&body.offset).is_none_or(|saved| {
+                            saved.data.len() != data.len() && body.data.len() == data.len()
+                        })
+                    {
+                        pending.insert(body.offset, body);
+                    }
+                    continue;
+                }
+                body
             };
-            articles += 1;
-            if segments_read + 1 < nzb.files[i].segments.len()
+            if segments_read + 1 < posting.len()
                 && (body.offset != (segments_read * data.len()) as u64
                     || body.data.len() != data.len())
             {
@@ -125,14 +180,14 @@ pub(super) async fn read_par2(
         {
             split_hashes.insert(i, crate::vendor::par2::hash_16k(&prefix));
         }
-        let has_unread = segments_read < nzb.files[i].segments.len();
+        let has_unread = segments_read < posting.len();
         parity[i] = reader.volume_set(0).is_some()
             || truncated_header_set(&data, reader.buffered(), has_unread, max_size).is_some();
-        bytes += reader.buffered();
+        bytes += admitted;
         let index = reader.index();
         for f in index.files {
             let key = (index.set_id, f.id);
-            if let Some(&at) = seen.get(&key) {
+            if let Some(&at) = by_id.get(&key) {
                 let previous = &mut files[at];
                 // A copy without the IFSC or Main packet lacks slices or their size;
                 // it does not disagree. The file ID binds the FileDesc name, so names
@@ -151,17 +206,18 @@ pub(super) async fn read_par2(
                     previous.0 = None;
                 }
             } else {
-                seen.insert(key, files.len());
+                by_id.insert(key, files.len());
                 files.push((index.set_id, index.slice_size, f));
             }
         }
     }
+    by_id.retain(|_, at| files[*at].0.is_some());
     // A skipped recovery volume of a set no index described may describe a matching
     // file too; its already buffered header shows the set without a download.
     let known: Vec<_> = files.iter().filter_map(|f| f.0).collect();
     let mut unread = false;
     for i in skipped {
-        let Some((data, file_size)) = par2(i) else {
+        let Some((data, file_size, _)) = par2(i) else {
             continue;
         };
         let set = if names::classify(nzb.files[i].name()) == Kind::Par2 {
@@ -184,6 +240,7 @@ pub(super) async fn read_par2(
     }
     Ok(Par2 {
         files,
+        by_id,
         parity,
         nonuniform,
         split_hashes,

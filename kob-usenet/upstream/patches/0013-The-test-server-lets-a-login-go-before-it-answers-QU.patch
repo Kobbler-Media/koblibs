@@ -1,17 +1,17 @@
-From 04469fdaeb46db2176212fa5071e26e8a1f46896 Mon Sep 17 00:00:00 2001
+From c086e0e889948ccbeb64f30023a3f7116d156af8 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sat, 26 Dec 2026 09:12:41 +1100
-Subject: [PATCH 14/14] The test server lets a login go before it answers QUIT
+Subject: [PATCH 13/14] The test server lets a login go before it answers QUIT
 
 ---
  crates/testkit/src/server.rs | 2 ++
  1 file changed, 2 insertions(+)
 
 diff --git a/crates/testkit/src/server.rs b/crates/testkit/src/server.rs
-index 7d90604b..f0b2d469 100644
+index b7ffca03..e27236b2 100644
 --- a/crates/testkit/src/server.rs
 +++ b/crates/testkit/src/server.rs
-@@ -1015,6 +1015,8 @@ async fn serve<S: AsyncRead + AsyncWrite>(
+@@ -1034,6 +1034,8 @@ async fn serve<S: AsyncRead + AsyncWrite>(
              "DATE" => write.write_all(b"111 20261013000000\r\n").await?,
              "QUIT" => {
                  limit.quits.fetch_add(1, Ordering::SeqCst);
@@ -21,5 +21,5 @@ index 7d90604b..f0b2d469 100644
                  match reply {
                      QuitReply::Closing => write.write_all(b"205 closing connection\r\n").await?,
 -- 
-2.56.1
+2.98.0
 

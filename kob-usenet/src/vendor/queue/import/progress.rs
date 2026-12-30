@@ -135,13 +135,18 @@ impl Progress {
         self.held.active_providers()
     }
 
-    pub(super) fn request(&self) {
+    pub(crate) fn request(&self) {
         let issued = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
         self.expected.fetch_max(issued, Ordering::Relaxed);
     }
 
-    pub(super) fn answer(&self) {
+    pub(crate) fn answer(&self) {
         self.answered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A probe expanded one file's layout check to its remaining articles.
+    pub(super) fn expect_more(&self, requests: usize) {
+        self.expected.fetch_add(requests as u64, Ordering::Relaxed);
     }
 
     /// Enters `step`, expecting `remaining` more requests after those already sent.

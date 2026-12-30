@@ -1,0 +1,144 @@
+From d1d555df8f806379159561bc7893c7f197761104 Mon Sep 17 00:00:00 2001
+From: kob <kob@invalid>
+Date: Wed, 30 Dec 2026 14:43:08 +1100
+Subject: [PATCH 14/14] A check does not queue behind one the provider is slow
+ to answer
+
+---
+ crates/nntp/src/pool.rs        | 28 +++++++++++++++--
+ crates/nntp/tests/held_stat.rs | 56 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 81 insertions(+), 3 deletions(-)
+ create mode 100644 crates/nntp/tests/held_stat.rs
+
+diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
+index 60d51f31..7cbfdca2 100644
+--- a/crates/nntp/src/pool.rs
++++ b/crates/nntp/src/pool.rs
+@@ -2643,6 +2643,7 @@ impl Pool {
+                 .budget_and_slots();
+             let (tx, load, ahead, connection) = match self
+                 .worker_with_budget(
++                    command,
+                     stream,
+                     fresh,
+                     &mut budget,
+@@ -2860,7 +2861,16 @@ impl Pool {
+             None => AdmissionBudget::new(false, None, Duration::ZERO),
+         };
+         match self
+-            .worker_with_budget(stream, fresh, &mut budget, None, None, None, None)
++            .worker_with_budget(
++                Command::Body,
++                stream,
++                fresh,
++                &mut budget,
++                None,
++                None,
++                None,
++                None,
++            )
+             .await?
+         {
+             WorkerStep::Worker(worker) => Ok(worker),
+@@ -2873,6 +2883,7 @@ impl Pool {
+     #[allow(clippy::too_many_arguments)] // Private helper threading per-attempt state without allocating a wrapper struct.
+     async fn worker_with_budget(
+         &self,
++        command: Command,
+         stream: bool,
+         fresh: Option<Fresh>,
+         budget: &mut AdmissionBudget<'_>,
+@@ -2955,7 +2966,9 @@ impl Pool {
+                 let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
+                 // A reader waits for this fetch. Sockets that owe test replies hold it back
+                 // until those are read, so their backlog says too little: count load then.
+-                let soonest = stream
++                // A STAT brings no bytes to measure a backlog by, so a stuck one would draw others.
++                let soonest = command == Command::Body
++                    && stream
+                     && !is_fresh
+                     && deadline.is_some()
+                     && !state.workers.iter().any(owes_diagnostic);
+@@ -6320,7 +6333,16 @@ mod tests {
+         held.push(Load::watched(short_load, &pool.changed));
+         let choose = async |demand: Demand| {
+             let mut budget = AdmissionBudget::new(true, Some(&demand), STREAM_WAIT);
+-            let step = pool.worker_with_budget(true, None, &mut budget, None, None, None, None);
++            let step = pool.worker_with_budget(
++                Command::Body,
++                true,
++                None,
++                &mut budget,
++                None,
++                None,
++                None,
++                None,
++            );
+             match step.await {
+                 Ok(WorkerStep::Worker((_, _, ahead, id))) => (ahead, id),
+                 _ => panic!("no worker"),
+diff --git a/crates/nntp/tests/held_stat.rs b/crates/nntp/tests/held_stat.rs
+new file mode 100644
+index 00000000..d1d6280f
+--- /dev/null
++++ b/crates/nntp/tests/held_stat.rs
+@@ -0,0 +1,56 @@
++#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
++
++//! A check the provider is slow to answer.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload};
++use infinidysk_testkit::{Corpus, LoopbackServer};
++use tokio::task::JoinSet;
++
++#[tokio::test]
++async fn a_check_stuck_at_the_provider_holds_up_no_other() {
++    let corpus = Corpus::generate(1, 13, 1_000);
++    let server = LoopbackServer::start(corpus.articles.clone())
++        .await
++        .unwrap();
++    let endpoint = Endpoint::new(
++        "127.0.0.1",
++        server.addr().port(),
++        TlsMode::Plain,
++        None,
++        Duration::from_secs(5),
++    )
++    .unwrap();
++    let config = PoolConfig {
++        max_connections: 4,
++        pipeline_depth: 2,
++        idle_timeout: Duration::from_secs(5),
++        min_connections: 0,
++    };
++    let client = Arc::new(Client::new([Provider {
++        pool: Pool::new(endpoint, config, Downloads::new(8)).unwrap(),
++        key: "a".into(),
++        name: "a".into(),
++        priority: 0,
++        backbone: None,
++    }]));
++    client.prewarm(4).await;
++    for _ in 0..20 {
++        let _held = server.hold_stat(&corpus.articles[7].message_id);
++        let mut checks = JoinSet::new();
++        for article in &corpus.articles {
++            let (client, id) = (Arc::clone(&client), article.message_id.clone());
++            checks.spawn(async move { client.provider_stat(&id, Workload::Stream, None).await });
++        }
++        for _ in 1..corpus.articles.len() {
++            tokio::time::timeout(Duration::from_secs(1), checks.join_next())
++                .await
++                .expect("only the held check waits")
++                .unwrap()
++                .unwrap()
++                .unwrap();
++        }
++    }
++}
+-- 
+2.98.0
+

@@ -26,12 +26,14 @@ postcard = { version = "1.2.0", default-features = false, features = ["use-std"]
 quick-xml = "0.43.0"
 quick_cache = { version = "0.8.0", default-features = false }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"], optional = true }
+# Pinned as upstream does: unsafe SIMD kernels in a pre-1.0 crate.
+reedsolomon-rs = { version = "=0.6.1", default-features = false }
 regex = "1.13.2"
 rustls = "0.23.49"
 serde = { version = "1.0.230", features = ["derive"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
-simd-yenc = "0.2.0"
+simd-yenc = "0.2.1"
 socket2 = "0.6.7"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }

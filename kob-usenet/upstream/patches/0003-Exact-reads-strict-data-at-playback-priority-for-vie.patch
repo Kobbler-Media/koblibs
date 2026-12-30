@@ -1,7 +1,7 @@
-From 5db0d11aece4647088db5e17ede2a81d6ea7c3f3 Mon Sep 17 00:00:00 2001
+From 178bae4d9d00aca524d4c5de3a3e71c8e11b648c Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:50:15 +1100
-Subject: [PATCH 4/9] Exact reads: strict data at playback priority, for
+Subject: [PATCH 03/14] Exact reads: strict data at playback priority, for
  viewers and copies made ahead of them
 
 ---
@@ -13,10 +13,10 @@ Subject: [PATCH 4/9] Exact reads: strict data at playback priority, for
  create mode 100644 crates/stream/tests/exact.rs
 
 diff --git a/crates/stream/src/early.rs b/crates/stream/src/early.rs
-index 2f520f6f..5c809138 100644
+index c384c35a..7b2bca80 100644
 --- a/crates/stream/src/early.rs
 +++ b/crates/stream/src/early.rs
-@@ -224,7 +224,7 @@ impl SegmentReader {
+@@ -262,7 +262,7 @@ impl SegmentReader {
          if self.early.mode == ReadAheadHedge::Off {
              return;
          }
@@ -26,10 +26,10 @@ index 2f520f6f..5c809138 100644
          }
          let last = self.early.last.replace(index);
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 25ac8fe7..8d082ab7 100644
+index 96a98481..dc16d611 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
-@@ -541,6 +541,14 @@ enum WindowState {
+@@ -619,6 +619,14 @@ enum WindowState {
      Steady,
  }
  
@@ -41,10 +41,10 @@ index 25ac8fe7..8d082ab7 100644
 +    Ahead,
 +}
 +
- /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
- /// flight ahead of the read position; a seek inside that window keeps them.
+ /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. A seek inside the current window
+ /// keeps the segments already in flight.
  pub struct SegmentReader {
-@@ -550,6 +558,8 @@ pub struct SegmentReader {
+@@ -630,6 +638,8 @@ pub struct SegmentReader {
      prewarm: bool,
      /// Background-priority reads that fail instead of filling, padding or cutting.
      strict: bool,
@@ -53,15 +53,15 @@ index 25ac8fe7..8d082ab7 100644
      /// Whether segments wait for decoding to finish and any posted CRC to validate before
      /// any bytes are served.
      delivery: ArticleDelivery,
-@@ -624,6 +634,7 @@ impl SegmentReader {
-             prefetch,
+@@ -707,6 +717,7 @@ impl SegmentReader {
+             sequential_prefetch: prefetch,
              prewarm: true,
              strict: false,
 +            rank: None,
              delivery: ArticleDelivery::Streamed,
              budget: None,
              cache: None,
-@@ -678,6 +689,24 @@ impl SegmentReader {
+@@ -772,6 +783,24 @@ impl SegmentReader {
          self
      }
  
@@ -86,7 +86,7 @@ index 25ac8fe7..8d082ab7 100644
      /// Waits for each article to finish decoding and validate any posted CRC before
      /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
      /// gap handling. Stops any in-flight partial streams while keeping served ranges for
-@@ -795,6 +824,7 @@ impl SegmentReader {
+@@ -894,6 +923,7 @@ impl SegmentReader {
              report: self.report.clone(),
              access: self.access.clone(),
              gaps: self.gaps.clone(),
@@ -94,9 +94,9 @@ index 25ac8fe7..8d082ab7 100644
              omitted: self.layout.omitted.get(&index).copied(),
              item: self.item.clone(),
              speculative: false,
-@@ -1024,28 +1054,29 @@ impl SegmentReader {
-         // The segment being read is always fetched, even past the range end.
-         let end = self.end.max(read_index + 1).min(self.layout.segments.len());
+@@ -1145,28 +1175,29 @@ impl SegmentReader {
+             }
+         }
          while self.next < end && self.next - self.head < ahead {
 -            let (client, layout, cache, hole, index, strict) = (
 +            let (client, layout, cache, hole, index, strict, analysis) = (
@@ -128,7 +128,7 @@ index 25ac8fe7..8d082ab7 100644
                  let demand = Demand::read_ahead();
                  let blocker = demand.block();
                  (
-@@ -1140,7 +1171,7 @@ impl SegmentReader {
+@@ -1261,7 +1292,7 @@ impl SegmentReader {
                          watch: self.watch.clone(),
                      }
                  });
@@ -137,7 +137,7 @@ index 25ac8fe7..8d082ab7 100644
              let probe = self.probe(index, wait.clone(), false);
              probe.step(Step::Queued);
              // Bodies stream in once armed below, so a segment is readable before it
-@@ -1295,7 +1326,7 @@ impl SegmentReader {
+@@ -1417,7 +1448,7 @@ impl SegmentReader {
          armed: bool,
          previous: Option<Partial>,
      ) -> (Option<Progress>, Option<Partial>) {
@@ -146,7 +146,7 @@ index 25ac8fe7..8d082ab7 100644
              return (None, None);
          }
          if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
-@@ -1339,7 +1370,7 @@ impl SegmentReader {
+@@ -1461,7 +1492,7 @@ impl SegmentReader {
              ..hole
          };
          let demand = Demand::read_ahead();
@@ -155,7 +155,7 @@ index 25ac8fe7..8d082ab7 100644
          let task = infinidysk_nntp::spawn_named("playback-fetch", {
              let demand = demand.clone();
              async move {
-@@ -1386,7 +1417,7 @@ impl SegmentReader {
+@@ -1508,7 +1539,7 @@ impl SegmentReader {
              partial,
              urgent: None,
              demand: Some(demand),
@@ -164,7 +164,7 @@ index 25ac8fe7..8d082ab7 100644
              wait,
          });
          cx.waker().wake_by_ref();
-@@ -1401,6 +1432,7 @@ impl SegmentReader {
+@@ -1523,6 +1554,7 @@ impl SegmentReader {
          }
          let racing = self.early_target() == Some(self.head);
          let now = Instant::now();
@@ -172,7 +172,7 @@ index 25ac8fe7..8d082ab7 100644
          let head = self
              .pending
              .front_mut()
-@@ -1408,7 +1440,8 @@ impl SegmentReader {
+@@ -1530,7 +1562,8 @@ impl SegmentReader {
          if let Some(urgent) = head.urgent.take() {
              urgent.notify_one();
          }
@@ -182,7 +182,7 @@ index 25ac8fe7..8d082ab7 100644
              && let Some(demand) = &head.demand
              && !head.task.is_finished()
          {
-@@ -1522,7 +1555,7 @@ impl SegmentReader {
+@@ -1644,7 +1677,7 @@ impl SegmentReader {
                  }
              }
          }
@@ -191,16 +191,16 @@ index 25ac8fe7..8d082ab7 100644
              return Poll::Pending;
          }
          // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
-@@ -1712,7 +1745,7 @@ impl SegmentReader {
-             .expect("poll_head completed the queued head");
+@@ -1835,7 +1868,7 @@ impl SegmentReader {
          self.head += 1;
+         self.deferred = None;
          if let Err(error) = &result
 -            && !self.strict
 +            && !self.analysis()
              && is_transient(error)
          {
              // No later completion can expose a trickle at the range end. Retry a
-@@ -2146,6 +2179,8 @@ struct Hole {
+@@ -2273,6 +2306,8 @@ struct Hole {
      report: Option<Report>,
      access: Option<Access>,
      gaps: Option<Arc<Gaps>>,
@@ -209,7 +209,7 @@ index 25ac8fe7..8d082ab7 100644
      omitted: Option<Omitted>,
      item: Option<Arc<str>>,
      /// A hedge racing a live fetch: a copy posted somewhere else fails the hedge instead
-@@ -2174,7 +2209,7 @@ async fn fetch(
+@@ -2301,7 +2336,7 @@ async fn fetch(
      hole: &Hole,
      mode: Mode,
  ) -> io::Result<(Bytes, bool, bool)> {
@@ -396,7 +396,7 @@ index 00000000..22f114d2
 +    assert!(rest.len() < SIZE);
 +}
 diff --git a/crates/vfs/src/reader.rs b/crates/vfs/src/reader.rs
-index 7a79074f..e8690f4a 100644
+index def78037..df4e3fd9 100644
 --- a/crates/vfs/src/reader.rs
 +++ b/crates/vfs/src/reader.rs
 @@ -13,7 +13,7 @@ use infinidysk_core::wait::Watch;
@@ -408,7 +408,7 @@ index 7a79074f..e8690f4a 100644
  };
  use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
  
-@@ -305,6 +305,23 @@ impl Reader {
+@@ -346,6 +346,23 @@ impl Reader {
          }
      }
  
@@ -433,5 +433,5 @@ index 7a79074f..e8690f4a 100644
      /// any bytes.
      #[must_use]
 -- 
-2.56.1
+2.98.0
 

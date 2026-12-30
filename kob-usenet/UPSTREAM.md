@@ -7,7 +7,7 @@ and rewrites crate paths (it stops if upstream text it rewrites has changed). Ne
 generated files by hand; change a patch (or add one) and regenerate. CI regenerates and fails
 on any difference.
 
-Pin: 81de7c813b3bd56e86bfc3fdd8183606cec69a10
+Pin: 2cd4c64ee22da9a1f0e234f6f84f6b9eac01862f
 Upstream: https://github.com/infinidysk/infinidysk (MIT, `src/vendor/LICENSE-infinidysk`)
 SuperFork audited: 562650cfaa5914edeb7234f7028b9872133a5020 (https://github.com/johoja12/infinidysk)
 
@@ -22,7 +22,8 @@ SuperFork audited: 562650cfaa5914edeb7234f7028b9872133a5020 (https://github.com/
 
 - `crate::` and `infinidysk_*` paths rewritten to `crate::vendor::<module>`.
 - `nntp`: `catalog.rs` and its `build.rs` provider catalogue dropped.
-- `queue/import.rs`: `infinidysk_db::FirstCheck` replaced by the stub in `vendor/stubs.rs`.
+- `queue/import.rs`: `infinidysk_db::FirstCheck` and `repair::Committed` replaced by stubs in
+  `vendor/stubs.rs`.
 - `vfs`: a local `Error` (no database variant); `Reader::new` made public; `live::LiveReader`, the
   database-backed reader of files still importing, is an uninhabited stub; the disk pins of
   upstream's library are cut from `reader.rs`.
@@ -36,29 +37,29 @@ One change each, in the order they apply. All are ours and candidates to offer u
 
 | # | Change | Why upstream alone is not enough |
 |---|---|---|
-| 1 | The next request goes out while the current reply is being read | A connection sat idle for a round trip between articles: 61–86 MB/s against 91 |
-| 2 | While someone watches, up to four idle connections get a STAT every 250 ms, and downloads leave them free | A provider restarts TCP slow start on an idle connection, so a seek took 0.84 s instead of 0.42 |
-| 3 | One spare connection stays warm beside a download that fills the pool | Pressing play during a download took 2.3 s |
-| 4 | `SegmentReader::with_exact(Rank)`: reads that fail instead of filling a gap, at playback priority, or after it for a copy made ahead | Upstream's strict reads are background work, and its playback fills gaps with zeros |
-| 5 | `Client::with_strict_levels`: a level is asked only for articles every provider above it lacks | A primary that is down or slow would spend a paid backup account |
-| 6 | `Endpoint::with_family` | The IPv4/IPv6 preference of a server |
-| 7 | `Rules::workload` and `concurrency`, `Output::crc32`, `Inspection::blocked` and `only_blocked` | A viewer waits on a stream import; the downloader checks members and refuses executable-only releases early |
-| 8 | `Expect::of_parts` and `Segments::total`: an article must belong to a post with that many parts | One id can name another file's article of the same place and size (#1915), which was served as this one |
-| 9 | Read-ahead past the first four articles, and every copy made ahead, also leaves the warm connections free, up to an eighth of the pool | The first seek beside a cache-ahead that fills the line took 4.7 s instead of 1.6 |
-| 10 | `Client::with_pace`: providers on one level are ranked by measured response time, a stalled one gets only probes, and an article stuck on it is asked of a quick peer | Upstream balances by load and demotes for playback only, so a provider that accepted requests and never answered held a download at 1 MB/s beside idle accounts |
-| 11 | `Rules::read_ahead`: an import asks for each file's last article and a RAR volume's later headers while the first articles are on their way | Each step waited for its slowest article, so pressing play took 5–9 s, a third to two thirds of it on steps that could overlap |
-| 12 | `Client::is_doubted`: whether some provider already said an article is gone | A miss is final only once every provider has said so, which takes seconds; a check before playback waits that long only for articles in doubt |
-| 13 | A fetch looks in memory once more before asking a provider | An article that landed between a reader's look in memory and its look for a fetch to join was fetched again |
-| 14 | testkit: the server lets a login go before it answers QUIT | It counted a login the client had already replaced, one over the account's limit |
+| 1 | While someone watches, up to four idle connections get a STAT every 250 ms, and downloads leave them free | A provider restarts TCP slow start on an idle connection, so a seek took 0.84 s instead of 0.42 |
+| 2 | One spare connection stays warm beside a download that fills the pool | Pressing play during a download took 2.3 s |
+| 3 | `SegmentReader::with_exact(Rank)`: reads that fail instead of filling a gap, at playback priority, or after it for a copy made ahead | Upstream's strict reads are background work, and its playback fills gaps with zeros |
+| 4 | `Client::with_strict_levels`: a level is asked only for articles every provider above it lacks | A primary that is down or slow would spend a paid backup account |
+| 5 | `Endpoint::with_family` | The IPv4/IPv6 preference of a server |
+| 6 | `Rules::workload` and `concurrency`, `Output::crc32`, `Inspection::blocked` and `only_blocked` | A viewer waits on a stream import; the downloader checks members and refuses executable-only releases early |
+| 7 | `Expect::of_parts` and `Segments::total`: an article must belong to a post with that many parts | One id can name another file's article of the same place and size (#1915), which was served as this one |
+| 8 | Read-ahead past the first four articles, and every copy made ahead, also leaves the warm connections free, up to an eighth of the pool | The first seek beside a cache-ahead that fills the line took 4.7 s instead of 1.6 |
+| 9 | `Client::with_pace`: providers on one level are ranked by measured response time, a stalled one gets only probes, and an article stuck on it is asked of a quick peer | Upstream balances by load and demotes for playback only, so a provider that accepted requests and never answered held a download at 1 MB/s beside idle accounts |
+| 10 | `Rules::read_ahead`: an import asks for each file's last article and a RAR volume's later headers while the first articles are on their way | Each step waited for its slowest article, so pressing play took 5–9 s, a third to two thirds of it on steps that could overlap |
+| 11 | `Client::is_doubted`: whether some provider already said an article is gone | A miss is final only once every provider has said so, which takes seconds; a check before playback waits that long only for articles in doubt |
+| 12 | A fetch looks in memory once more before asking a provider | An article that landed between a reader's look in memory and its look for a fetch to join was fetched again |
+| 13 | testkit: the server lets a login go before it answers QUIT | It counted a login the client had already replaced, one over the account's limit |
+| 14 | A STAT goes to the connection with the fewest requests, not the one with the fewest bytes to come | A STAT brings no bytes, so a connection stuck on a slow one looked free and drew the next checks |
+
 `Segments::total` is not in upstream's blob format; `src/store.rs` keeps it beside the blob.
 
-Before pin `81de7c81` this was a scheduler of our own in 62 changes. Upstream's scheduler with
-1–3 and 9 seeks as fast or faster and keeps downloads at full speed while someone watches, so
-ours was dropped. Also dropped: skipping a provider per article by its retention (an import is
-still refused when no provider's retention reaches it), pools that survive a settings change
-(`Client::retire` keeps the account's limit now), per-job connection lanes, and streaming a
-large article with its yEnc structure checked (4 streams it as upstream does, and
-`src/distrust.rs` has a release that failed read whole).
+Dropped so far: a scheduler of our own in 62 changes, once upstream's with 1, 2 and 8 sought as
+fast; skipping a provider per article by its retention (an import is still refused when no
+provider's retention reaches it); pools that survive a settings change (`Client::retire` keeps
+the account's limit now); per-job connection lanes; streaming a large article with its yEnc
+structure checked (3 streams it as upstream does, and `src/distrust.rs` has a release that
+failed read whole); sending the next request while a reply is being read, which upstream does.
 
 ## Monthly sync
 

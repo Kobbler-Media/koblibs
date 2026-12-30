@@ -59,25 +59,27 @@ async fn an_omitted_repair_must_match_its_exact_posted_range_and_file_length() {
 }
 
 #[tokio::test]
-async fn damaged_local_bytes_do_not_mask_a_definitive_health_miss() {
+async fn damaged_local_bytes_do_not_mask_a_definitive_miss_outside_playback() {
     let server = LoopbackServer::start([]).await.unwrap();
     let client = Client::new([provider(server.addr().port(), 0, None, &Downloads::new(1))]);
     client.set_repairs(Box::new(|_| {
         Some(Box::pin(async { Err(Error::DamagedRepair(0)) }))
     }));
-    // Distinct IDs keep a cached miss from answering a later check.
-    assert!(matches!(
-        client
-            .body("missing-body@test", Workload::Health, None)
-            .await,
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        client
-            .stat("missing-stat@test", Workload::Health, None)
-            .await,
-        Err(Error::NotFound)
-    ));
+    for workload in [Workload::Health, Workload::Queue] {
+        // Distinct IDs keep a cached miss from answering a later check.
+        assert!(matches!(
+            client
+                .body(&format!("body-{workload:?}@test"), workload, None)
+                .await,
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            client
+                .stat(&format!("stat-{workload:?}@test"), workload, None)
+                .await,
+            Err(Error::NotFound)
+        ));
+    }
     assert!(matches!(
         client
             .body("missing-stream@test", Workload::Stream, None)
@@ -602,6 +604,57 @@ fn corrupted(article: &Article) -> Article {
     article
 }
 
+/// Repair and the one-time importers read an article by its posted file size: a copy without
+/// one is corrupt to them, so the next provider is asked. Other readers take it.
+#[tokio::test]
+async fn readers_that_need_the_file_size_pass_over_a_copy_without_it() {
+    let whole = kob_usenet::vendor::testkit::post("s", "a.bin", &[7; 100], 100).remove(0);
+    let id = whole.message_id.as_str();
+    let header = |size: &str| {
+        let mut article = whole.clone();
+        let wire = &mut article.wire;
+        let at = wire.windows(9).position(|w| w == b" size=100").unwrap();
+        wire.splice(at..at + 9, size.bytes());
+        article
+    };
+    let mut empty = whole.clone();
+    empty.wire = b"=ybegin line=128 name=a.bin\r\n=yend size=0\r\n.\r\n".to_vec();
+    let sized = LoopbackServer::start([whole.clone()]).await.unwrap();
+    // `(first provider's copy, whether it posts a size)`.
+    for (first, posts_size) in [
+        (header(""), false),
+        (empty, false),
+        (header(" size=0"), true),
+    ] {
+        let first = LoopbackServer::start([first]).await.unwrap();
+        let downloads = Downloads::new(4);
+        let alone = Client::new([provider(first.addr().port(), 0, None, &downloads)]);
+        let both = Client::new([
+            provider(first.addr().port(), 0, None, &downloads),
+            provider(sized.addr().port(), 1, None, &downloads),
+        ]);
+        assert_eq!(body(&both, id).await.unwrap().file_size, 0);
+        for (client, rescued) in [(&alone, false), (&both, true)] {
+            for result in [
+                client.sized_body(id).await,
+                client.migration_body(id).await,
+                client.repair_body(id, None, None, None).await,
+                client
+                    .provider_body_placed_within(id, Workload::Health, None, None, None)
+                    .await,
+            ] {
+                if posts_size {
+                    assert_eq!(result.unwrap().file_size, 0);
+                } else if rescued {
+                    assert_eq!(result.unwrap().file_size, 100);
+                } else {
+                    std::assert_matches!(result, Err(Error::Yenc("missing =ybegin size")));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Dropping,
@@ -908,6 +961,16 @@ async fn fragmented_part_headers_preserve_identity_checks() {
     ];
     check_identity(split.clone(), data, Expect::at(begin), Expect::at(0)).await;
     check_identity(split, data, exact, Expect::exact(begin, len - 1)).await;
+
+    // Swapped `=ypart` (`begin > end`): withholds progress until end-of-body confirms
+    // `decoded == begin - end + 1`, fails with Placement on wrong Expect without sending
+    // progress, and keeps the connection reusable for the next reply.
+    let swapped_part = format!("=ypart begin={size} end={}\r\n", begin + 1);
+    let swapped_split = vec![
+        [&head[..], swapped_part.as_bytes(), &tail[..32]].concat(),
+        tail[32..].to_vec(),
+    ];
+    check_identity(swapped_split, data, exact, Expect::at(0)).await;
 
     // No `=ypart`: the offset is 0, checked at the first decoded byte.
     let data = b"abcdefgh";
@@ -1913,6 +1976,17 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
         client.migration_body(missing_id).await,
         Err(Error::QuotaExhausted)
     );
+    // Neither can a repair, while other provider-only reads keep the plain answer.
+    std::assert_matches!(
+        client.repair_body(missing_id, None, None, None).await,
+        Err(Error::PartialQuota(answer)) if matches!(*answer, Error::NotFound)
+    );
+    std::assert_matches!(
+        client
+            .provider_body_within(missing_id, Workload::Health, None, None)
+            .await,
+        Err(Error::NotFound)
+    );
     assert_eq!(empty.body_commands(), 1);
     assert_eq!(full.body_commands(), 0);
 
@@ -1945,7 +2019,11 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
         client.migration_body(missing_id).await,
         Err(Error::QuotaExhausted)
     );
-    assert_eq!(corrupt.body_commands(), 2);
+    std::assert_matches!(
+        client.repair_body(missing_id, None, None, None).await,
+        Err(Error::PartialQuota(answer)) if matches!(*answer, Error::CrcMismatch { .. })
+    );
+    assert_eq!(corrupt.body_commands(), 3);
     assert_eq!(full.body_commands(), 0);
 
     // 3. Multiple exhausted providers with no healthy provider return QuotaExhausted.

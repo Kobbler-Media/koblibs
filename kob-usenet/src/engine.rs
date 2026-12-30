@@ -24,6 +24,7 @@ use crate::vendor::core::trace::{Causes, Trace};
 use crate::vendor::nntp::{ProviderStats, Workload};
 use crate::vendor::queue::import::{Error as ImportError, Imported, Progress, Rules, import};
 use crate::vendor::queue::nzb;
+use crate::vendor::stubs::repair::Committed;
 use crate::{Error, ImportMode, Purpose, verify};
 use admission::Admission;
 use locks::KeyedLocks;
@@ -171,7 +172,7 @@ impl Engine {
                 None,
                 None,
                 false,
-                &[],
+                &Committed::default(),
             )
             .await
         };

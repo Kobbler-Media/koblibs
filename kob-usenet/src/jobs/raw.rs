@@ -223,6 +223,7 @@ fn unlisted(number: i64, bytes: u32) -> nzb::Segment {
         id: String::new(),
         bytes,
         number,
+        disputed: false,
     }
 }
 
@@ -312,6 +313,7 @@ mod tests {
                     id: format!("{n}@x"),
                     bytes: 100,
                     number: n as i64 + 1,
+                    disputed: false,
                 })
                 .collect(),
             gap: false,

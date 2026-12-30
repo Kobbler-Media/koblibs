@@ -1,7 +1,7 @@
-From 48e9b808760e1c7b7aa44099516edcf395dd6fe8 Mon Sep 17 00:00:00 2001
+From 5633ff21b2d909d553ff39bf3014cf9d2766d967 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sat, 26 Dec 2026 02:29:22 +1100
-Subject: [PATCH 12/12] A caller can tell that some provider lacks an article
+Subject: [PATCH 11/14] A caller can tell that some provider lacks an article
  before all have answered
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 12/12] A caller can tell that some provider lacks an article
  1 file changed, 8 insertions(+)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index e3b379d5..23223b03 100644
+index cdb4917c..25062a35 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -629,6 +629,14 @@ impl Client {
@@ -28,5 +28,5 @@ index e3b379d5..23223b03 100644
      #[must_use]
      pub fn provider_names(&self) -> Vec<String> {
 -- 
-2.56.1
+2.98.0
 

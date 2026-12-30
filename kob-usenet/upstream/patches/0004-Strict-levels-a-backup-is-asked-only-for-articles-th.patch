@@ -1,7 +1,7 @@
-From c62fd5dee50b03443717b448a6552d577fc5c3cf Mon Sep 17 00:00:00 2001
+From 29bdfa2f40f9d54757c3c08ada41505110a5efd6 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:51:32 +1100
-Subject: [PATCH 5/9] Strict levels: a backup is asked only for articles the
+Subject: [PATCH 04/14] Strict levels: a backup is asked only for articles the
  levels above lack
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH 5/9] Strict levels: a backup is asked only for articles the
  create mode 100644 crates/nntp/tests/strict_levels.rs
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index ddbf38eb..9e366b05 100644
+index e42c52f7..133b1adc 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -85,6 +85,7 @@ pub struct Client {
@@ -46,7 +46,7 @@ index ddbf38eb..9e366b05 100644
      /// Live utilization and sharding metrics for the dedicated NNTP I/O runtime, if enabled.
      #[must_use]
      pub fn io_runtime_stats(&self) -> Option<IoRuntimeStats> {
-@@ -1266,6 +1277,10 @@ impl Client {
+@@ -1307,6 +1318,10 @@ impl Client {
          let providers = self.providers.try_read().ok()?;
          let entry = providers.iter().find(|e| e.id == provider)?;
          let pool = &entry.provider.pool;
@@ -57,7 +57,7 @@ index ddbf38eb..9e366b05 100644
          if self.missing.contains(entry.group(), message_id) {
              return None;
          }
-@@ -1617,6 +1632,11 @@ impl Client {
+@@ -1661,6 +1676,11 @@ impl Client {
                          }
                      }
                  }
@@ -190,5 +190,5 @@ index 00000000..149b1860
 +    assert_eq!(backup.body_commands(), 0);
 +}
 -- 
-2.56.1
+2.98.0
 

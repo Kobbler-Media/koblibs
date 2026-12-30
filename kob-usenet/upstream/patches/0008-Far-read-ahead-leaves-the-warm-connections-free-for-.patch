@@ -1,8 +1,8 @@
-From 49420c67821a814dd00b9b9bc55c85b328abcf26 Mon Sep 17 00:00:00 2001
+From 8a41444d7f58f6008e1e0a703a904402f2cad200 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 13:27:35 +1100
-Subject: [PATCH] Far read-ahead leaves the warm connections free for the next
- seek
+Subject: [PATCH 08/14] Far read-ahead leaves the warm connections free for the
+ next seek
 
 ---
  crates/nntp/src/downloads.rs | 19 +++++++++++++
@@ -13,10 +13,10 @@ Subject: [PATCH] Far read-ahead leaves the warm connections free for the next
  5 files changed, 91 insertions(+), 6 deletions(-)
 
 diff --git a/crates/nntp/src/downloads.rs b/crates/nntp/src/downloads.rs
-index f22dc475..ae4e8491 100644
+index e3c50bf4..d5286f3f 100644
 --- a/crates/nntp/src/downloads.rs
 +++ b/crates/nntp/src/downloads.rs
-@@ -61,6 +61,8 @@ pub struct Demand(Arc<DemandInner>);
+@@ -62,6 +62,8 @@ pub struct Demand(Arc<DemandInner>);
  
  #[derive(Debug)]
  struct DemandInner {
@@ -25,7 +25,7 @@ index f22dc475..ae4e8491 100644
      blockers: AtomicUsize,
      unramped: AtomicBool,
      promoted: Notify,
-@@ -148,7 +150,19 @@ impl Demand {
+@@ -151,7 +153,19 @@ impl Demand {
      /// A speculative stream read-ahead fetch; promotes while any [`Blocker`] is held.
      #[must_use]
      pub fn read_ahead() -> Self {
@@ -45,7 +45,7 @@ index f22dc475..ae4e8491 100644
              blockers: AtomicUsize::new(0),
              unramped: AtomicBool::new(false),
              promoted: Notify::new(),
-@@ -163,6 +177,7 @@ impl Demand {
+@@ -166,6 +180,7 @@ impl Demand {
      #[must_use]
      pub fn blocking() -> Self {
          Self(Arc::new(DemandInner {
@@ -53,7 +53,7 @@ index f22dc475..ae4e8491 100644
              blockers: AtomicUsize::new(1),
              unramped: AtomicBool::new(true),
              promoted: Notify::new(),
-@@ -245,6 +260,10 @@ impl Demand {
+@@ -248,6 +263,10 @@ impl Demand {
          self.0.blockers.load(Ordering::Acquire) > 0
      }
  
@@ -65,10 +65,10 @@ index f22dc475..ae4e8491 100644
      /// Changes only when a new blocking interval starts after a demotion (`0 -> 1`).
      #[cfg(test)]
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 91f66705..7f703f9f 100644
+index f9dafc05..2e171dcb 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -2816,6 +2816,7 @@ impl Pool {
+@@ -2862,6 +2862,7 @@ impl Pool {
              let fallback_armed = fresh.is_some_and(|f| now >= f.fallback_at);
              let mut changed = pin!(self.changed.notified());
              changed.as_mut().enable();
@@ -76,7 +76,7 @@ index 91f66705..7f703f9f 100644
              let (reserved, live, usable_live, rerun, defer_bg, held, peer_wake) = {
                  let mut state = self.lock();
                  if state.closing || self.retired.is_cancelled() {
-@@ -2873,7 +2874,11 @@ impl Pool {
+@@ -2921,7 +2922,11 @@ impl Pool {
                  }
                  // Downloads add nothing to a few sockets, which drain and stand idle for the
                  // next seek. A cold idle one is no use to it: they take that instead.
@@ -89,9 +89,9 @@ index 91f66705..7f703f9f 100644
                  let left_alone: Vec<u32> = if kept == 0 {
                      Vec::new()
                  } else {
-@@ -2909,7 +2914,7 @@ impl Pool {
-                         let effective_load = load.saturating_add(usize::from(indebted));
-                         let yield_idle = reserve_for_fresh && load == 0;
+@@ -2966,7 +2971,7 @@ impl Pool {
+                             backlog => backlog,
+                         };
                          // Playback takes a warm idle socket first, downloads a cold one.
 -                        let other_warmth = playing && load == 0 && is_warm(&w.link) != stream;
 +                        let other_warmth = playing && load == 0 && is_warm(&w.link) != viewing;
@@ -115,7 +115,7 @@ index 52f306d2..766dd939 100644
          self.kept.load(Ordering::Relaxed) > self.wanted()
      }
 diff --git a/crates/stream/src/lib.rs b/crates/stream/src/lib.rs
-index 8d082ab7..7f37a9ea 100644
+index dc16d611..c31396ff 100644
 --- a/crates/stream/src/lib.rs
 +++ b/crates/stream/src/lib.rs
 @@ -59,6 +59,9 @@ const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -128,7 +128,7 @@ index 8d082ab7..7f37a9ea 100644
  /// Reads shorter than this (to end of file) do not prewarm connections.
  const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
  /// A head fetch slower than this multiple of the reader's median fetch time, and at
-@@ -1088,7 +1091,11 @@ impl SegmentReader {
+@@ -1209,7 +1212,11 @@ impl SegmentReader {
                      Some(blocker),
                  )
              } else {
@@ -141,7 +141,7 @@ index 8d082ab7..7f37a9ea 100644
                  (
                      Mode::Stream {
                          demand: demand.clone(),
-@@ -1369,7 +1376,7 @@ impl SegmentReader {
+@@ -1491,7 +1498,7 @@ impl SegmentReader {
              expect: ExpectPolicy::Head(Arc::clone(&expect)),
              ..hole
          };
@@ -226,5 +226,5 @@ index 22f114d2..d286f376 100644
 +    }
 +}
 -- 
-2.56.1
+2.98.0
 

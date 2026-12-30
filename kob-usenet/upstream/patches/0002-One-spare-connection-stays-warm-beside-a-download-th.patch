@@ -1,22 +1,22 @@
-From 055c2ab8fa31457fcb94b5c7fb8b82ca1f770704 Mon Sep 17 00:00:00 2001
+From 87f19b8685ee7282e36798c7f9907f004b9a4684 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:14:29 +1100
-Subject: [PATCH 3/9] One spare connection stays warm beside a download that
+Subject: [PATCH 02/14] One spare connection stays warm beside a download that
  fills the pool
 
 ---
- crates/nntp/src/pool.rs        | 29 ++++++++++++------
+ crates/nntp/src/pool.rs        | 30 ++++++++++++------
  crates/nntp/src/warm.rs        | 40 ++++++++++++++++++------
  crates/nntp/tests/keep_warm.rs | 56 ++++++++++++++++++++++++++++------
- 3 files changed, 97 insertions(+), 28 deletions(-)
+ 3 files changed, 98 insertions(+), 28 deletions(-)
 
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 6380c649..91f66705 100644
+index 1dbcccec..f9dafc05 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -2868,26 +2868,33 @@ impl Pool {
-                 // spend shared download bandwidth draining abandoned diagnostic replies.
-                 let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
+@@ -2916,27 +2916,35 @@ impl Pool {
+                     && deadline.is_some()
+                     && !state.workers.iter().any(owes_diagnostic);
                  let playing = self.warm.playing();
 -                // Downloads add nothing to the least busy sockets while someone watches, so
 -                // those drain and stand idle for the next seek.
@@ -35,6 +35,7 @@ index 6380c649..91f66705 100644
                          .workers
                          .iter()
 -                        .map(|w| (w.load.load(Ordering::Relaxed), !is_warm(&w.link), w.link.id))
++                        .filter(|w| w.is_writable())
 +                        .map(|w| {
 +                            let load = w.load.load(Ordering::Relaxed);
 +                            (load == 0 && !is_warm(&w.link), load, w.link.id)
@@ -49,12 +50,13 @@ index 6380c649..91f66705 100644
                      .workers
                      .iter()
                      .enumerate()
+                     .filter(|(_, worker)| worker.is_writable())
 -                    .filter(|(_, worker)| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
 +                    .filter(|(_, worker)| !holds_idle || worker.load.load(Ordering::Relaxed) > 0)
                      .filter(|(_, worker)| !left_alone.contains(&worker.link.id))
                      .min_by_key(|&(i, w)| {
                          let load = w.load.load(Ordering::Relaxed);
-@@ -2927,7 +2934,7 @@ impl Pool {
+@@ -2984,7 +2992,7 @@ impl Pool {
                      // Spread before pipelining: providers cap bandwidth per connection,
                      // and a slot still connecting is idle soon (a cold start's prewarm).
                      Some((index, w))
@@ -63,7 +65,7 @@ index 6380c649..91f66705 100644
                              && w.load.load(Ordering::Relaxed) == 0
                              && avoid_connection != Some(w.link.id))
                              || (!is_fresh && (impatient || (!spare && state.connecting == 0)))
-@@ -4595,6 +4602,8 @@ async fn run_loop(mut state: WorkerRun) {
+@@ -4666,6 +4674,8 @@ async fn run_loop(mut state: WorkerRun) {
      let mut kept: Option<Kept> = None;
      // Held only so that the STAT does not count as abandoned.
      let mut _keep_reply = None;
@@ -71,8 +73,8 @@ index 6380c649..91f66705 100644
 +    let mut keep_at = tokio::time::Instant::now();
      let mut last_id: Option<String> = None;
      loop {
-         if state.in_flight.is_empty() {
-@@ -4624,7 +4633,7 @@ async fn run_loop(mut state: WorkerRun) {
+         // Nothing was sent ahead of the next reply: its status wait is a full latency.
+@@ -4700,7 +4710,7 @@ async fn run_loop(mut state: WorkerRun) {
                          Idle::Placed
                      }
                      () = state.conn.hung_up() => Idle::HungUp,
@@ -81,7 +83,7 @@ index 6380c649..91f66705 100644
                      () = tokio::time::sleep(state.config.idle_timeout) => Idle::TimedOut,
                  };
                  match idle {
-@@ -4633,11 +4642,12 @@ async fn run_loop(mut state: WorkerRun) {
+@@ -4709,11 +4719,12 @@ async fn run_loop(mut state: WorkerRun) {
                          continue;
                      }
                      Idle::Keep => {
@@ -95,14 +97,14 @@ index 6380c649..91f66705 100644
                          let (Some(_), Some(id)) = (&kept, &last_id) else {
                              continue;
                          };
-@@ -4840,6 +4850,7 @@ async fn run_loop(mut state: WorkerRun) {
-         };
-         if request.ticket.is_some() && request.diag.is_none() {
-             last_id = Some(request.message_id.clone());
-+            keep_at = tokio::time::Instant::now() + KEEP_EVERY;
-         }
-         if let Some(late) = sent_late {
+@@ -4938,6 +4949,7 @@ async fn run_loop(mut state: WorkerRun) {
              kept = None;
+             if request.diag.is_none() {
+                 last_id = Some(request.message_id.clone());
++                keep_at = tokio::time::Instant::now() + KEEP_EVERY;
+             }
+         }
+         if let Some(diag) = request.diag.as_mut() {
 diff --git a/crates/nntp/src/warm.rs b/crates/nntp/src/warm.rs
 index ca5d5421..52f306d2 100644
 --- a/crates/nntp/src/warm.rs
@@ -269,5 +271,5 @@ index 2c689818..44d93b8d 100644
  async fn a_download_leaves_a_viewer_connections_and_takes_them_back() {
      const CONNECTIONS: usize = 16;
 -- 
-2.56.1
+2.98.0
 

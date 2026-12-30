@@ -1,22 +1,22 @@
-From 33113c62e9e133d72b063a61f347a46d98d450e5 Mon Sep 17 00:00:00 2001
+From 9c9aaddd2e35f045359622a8320a887d2194c8f9 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 20:36:21 +1100
-Subject: [PATCH 10/12] Providers on a level share its work by response time,
+Subject: [PATCH 09/14] Providers on a level share its work by response time,
  and a stuck article is asked of a quick peer
 
 ---
  crates/nntp/src/client.rs | 179 ++++++++++++++++++++++-
  crates/nntp/src/lib.rs    |   1 +
  crates/nntp/src/pace.rs   | 292 ++++++++++++++++++++++++++++++++++++++
- crates/nntp/src/pool.rs   |  53 +++++++
+ crates/nntp/src/pool.rs   |  54 +++++++
  crates/nntp/src/stats.rs  |   2 +
  crates/nntp/tests/pace.rs | 211 +++++++++++++++++++++++++++
- 6 files changed, 732 insertions(+), 6 deletions(-)
+ 6 files changed, 733 insertions(+), 6 deletions(-)
  create mode 100644 crates/nntp/src/pace.rs
  create mode 100644 crates/nntp/tests/pace.rs
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 9e366b05..e3b379d5 100644
+index 133b1adc..cdb4917c 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -1,4 +1,5 @@
@@ -205,7 +205,7 @@ index 9e366b05..e3b379d5 100644
                  })
              })
              .min()
-@@ -1480,8 +1543,9 @@ impl Client {
+@@ -1522,8 +1585,9 @@ impl Client {
          // snapshots up to MAX_RETIRE_MOVES times while providers keep changing.
          let mut providers = self.snapshot();
          let mut moves = 0;
@@ -216,7 +216,7 @@ index 9e366b05..e3b379d5 100644
              if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
                  return outcome.result;
              }
-@@ -1497,6 +1561,18 @@ impl Client {
+@@ -1539,6 +1603,18 @@ impl Client {
                      continue;
                  }
              }
@@ -235,7 +235,7 @@ index 9e366b05..e3b379d5 100644
              let result = match outcome.result {
                  // If retirement migration ran out while a retired provider could still
                  // hold an intact copy, report a transient error rather than a false miss
-@@ -1519,6 +1595,73 @@ impl Client {
+@@ -1563,6 +1639,73 @@ impl Client {
          }
      }
  
@@ -309,7 +309,7 @@ index 9e366b05..e3b379d5 100644
      /// One pass of [`request`](Self::request) over `providers`; also reports the provider
      /// stats to blame if this error is returned to the caller, and whether any provider
      /// was skipped because its pool was retired.
-@@ -1550,6 +1693,7 @@ impl Client {
+@@ -1594,6 +1737,7 @@ impl Client {
          };
          let size = base.probe.as_ref().map(|probe| probe.size);
          let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
@@ -317,7 +317,7 @@ index 9e366b05..e3b379d5 100644
          let query = PreferenceQuery {
              workload,
              lane,
-@@ -1558,6 +1702,8 @@ impl Client {
+@@ -1602,6 +1746,8 @@ impl Client {
              avoid: hint.connection,
              is_hedge,
              ramping,
@@ -326,7 +326,7 @@ index 9e366b05..e3b379d5 100644
          };
          let mut order: Vec<_> = providers.iter().collect();
          order.sort_by_cached_key(|entry| entry.preference(&query));
-@@ -1575,6 +1721,7 @@ impl Client {
+@@ -1619,6 +1765,7 @@ impl Client {
                  force,
                  track_stall,
                  is_hedge,
@@ -334,7 +334,7 @@ index 9e366b05..e3b379d5 100644
              };
              let mut start = 0;
              while start < order.len() {
-@@ -1693,6 +1840,7 @@ impl Client {
+@@ -1743,6 +1890,7 @@ impl Client {
          peers: &[&Entry],
          message_id: &str,
          missed: &[&str],
@@ -342,7 +342,7 @@ index 9e366b05..e3b379d5 100644
          ready: Option<(Option<u32>, Option<u32>)>,
      ) -> bool {
          peers.iter().any(|other| {
-@@ -1706,6 +1854,7 @@ impl Client {
+@@ -1756,6 +1904,7 @@ impl Client {
                  && !other.provider.pool.blocked()
                  && other.breaker.may_attempt(false)
                  && other.stall.may_attempt(false)
@@ -350,7 +350,7 @@ index 9e366b05..e3b379d5 100644
                  && ready.is_none_or(|(size, avoid)| {
                      other
                          .provider
-@@ -1760,12 +1909,13 @@ impl Client {
+@@ -1810,12 +1959,13 @@ impl Client {
          let has_peer = req.track_stall
              && !req.force
              && !entry.breaker.probe_due()
@@ -365,7 +365,7 @@ index 9e366b05..e3b379d5 100644
                  Some((req.size, req.avoid)),
              )
          };
-@@ -1784,19 +1934,35 @@ impl Client {
+@@ -1834,19 +1984,35 @@ impl Client {
                      && !other.provider.pool.exhausted()
                      && !other.provider.pool.blocked()
                      && other.breaker.may_attempt(false)
@@ -401,7 +401,7 @@ index 9e366b05..e3b379d5 100644
          let guarded = entry
              .provider
              .pool
-@@ -1937,6 +2103,7 @@ struct CascadeReq<'a> {
+@@ -1987,6 +2153,7 @@ struct CascadeReq<'a> {
      force: bool,
      track_stall: bool,
      is_hedge: bool,
@@ -410,7 +410,7 @@ index 9e366b05..e3b379d5 100644
  
  #[derive(Default)]
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
-index f074e91f..fe47b942 100644
+index d69fac74..ff64873d 100644
 --- a/crates/nntp/src/lib.rs
 +++ b/crates/nntp/src/lib.rs
 @@ -10,6 +10,7 @@ mod downloads;
@@ -720,18 +720,18 @@ index 00000000..ff06d564
 +    }
 +}
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index 7f703f9f..d41c37e3 100644
+index 2e171dcb..60d51f31 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -17,6 +17,7 @@ use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_i
+@@ -16,6 +16,7 @@ use crate::client::{BodySink, HedgeHint};
+ use crate::connection::{ConnectionStats, Link, Phase, validate_message_id};
  use crate::downloads::{self, Demand, Downloads, Lane, Permit};
- use crate::framing::write_command;
  use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
 +use crate::pace::{End, Place, Waiting as InFlight};
  use crate::sim::Instant;
  use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
  use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
-@@ -53,6 +54,8 @@ const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
+@@ -52,6 +53,8 @@ const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
  /// How often a background request parked behind retired sockets rechecks whether a busy
  /// same-priority peer has freed capacity.
  const BG_PEER_RECHECK: Duration = Duration::from_millis(50);
@@ -740,7 +740,7 @@ index 7f703f9f..d41c37e3 100644
  /// Playback waits at most this long (or half the endpoint timeout) for a new connection
  /// while another is live, then pipelines on that one.
  const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
-@@ -857,6 +860,10 @@ pub(crate) struct Tag {
+@@ -881,6 +884,10 @@ pub(crate) struct Tag {
      pub(crate) ramping: bool,
      /// Charged for every transfer of this request, retries included.
      pub(crate) run: Option<Arc<RunBudget>>,
@@ -751,7 +751,7 @@ index 7f703f9f..d41c37e3 100644
  }
  
  impl Tag {
-@@ -876,8 +883,14 @@ impl Tag {
+@@ -901,8 +908,14 @@ impl Tag {
          demand: None,
          ramping: false,
          run: None,
@@ -766,7 +766,7 @@ index 7f703f9f..d41c37e3 100644
      fn step(&self, step: Step) {
          if let Some(probe) = &self.probe {
              probe.step(step);
-@@ -901,6 +914,8 @@ struct Request {
+@@ -926,6 +939,8 @@ struct Request {
      tag: Tag,
      started: Instant,
      recorded: bool,
@@ -775,15 +775,15 @@ index 7f703f9f..d41c37e3 100644
      /// Released before a diagnostic completion is sent, so its owner can refill at once.
      ticket: Option<Ticket>,
      /// A diagnostic request pinned to one worker; its completion goes to the lease.
-@@ -1036,6 +1051,7 @@ impl Request {
+@@ -1086,6 +1101,7 @@ impl Request {
              tag: Tag::UNTRACKED,
              started: Instant::now(),
              recorded: false,
 +            pace: None,
              ticket: None,
              diag: None,
-         };
-@@ -1172,6 +1188,15 @@ impl Request {
+             sent: None,
+@@ -1223,6 +1239,15 @@ impl Request {
  
      fn record(&mut self, outcome: Outcome, bytes: u32, decode: Duration) {
          self.recorded = true;
@@ -799,7 +799,7 @@ index 7f703f9f..d41c37e3 100644
          if let Some(stats) = &self.tag.stats {
              stats.record(self.tag.workload, outcome, bytes, self.started.elapsed());
          }
-@@ -1201,6 +1226,7 @@ impl Drop for Request {
+@@ -1252,6 +1277,7 @@ impl Drop for Request {
              // Re-dispatched, so not a provider failure; the error that ended the
              // connection is counted on the request it hit.
              self.tag.stats = None;
@@ -807,7 +807,7 @@ index 7f703f9f..d41c37e3 100644
              self.record(Outcome::NotRetrieved(Reason::Network), 0, Duration::ZERO);
          }
      }
-@@ -1301,6 +1327,8 @@ pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>)
+@@ -1352,6 +1378,8 @@ pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>)
  
  #[derive(Clone, Copy)]
  pub(crate) struct FetchGuard<'a> {
@@ -816,7 +816,7 @@ index 7f703f9f..d41c37e3 100644
      pub(crate) breaker: &'a Arc<Breaker>,
      pub(crate) force: bool,
      /// Playback stall guard paired with `defer_if_demoted` (only set when an eligible
-@@ -2138,6 +2166,7 @@ impl Pool {
+@@ -2183,6 +2211,7 @@ impl Pool {
              command: Command::Body,
              message_id: message_id.to_owned(),
              reply: Some(tx),
@@ -824,7 +824,7 @@ index 7f703f9f..d41c37e3 100644
              tag,
              started: Instant::now(),
              recorded: false,
-@@ -2420,6 +2449,7 @@ impl Pool {
+@@ -2466,6 +2495,7 @@ impl Pool {
                  .filter(|&(_, defer)| defer && not_probing)
                  .map(|(s, _)| s);
              let peer_ready = guard.and_then(|g| g.peer_ready).filter(|_| not_probing);
@@ -832,7 +832,7 @@ index 7f703f9f..d41c37e3 100644
              // A route change, circuit trip, or playback demotion wakes waiters parked in
              // admission so they move immediately onto healthy peers without holding permits.
              let waiting = Waiting::enter(tag.probe.as_ref(), provider);
-@@ -2439,6 +2469,12 @@ impl Pool {
+@@ -2485,6 +2515,12 @@ impl Pool {
                              None => std::future::pending().await,
                          }
                      } => Acquire::Deferred,
@@ -845,7 +845,7 @@ index 7f703f9f..d41c37e3 100644
                      permits = async {
                          let pool_permit = self
                              .admission
-@@ -2550,6 +2586,9 @@ impl Pool {
+@@ -2596,6 +2632,9 @@ impl Pool {
              );
              drop(waiting);
              tag.step(Step::Permitted { provider });
@@ -855,7 +855,7 @@ index 7f703f9f..d41c37e3 100644
              let stream_busy = stream.then(|| Load::acquire(&self.stream_busy));
              let bg_peer_ready = guard.and_then(|g| g.bg_peer_ready);
              let held_shared = shared_download
-@@ -2575,6 +2614,9 @@ impl Pool {
+@@ -2621,6 +2660,9 @@ impl Pool {
              };
              drop(fresh_guard);
              budget.finish_attempt();
@@ -865,23 +865,23 @@ index 7f703f9f..d41c37e3 100644
              tag.step(Step::Connected {
                  provider,
                  ahead: u16::try_from(ahead).unwrap_or(u16::MAX),
-@@ -2600,6 +2642,7 @@ impl Pool {
+@@ -2646,6 +2688,7 @@ impl Pool {
                  },
                  started: Instant::now(),
                  recorded: false,
 +                pace: tag.in_flight(),
                  ticket: Some(ticket),
                  diag: None,
-             };
-@@ -3923,6 +3966,7 @@ impl Pool {
+                 sent: None,
+@@ -3991,6 +4034,7 @@ impl Pool {
              },
              started: Instant::now(),
              recorded: false,
 +            pace: None,
              ticket: Some(ticket),
              diag: Some(Box::new(diag)),
-         };
-@@ -4969,6 +5013,15 @@ async fn wait_until_skipped(breaker: &Breaker) {
+             sent: None,
+@@ -5323,6 +5367,15 @@ async fn wait_until_skipped(breaker: &Breaker) {
      }
  }
  
@@ -897,8 +897,16 @@ index 7f703f9f..d41c37e3 100644
  async fn wait_until_deferred(stall: &StallGuard) {
      loop {
          let mut notified = pin!(stall.notified());
+@@ -5850,6 +5903,7 @@ mod tests {
+                 },
+                 started: Instant::now(),
+                 recorded: false,
++                pace: None,
+                 ticket: None,
+                 diag: None,
+                 sent: None,
 diff --git a/crates/nntp/src/stats.rs b/crates/nntp/src/stats.rs
-index 3667fa3c..8bee593b 100644
+index f3df7cbf..542a3df9 100644
 --- a/crates/nntp/src/stats.rs
 +++ b/crates/nntp/src/stats.rs
 @@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
@@ -1135,5 +1143,5 @@ index 00000000..43893598
 +    assert_eq!(body.unwrap().data, corpus.data);
 +}
 -- 
-2.56.1
+2.98.0
 

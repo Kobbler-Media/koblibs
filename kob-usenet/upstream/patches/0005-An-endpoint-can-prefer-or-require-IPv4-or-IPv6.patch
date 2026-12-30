@@ -1,7 +1,7 @@
-From a48c2525c5fa18076b5b6b70222dfd806e8b488b Mon Sep 17 00:00:00 2001
+From 424e33906ca1a57cce692415e9a6168df04f38a4 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 12:51:45 +1100
-Subject: [PATCH 6/9] An endpoint can prefer or require IPv4 or IPv6
+Subject: [PATCH 05/14] An endpoint can prefer or require IPv4 or IPv6
 
 ---
  crates/nntp/src/connection.rs | 92 ++++++++++++++++++++++++++++++++++-
@@ -9,10 +9,10 @@ Subject: [PATCH 6/9] An endpoint can prefer or require IPv4 or IPv6
  2 files changed, 93 insertions(+), 3 deletions(-)
 
 diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
-index edcd7d4a..e23941a0 100644
+index def04cac..68e65ed7 100644
 --- a/crates/nntp/src/connection.rs
 +++ b/crates/nntp/src/connection.rs
-@@ -541,9 +541,40 @@ pub struct Endpoint {
+@@ -564,9 +564,40 @@ pub struct Endpoint {
      timeout: Duration,
      usage: Option<Arc<Usage>>,
      bandwidth: Option<Arc<Bandwidth>>,
@@ -53,7 +53,7 @@ index edcd7d4a..e23941a0 100644
  /// The route used to dial providers. Clones share its lifetime across provider edits.
  #[derive(Clone, Debug, Default)]
  pub struct ProviderRoute {
-@@ -630,6 +661,13 @@ impl Endpoint {
+@@ -653,6 +684,13 @@ impl Endpoint {
          self
      }
  
@@ -67,7 +67,7 @@ index edcd7d4a..e23941a0 100644
      /// Holds reads on connections from this endpoint to `bandwidth`'s limit.
      #[must_use]
      pub fn with_bandwidth(mut self, bandwidth: Arc<Bandwidth>) -> Self {
-@@ -669,6 +707,7 @@ impl Endpoint {
+@@ -692,6 +730,7 @@ impl Endpoint {
              timeout,
              usage: None,
              bandwidth: None,
@@ -75,7 +75,7 @@ index edcd7d4a..e23941a0 100644
              route: ProviderRoute::default(),
          })
      }
-@@ -918,7 +957,10 @@ impl Connection {
+@@ -941,7 +980,10 @@ impl Connection {
              (endpoint.host.as_str(), endpoint.port, &resolve::PROVIDERS),
              |proxy| (proxy.host(), proxy.port(), &resolve::PROXIES),
          );
@@ -87,7 +87,7 @@ index edcd7d4a..e23941a0 100644
          let resolved = Instant::now();
          *stage = Stage::Tcp;
          let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
-@@ -1730,6 +1772,54 @@ mod tests {
+@@ -1848,6 +1890,54 @@ mod tests {
          assert_eq!(tcp.peer_addr().unwrap(), good);
      }
  
@@ -143,7 +143,7 @@ index edcd7d4a..e23941a0 100644
      async fn login_preserves_bandwidth_debt_until_the_limiter_is_attached() {
          let server = LoopbackServer::start(Vec::new()).await.unwrap();
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
-index 166d642d..f074e91f 100644
+index 0208b960..d69fac74 100644
 --- a/crates/nntp/src/lib.rs
 +++ b/crates/nntp/src/lib.rs
 @@ -41,8 +41,8 @@ pub use client::{
@@ -158,5 +158,5 @@ index 166d642d..f074e91f 100644
  pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
  pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
 -- 
-2.56.1
+2.98.0
 

@@ -1,24 +1,24 @@
-From 2062b795998557e8530edb1d8b097da409ff1278 Mon Sep 17 00:00:00 2001
+From a5c444f76dfaba2acca762480b271387891bfa21 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Tue, 22 Dec 2026 11:47:40 +1100
-Subject: [PATCH 2/9] While someone watches, a few connections stay warm and
+Subject: [PATCH 01/14] While someone watches, a few connections stay warm and
  downloads leave them free
 
 ---
  crates/nntp/src/connection.rs  |   8 ++
  crates/nntp/src/lib.rs         |   1 +
- crates/nntp/src/pool.rs        | 101 ++++++++++++++++--
+ crates/nntp/src/pool.rs        | 104 ++++++++++++++++--
  crates/nntp/src/warm.rs        |  89 ++++++++++++++++
  crates/nntp/tests/keep_warm.rs | 185 +++++++++++++++++++++++++++++++++
- 5 files changed, 377 insertions(+), 7 deletions(-)
+ 5 files changed, 380 insertions(+), 7 deletions(-)
  create mode 100644 crates/nntp/src/warm.rs
  create mode 100644 crates/nntp/tests/keep_warm.rs
 
 diff --git a/crates/nntp/src/connection.rs b/crates/nntp/src/connection.rs
-index 947a5352..edcd7d4a 100644
+index 527310e2..def04cac 100644
 --- a/crates/nntp/src/connection.rs
 +++ b/crates/nntp/src/connection.rs
-@@ -379,6 +379,10 @@ impl Link {
+@@ -402,6 +402,10 @@ impl Link {
          }
      }
  
@@ -29,7 +29,7 @@ index 947a5352..edcd7d4a 100644
      /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
      /// at least `threshold`. Excludes local bandwidth pacing.
      pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
-@@ -964,6 +968,10 @@ impl Connection {
+@@ -990,6 +994,10 @@ impl Connection {
          Ok(())
      }
  
@@ -37,11 +37,11 @@ index 947a5352..edcd7d4a 100644
 +        self.bandwidth.as_deref().is_some_and(Bandwidth::is_limited)
 +    }
 +
-     pub(crate) fn outbox(&self) -> Outbox {
-         Arc::clone(&self.stream.outbox)
-     }
+     /// Reads the reply to the oldest pending STAT request: `Ok` when the article exists.
+     pub async fn read_stat(&mut self) -> Result<(), Error> {
+         self.read_stat_pipelined(None).await
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
-index a1f23b78..166d642d 100644
+index 9b9206d8..0208b960 100644
 --- a/crates/nntp/src/lib.rs
 +++ b/crates/nntp/src/lib.rs
 @@ -21,6 +21,7 @@ mod task;
@@ -53,10 +53,10 @@ index a1f23b78..166d642d 100644
  use std::fmt;
  use std::future::Future;
 diff --git a/crates/nntp/src/pool.rs b/crates/nntp/src/pool.rs
-index e0ce8f69..6380c649 100644
+index 976b59f7..1dbcccec 100644
 --- a/crates/nntp/src/pool.rs
 +++ b/crates/nntp/src/pool.rs
-@@ -20,6 +20,7 @@ use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
+@@ -19,6 +19,7 @@ use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
  use crate::sim::Instant;
  use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
  use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
@@ -64,7 +64,7 @@ index e0ce8f69..6380c649 100644
  use crate::{Connection, Endpoint, Error, Progress, RunBudget, Usage};
  
  /// Retries after this request's own read failed at the connection level (stale idle
-@@ -119,6 +120,7 @@ pub struct Pool {
+@@ -118,6 +119,7 @@ pub struct Pool {
      weight_large: bool,
      /// Dedicated single-thread / adaptively core-sharded NNTP I/O runtime when enabled.
      io_runtime: Option<Arc<IoRuntime>>,
@@ -72,7 +72,7 @@ index e0ce8f69..6380c649 100644
  }
  
  const fn effective_admission(limit: usize, pipeline_depth: usize) -> (usize, usize) {
-@@ -417,9 +419,15 @@ impl State {
+@@ -416,9 +418,15 @@ impl State {
          }
      }
  
@@ -91,10 +91,10 @@ index e0ce8f69..6380c649 100644
      }
  
      /// Reserves up to `want` dial slots bounded by pause state and `total_occupied <= cap`,
-@@ -1017,6 +1025,23 @@ pub struct Completion {
- }
+@@ -1067,6 +1075,24 @@ impl Request {
+         }
+     }
  
- impl Request {
 +    /// A STAT that only moves a few bytes. Counts for nothing: it holds no ticket, so its
 +    /// connection stays idle to the pool.
 +    fn keep_warm(message_id: String) -> (Self, oneshot::Receiver<Reply>) {
@@ -108,6 +108,7 @@ index e0ce8f69..6380c649 100644
 +            recorded: false,
 +            ticket: None,
 +            diag: None,
++            sent: None,
 +        };
 +        (request, answer)
 +    }
@@ -115,7 +116,7 @@ index e0ce8f69..6380c649 100644
      /// The caller stopped waiting: the reply is drained, or skipped if not yet sent.
      fn left(&self) -> bool {
          match &self.diag {
-@@ -1456,6 +1481,7 @@ impl Pool {
+@@ -1506,6 +1532,7 @@ impl Pool {
              stream_wait: STREAM_WAIT,
              weight_large: false,
              io_runtime: None,
@@ -123,7 +124,7 @@ index e0ce8f69..6380c649 100644
          })
      }
  
-@@ -1486,6 +1512,7 @@ impl Pool {
+@@ -1536,6 +1563,7 @@ impl Pool {
              stream_wait: STREAM_WAIT,
              weight_large: false,
              io_runtime: None,
@@ -131,16 +132,16 @@ index e0ce8f69..6380c649 100644
          })
      }
  
-@@ -1774,7 +1801,7 @@ impl Pool {
-             }
-         }
+@@ -1815,7 +1843,7 @@ impl Pool {
+         let room = limit.saturating_sub(state.total_occupied());
+         let (live, idle) = state.writable_counts();
          drop(state);
 -        let hold_headroom = State::hold_background_headroom(limit, idle, room);
 +        let hold_headroom = State::hold_background_headroom(limit, idle, room, self.warm.spare());
          let usable_live = if hold_headroom { live - idle } else { live };
          let can_dial = room > 0 && !hold_headroom;
          usable_live == 0 && !can_dial
-@@ -2315,6 +2342,9 @@ impl Pool {
+@@ -2360,6 +2388,9 @@ impl Pool {
          let (mut failed, mut unanswered) = (0, 0);
          let provider = tag.provider;
          let stream = tag.workload == Workload::Stream;
@@ -150,21 +151,21 @@ index e0ce8f69..6380c649 100644
          // Shared by retries; only blocking admission waits spend it, not transfers.
          let mut budget = AdmissionBudget::new(stream, tag.demand.as_ref(), self.stream_wait);
          // Reserved once after the first permit and kept across transport retries.
-@@ -2803,8 +2833,8 @@ impl Pool {
-                     .iter()
-                     .filter(|worker| worker.load.load(Ordering::Relaxed) == 0)
-                     .count();
+@@ -2844,8 +2875,8 @@ impl Pool {
+                 let now_std = Instant::now();
+                 let dial = state.may_dial(now_std);
+                 let (writable, idle_count) = state.writable_counts();
 -                let hold_headroom =
 -                    !stream && State::hold_background_headroom(limit, idle_count, room);
 +                let hold_headroom = !stream
 +                    && State::hold_background_headroom(limit, idle_count, room, self.warm.spare());
                  let spare = room > 0 && !hold_headroom && held.is_none() && dial;
-                 let live = !state.workers.is_empty();
-                 let n = state.workers.len();
-@@ -2837,11 +2867,28 @@ impl Pool {
-                 // ahead of a clean one: promoting an indebted socket under a cap would
-                 // spend shared download bandwidth draining abandoned diagnostic replies.
-                 let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
+                 let live = writable > 0;
+                 // Tie breaking uses indices into the full worker list.
+@@ -2884,12 +2915,29 @@ impl Pool {
+                     && !is_fresh
+                     && deadline.is_some()
+                     && !state.workers.iter().any(owes_diagnostic);
 +                let playing = self.warm.playing();
 +                // Downloads add nothing to the least busy sockets while someone watches, so
 +                // those drain and stand idle for the next seek.
@@ -185,29 +186,30 @@ index e0ce8f69..6380c649 100644
                      .workers
                      .iter()
                      .enumerate()
+                     .filter(|(_, worker)| worker.is_writable())
                      .filter(|(_, worker)| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
 +                    .filter(|(_, worker)| !left_alone.contains(&worker.link.id))
                      .min_by_key(|&(i, w)| {
                          let load = w.load.load(Ordering::Relaxed);
                          let avoided = avoid_connection == Some(w.link.id);
-@@ -2854,6 +2901,8 @@ impl Pool {
-                         let indebted = owes_diagnostic(w);
-                         let effective_load = load.saturating_add(usize::from(indebted));
-                         let yield_idle = reserve_for_fresh && load == 0;
+@@ -2909,6 +2957,8 @@ impl Pool {
+                             0 => u64::MAX,
+                             backlog => backlog,
+                         };
 +                        // Playback takes a warm idle socket first, downloads a cold one.
 +                        let other_warmth = playing && load == 0 && is_warm(&w.link) != stream;
                          // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
                          // low-concurrency bursts reuse warm TCP congestion windows under
                          // Linux tcp_slow_start_after_idle without favoring slow finishers;
-@@ -2870,6 +2919,7 @@ impl Pool {
-                             yield_idle,
+@@ -2926,6 +2976,7 @@ impl Pool {
+                             backlog,
                              effective_load,
                              indebted,
 +                            other_warmth,
                              tie,
                          )
                      });
-@@ -3532,6 +3582,7 @@ impl Pool {
+@@ -3598,6 +3649,7 @@ impl Pool {
      fn slot(&self, probe: Option<u64>) -> Slot {
          Slot {
              state: Arc::clone(&self.state),
@@ -215,7 +217,7 @@ index e0ce8f69..6380c649 100644
              changed: Arc::clone(&self.changed),
              admission: Arc::clone(&self.admission),
              throttled: Arc::clone(&self.throttled),
-@@ -4079,6 +4130,7 @@ enum Role {
+@@ -4146,6 +4198,7 @@ enum Role {
  /// One provider slot, owned first by the handshake and then by the worker.
  struct Slot {
      state: Arc<Mutex<State>>,
@@ -223,7 +225,7 @@ index e0ce8f69..6380c649 100644
      changed: Arc<Notify>,
      admission: Arc<Downloads>,
      throttled: Arc<AtomicBool>,
-@@ -4388,6 +4440,8 @@ enum Idle {
+@@ -4454,6 +4507,8 @@ enum Idle {
      Received,
      HungUp,
      TimedOut,
@@ -232,7 +234,7 @@ index e0ce8f69..6380c649 100644
      /// The worker was lent to a lease or given back to production.
      Placed,
  }
-@@ -4537,6 +4591,11 @@ fn try_migrate(
+@@ -4607,6 +4662,11 @@ fn try_migrate(
  }
  
  async fn run_loop(mut state: WorkerRun) {
@@ -242,13 +244,13 @@ index e0ce8f69..6380c649 100644
 +    let mut _keep_reply = None;
 +    let mut last_id: Option<String> = None;
      loop {
-         if state.in_flight.is_empty() {
-             let request = if let Some(request) = state.parked.take() {
-@@ -4547,6 +4606,12 @@ async fn run_loop(mut state: WorkerRun) {
+         // Nothing was sent ahead of the next reply: its status wait is a full latency.
+         let mut idle_wire = false;
+@@ -4622,6 +4682,12 @@ async fn run_loop(mut state: WorkerRun) {
                      state.handover_deadline = None;
                  }
                  state.conn.link().set(Phase::Idle);
-+                let keeps = state.owner.is_none()
++                let keeps = pipeline.owner.is_none()
 +                    && !state.detached
 +                    && last_id.is_some()
 +                    && (kept.is_some() || warm.may_keep(state.conn.link()))
@@ -257,7 +259,7 @@ index e0ce8f69..6380c649 100644
                  let mut received = None;
                  let idle = tokio::select! {
                      biased;
-@@ -4559,11 +4624,29 @@ async fn run_loop(mut state: WorkerRun) {
+@@ -4634,11 +4700,29 @@ async fn run_loop(mut state: WorkerRun) {
                          Idle::Placed
                      }
                      () = state.conn.hung_up() => Idle::HungUp,
@@ -287,19 +289,20 @@ index e0ce8f69..6380c649 100644
 +                        kept = None;
                          let Some(request) = received else {
                              state.slot.closing();
-                             settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
-@@ -4755,7 +4838,11 @@ async fn run_loop(mut state: WorkerRun) {
-                 (None, None) => (read.await, false),
-             }
-         };
-+        if request.ticket.is_some() && request.diag.is_none() {
-+            last_id = Some(request.message_id.clone());
-+        }
-         if let Some(late) = sent_late {
-+            kept = None;
-             state.conn.adopt_late(&late.message_id);
-             state.in_flight.push_back(late);
+                             settle(&mut state.conn, &mut pipeline.owner, &mut state.placed).await;
+@@ -4850,6 +4934,12 @@ async fn run_loop(mut state: WorkerRun) {
+             // A STAT is not measured, and must not hold back the next one either.
+             pipeline.pace.doubtful = false;
          }
++        if request.ticket.is_some() {
++            kept = None;
++            if request.diag.is_none() {
++                last_id = Some(request.message_id.clone());
++            }
++        }
+         if let Some(diag) = request.diag.as_mut() {
+             diag.head = head;
+             diag.body_wait = timing.body_wait;
 diff --git a/crates/nntp/src/warm.rs b/crates/nntp/src/warm.rs
 new file mode 100644
 index 00000000..ca5d5421
@@ -587,5 +590,5 @@ index 00000000..2c689818
 +    assert!(mostly(0, 1).await, "the viewer has left: {}", idle());
 +}
 -- 
-2.56.1
+2.98.0
 

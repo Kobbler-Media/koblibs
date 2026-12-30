@@ -549,8 +549,10 @@ impl Inspector {
         self.failed(FailureKind::Limit, TIMED_OUT.to_owned())
     }
 
-    /// Reads `nzb` as an import does, without the checks that read media content: the
-    /// optional offset verification, existence sample, media readiness and first health check.
+    /// Inspection uses the first listed article for identification. It can report an
+    /// incomplete manifest when an import would recover the header from the next ID
+    /// and check the entire posting. It also skips disputed-number probes, optional
+    /// offset verification, the existence sample, media readiness and the first health check.
     /// Names use `release` and `rules.blocklist`. Encrypted archives open with `password`.
     /// Provider misses are not remembered.
     pub async fn inspect(
@@ -571,8 +573,15 @@ impl Inspector {
             (Err(job.over(TOO_MANY_FILES)), Step::Starting)
         } else {
             let planning = async {
-                let (outputs, _) =
-                    plan(job, nzb, rules.check_percent, started, &mut timings, &[]).await?;
+                let (outputs, _) = plan(
+                    job,
+                    nzb,
+                    rules.check_percent,
+                    started,
+                    &mut timings,
+                    &crate::vendor::stubs::repair::Committed::default(),
+                )
+                .await?;
                 // An import stops at an unreadable member before it looks for an NZB file.
                 let inner = if job.went_past() {
                     None
@@ -758,6 +767,7 @@ mod tests {
                         id: a.message_id.clone(),
                         bytes: 1000,
                         number: i64::try_from(index + 1).unwrap(),
+                        disputed: false,
                     })
                     .collect(),
                 gap: false,
@@ -881,6 +891,7 @@ mod tests {
                         id: article.message_id.clone(),
                         bytes: u32::try_from(xml.len()).unwrap(),
                         number: i64::try_from(index + 1).unwrap(),
+                        disputed: false,
                     })
                     .collect(),
                 gap: false,

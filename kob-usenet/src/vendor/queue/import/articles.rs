@@ -8,15 +8,47 @@ use crate::vendor::nntp::{Body, Expect};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
 
-use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+use super::{Error, First, Job, STAT_ATTEMPTS, WINDOW, ahead};
 
 /// What placement keeps of a decoded article copy instead of its bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 pub(super) struct Placed {
     pub(super) offset: u64,
     pub(super) len: u64,
     /// `None` when the bytes were not hashed, which proves nothing about another copy.
     pub(super) digest: Option<[u8; 32]>,
+    /// `=ybegin size=`, or 0 when absent. It bounds a file whose first part omits it.
+    pub(super) file_size: u64,
+    /// `=ybegin total=`.
+    pub(super) total: Option<u32>,
+}
+
+impl Placed {
+    pub(super) fn from_body(body: &Body, hash: bool) -> Self {
+        Self {
+            offset: body.offset,
+            len: body.data.len() as u64,
+            digest: hash.then(|| digest(&body.data)),
+            file_size: body.file_size,
+            total: body.total,
+        }
+    }
+}
+
+/// Copies compare by range and bytes only: two postings of the same bytes may carry
+/// different `=ybegin` headers and still agree.
+impl PartialEq for Placed {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.len, self.digest) == (other.offset, other.len, other.digest)
+    }
+}
+
+impl Eq for Placed {}
+
+impl std::hash::Hash for Placed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.offset, self.len, self.digest).hash(state);
+    }
 }
 
 /// Tells copies of one decoded range apart. A valid yEnc CRC does not: each posting
@@ -65,6 +97,60 @@ where
         .collect()
 }
 
+enum Reply {
+    Found(Body),
+    Misplaced,
+    Missing,
+}
+
+/// A misplaced first entry can be an extra copy ahead of the real header.
+/// Only try the next entry after all providers have had a chance to fit the first.
+/// Return whether the first entry was misplaced so a failed search can
+/// distinguish a gap in the NZB from an unavailable article without a reread.
+pub(super) async fn header(
+    job: &Job,
+    id: String,
+    next: Option<String>,
+    ids: &[String],
+    parts: Option<u32>,
+    verify: bool,
+) -> Result<(Option<First>, bool), Error> {
+    let at_start = Some(Expect::at(0));
+    let count = ids.len();
+    match request(job, &id, at_start, false).await? {
+        Reply::Found(mut body) => {
+            // One id can name another post's first part on some provider (#1915).
+            if let Some(parts) = parts
+                && body.total.is_some_and(|posted| posted != parts)
+                && job.client.provider_names().len() > 1
+            {
+                let listed = Expect::at(0).of_parts(parts);
+                body = fetch(job, &id, Some(listed)).await?.unwrap_or(body);
+            }
+            for index in ahead::later_headers(&body) {
+                if let Some(id) = ids.get(index) {
+                    job.ask_ahead(id);
+                }
+            }
+            Ok((Some(First::keep(job, id, body, count, 0, verify)), false))
+        }
+        Reply::Misplaced => {
+            let Some(next) = next else {
+                return Ok((None, true));
+            };
+            // No copy supplied byte zero. Providers can disagree about where
+            // this entry belongs, and a short tail says nothing about the rest.
+            // ponytail: cover one leading repost. Do not scan the file looking
+            // for a missing header. Extend only with a bounded search budget.
+            let first = fetch(job, &next, at_start)
+                .await?
+                .map(|body| First::keep(job, next, body, count, 1, verify));
+            Ok((first, true))
+        }
+        Reply::Missing => Ok((None, false)),
+    }
+}
+
 /// A body, or `None` when no provider has a usable copy at the requested placement.
 pub(super) async fn fetch(
     job: &Job,
@@ -74,20 +160,17 @@ pub(super) async fn fetch(
     read(job, id, expect, false).await
 }
 
-/// Only offset verification skips caching these bodies, including alternate
-/// copies. The head, tail and metadata reads still warm the playback cache.
+/// Full verification skips caching these bodies. Ordinary head, tail and
+/// metadata reads still warm the playback cache.
 pub(super) async fn position(
     job: &Job,
     id: &str,
     expect: Option<Expect>,
+    scan: bool,
 ) -> Result<Option<Placed>, Error> {
-    Ok(read(job, id, expect, job.verify_article_offsets)
+    Ok(read(job, id, expect, scan || job.verify_article_offsets)
         .await?
-        .map(|b| Placed {
-            offset: b.offset,
-            len: b.data.len() as u64,
-            digest: Some(digest(&b.data)),
-        }))
+        .map(|b| Placed::from_body(&b, true)))
 }
 
 async fn read(
@@ -96,9 +179,16 @@ async fn read(
     expect: Option<Expect>,
     scan: bool,
 ) -> Result<Option<Body>, Error> {
+    Ok(match request(job, id, expect, scan).await? {
+        Reply::Found(body) => Some(body),
+        Reply::Missing | Reply::Misplaced => None,
+    })
+}
+
+async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Result<Reply, Error> {
     use crate::vendor::nntp::Error as E;
     if !scan && let Some(body) = job.taken_ahead(id, expect).await {
-        return Ok(Some(body));
+        return Ok(Reply::Found(body));
     }
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
@@ -120,21 +210,38 @@ async fn read(
     match body {
         Ok(body) => {
             job.received(body.data.len())?;
-            Ok(Some(body))
+            Ok(Reply::Found(body))
         }
         Err(E::NotFound) => {
             job.missed(id);
-            Ok(None)
+            Ok(Reply::Missing)
         }
-        Err(
-            E::CrcMismatch { .. }
-            | E::Yenc(_)
-            | E::TooLarge
-            | E::InvalidArgument(_)
-            | E::Placement(_),
-        ) => Ok(None),
+        Err(E::Placement(_)) => Ok(Reply::Misplaced),
+        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => {
+            Ok(Reply::Missing)
+        }
         Err(error) => Err(Error::Retry(error)),
     }
+}
+
+/// A body for a proof, and why the article's patch could not be read. The client hides that
+/// error behind a provider's copy, which can be the wrong one the patch replaces. A lost or
+/// corrupt patch never comes back, so it is no reason to retry.
+pub(super) async fn prove_body(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<(Option<Body>, Option<Error>), Error> {
+    use crate::vendor::nntp::Error as E;
+    let hidden = match job.client.repaired(id, None).await {
+        Ok(Some(body)) if expect.is_none_or(|e| e.admits_body(&body)) => {
+            return Ok((Some(body), None));
+        }
+        Err(error @ (E::RepairUnavailable | E::Repair(_))) => Some(Error::Retry(error)),
+        _ => None,
+    };
+    Ok((read(job, id, expect, scan).await?, hidden))
 }
 
 /// Whether any provider has the article; inconclusive answers are retried.
@@ -153,7 +260,8 @@ pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Err
         };
         let found = match repair {
             Ok(Some(_)) => Ok(()),
-            Ok(None) => {
+            // A lost or corrupt repair never comes back: only a provider can have the article.
+            Ok(None) | Err(E::DamagedRepair(_)) => {
                 job.client
                     .provider_stat(id, job.workload, Some(probe))
                     .await

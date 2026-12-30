@@ -9,6 +9,7 @@ use crate::vendor::queue::import::{
 };
 use crate::vendor::queue::names;
 use crate::vendor::queue::nzb::Nzb;
+use crate::vendor::stubs::repair::Committed;
 
 pub enum Next {
     Plan(Plan),
@@ -41,7 +42,7 @@ pub async fn direct(fetcher: &Fetcher, nzb: &Nzb, name: &str, passwords: &[Strin
             None,
             None,
             false,
-            &[],
+            &Committed::default(),
         )
         .await;
         tried += 1;

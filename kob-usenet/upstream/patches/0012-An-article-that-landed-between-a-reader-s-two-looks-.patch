@@ -1,7 +1,7 @@
-From eef613adf9039117532a4acd718c7ff103473e30 Mon Sep 17 00:00:00 2001
+From 8348dfb6bb69027c1052308a1cd6e4d2b9658722 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sat, 26 Dec 2026 09:12:41 +1100
-Subject: [PATCH 13/14] An article that landed between a reader's two looks is
+Subject: [PATCH 12/14] An article that landed between a reader's two looks is
  not fetched again
 
 ---
@@ -111,5 +111,5 @@ index 99da6295..78bf2abb 100644
      fn replacing_background_flights_preserves_sharing_and_cleanup() {
          for background in [Workload::Health, Workload::Queue] {
 -- 
-2.56.1
+2.98.0
 

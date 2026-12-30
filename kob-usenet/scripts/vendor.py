@@ -77,7 +77,21 @@ for f in ["nzb.rs", "names.rs", "import.rs", *sorted(f"import/{p.name}" for p in
         t = replaced(t, '"../../../par2/tests/fixtures/', '"../../../../tests/vendor/fixtures/par2/')
     out.write_text(rewrite(t, "queue", CRATE_MAP))
 (q / "mod.rs").write_text("pub mod import;\npub mod names;\npub mod nzb;\n")
-(vendor / "stubs.rs").write_text("#[derive(Clone, Debug, PartialEq, Eq)]\npub struct FirstCheck;\n")
+(vendor / "stubs.rs").write_text("""#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstCheck;
+
+pub mod repair {
+    use std::collections::HashMap;
+
+    use crate::vendor::core::repair::{Omitted, Source};
+
+    #[derive(Clone, Debug, Default)]
+    pub struct Committed {
+        pub omitted: Vec<Omitted>,
+        pub listed: HashMap<String, Source>,
+    }
+}
+""")
 
 v = vendor / "vfs"
 v.mkdir()
