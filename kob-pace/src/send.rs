@@ -31,7 +31,8 @@ pub fn rate_for(url: &Url, rate: Rate) -> Rate {
 
 impl Pace {
     /// Sends in turn, under the service's own name or else its host's. An answer of 429 comes
-    /// back as the pause it starts. Errors leave out the address, which can hold a key.
+    /// back as the pause it starts. A request with a timeout of its own waits out no pause longer
+    /// than that. Errors leave out the address, which can hold a key.
     pub async fn send(
         &self,
         request: RequestBuilder,
@@ -43,6 +44,7 @@ impl Pace {
         let (client, request) = request.build_split();
         let request = request.map_err(http)?;
         let rate = rate_for(request.url(), rate);
+        let patience = request.timeout().map_or(patience, |own| patience.min(*own));
         let service = service.map_or_else(|| host(request.url()), str::to_string);
         self.turn(&service, rate, patience).await?;
         let response = client.execute(request).await.map_err(http)?;

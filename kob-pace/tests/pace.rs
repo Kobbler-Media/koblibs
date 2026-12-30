@@ -154,6 +154,19 @@ async fn a_failed_request_does_not_tell_the_key_in_its_address() {
     assert!(!error.contains("hunter2"), "{error}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_out_no_pause_longer_than_its_own_timeout() {
+    let request = reqwest::Client::new()
+        .get("http://127.0.0.1:1/")
+        .timeout(secs(5));
+    let pace = Pace::default();
+    pace.refused("s", Some(secs(60)));
+    let answer = pace
+        .send(request, Some("s"), Rate::UNLIMITED, secs(300))
+        .await;
+    assert!(matches!(answer, Err(SendError::Paused(_))), "{answer:?}");
+}
+
 #[test]
 fn each_runtime_has_its_own() {
     let runtime = || tokio::runtime::Runtime::new().unwrap();
