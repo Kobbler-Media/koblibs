@@ -1,4 +1,4 @@
-From 1e822e451810d345c92a15823935aedbd226350f Mon Sep 17 00:00:00 2001
+From a76e6ecce2f72e769e4c64111a122dad7252a999 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sat, 26 Dec 2026 02:29:22 +1100
 Subject: [PATCH 11/14] A caller can tell that some provider lacks an article
@@ -9,7 +9,7 @@ Subject: [PATCH 11/14] A caller can tell that some provider lacks an article
  1 file changed, 8 insertions(+)
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index cdb4917c..25062a35 100644
+index 7d6015cd..d9b48084 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -629,6 +629,14 @@ impl Client {

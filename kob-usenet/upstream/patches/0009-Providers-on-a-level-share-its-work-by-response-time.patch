@@ -1,22 +1,22 @@
-From 6417a69a50cef9abe62ec8d1342d6cdf85351de7 Mon Sep 17 00:00:00 2001
+From 8c53037852148108ff659aebe573c95722e8d388 Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Fri, 25 Dec 2026 20:36:21 +1100
 Subject: [PATCH 09/14] Providers on a level share its work by response time,
  and a stuck article is asked of a quick peer
 
 ---
- crates/nntp/src/client.rs | 179 ++++++++++++++++++++++-
+ crates/nntp/src/client.rs | 210 ++++++++++++++++++++++++++-
  crates/nntp/src/lib.rs    |   1 +
  crates/nntp/src/pace.rs   | 292 ++++++++++++++++++++++++++++++++++++++
  crates/nntp/src/pool.rs   |  54 +++++++
  crates/nntp/src/stats.rs  |   2 +
  crates/nntp/tests/pace.rs | 211 +++++++++++++++++++++++++++
- 6 files changed, 733 insertions(+), 6 deletions(-)
+ 6 files changed, 764 insertions(+), 6 deletions(-)
  create mode 100644 crates/nntp/src/pace.rs
  create mode 100644 crates/nntp/tests/pace.rs
 
 diff --git a/crates/nntp/src/client.rs b/crates/nntp/src/client.rs
-index 133b1adc..cdb4917c 100644
+index 133b1adc..7d6015cd 100644
 --- a/crates/nntp/src/client.rs
 +++ b/crates/nntp/src/client.rs
 @@ -1,4 +1,5 @@
@@ -317,16 +317,19 @@ index 133b1adc..cdb4917c 100644
          let query = PreferenceQuery {
              workload,
              lane,
-@@ -1602,6 +1746,8 @@ impl Client {
+@@ -1602,6 +1746,11 @@ impl Client {
              avoid: hint.connection,
              is_hedge,
              ramping,
 +            limits: &limits,
-+            shunned: base.shunned,
++            // It is slow with this very article, so another connection to it seldom helps.
++            shunned: base
++                .shunned
++                .or_else(|| hint.provider.filter(|_| self.by_pace)),
          };
          let mut order: Vec<_> = providers.iter().collect();
          order.sort_by_cached_key(|entry| entry.preference(&query));
-@@ -1619,6 +1765,7 @@ impl Client {
+@@ -1619,6 +1768,7 @@ impl Client {
                  force,
                  track_stall,
                  is_hedge,
@@ -334,7 +337,7 @@ index 133b1adc..cdb4917c 100644
              };
              let mut start = 0;
              while start < order.len() {
-@@ -1743,6 +1890,7 @@ impl Client {
+@@ -1743,6 +1893,7 @@ impl Client {
          peers: &[&Entry],
          message_id: &str,
          missed: &[&str],
@@ -342,7 +345,7 @@ index 133b1adc..cdb4917c 100644
          ready: Option<(Option<u32>, Option<u32>)>,
      ) -> bool {
          peers.iter().any(|other| {
-@@ -1756,6 +1904,7 @@ impl Client {
+@@ -1756,6 +1907,7 @@ impl Client {
                  && !other.provider.pool.blocked()
                  && other.breaker.may_attempt(false)
                  && other.stall.may_attempt(false)
@@ -350,7 +353,7 @@ index 133b1adc..cdb4917c 100644
                  && ready.is_none_or(|(size, avoid)| {
                      other
                          .provider
-@@ -1810,12 +1959,13 @@ impl Client {
+@@ -1810,12 +1962,13 @@ impl Client {
          let has_peer = req.track_stall
              && !req.force
              && !entry.breaker.probe_due()
@@ -365,7 +368,7 @@ index 133b1adc..cdb4917c 100644
                  Some((req.size, req.avoid)),
              )
          };
-@@ -1834,19 +1984,35 @@ impl Client {
+@@ -1834,19 +1987,35 @@ impl Client {
                      && !other.provider.pool.exhausted()
                      && !other.provider.pool.blocked()
                      && other.breaker.may_attempt(false)
@@ -401,7 +404,7 @@ index 133b1adc..cdb4917c 100644
          let guarded = entry
              .provider
              .pool
-@@ -1987,6 +2153,7 @@ struct CascadeReq<'a> {
+@@ -1987,6 +2156,7 @@ struct CascadeReq<'a> {
      force: bool,
      track_stall: bool,
      is_hedge: bool,
@@ -409,6 +412,41 @@ index 133b1adc..cdb4917c 100644
  }
  
  #[derive(Default)]
+@@ -2215,6 +2385,34 @@ mod tests {
+         drop(held);
+     }
+ 
++    /// The provider is slow with this article, so another connection to it is no help.
++    #[tokio::test]
++    async fn by_pace_a_hedge_waits_for_a_busy_peer_over_the_provider_it_is_stuck_on() {
++        let corpus = Corpus::generate(1025, 1, 1024);
++        let id = &corpus.articles[0].message_id;
++        let stuck = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        let peer = LoopbackServer::start(corpus.articles.clone())
++            .await
++            .unwrap();
++        stuck.stall_article(id, usize::MAX, Duration::from_secs(60));
++        let busy = Downloads::new(1);
++        let client =
++            Client::new([provider(&stuck, &Downloads::new(4)), provider(&peer, &busy)]).with_pace();
++        let held = busy
++            .acquire(crate::downloads::Request::Blocking, 1)
++            .await
++            .unwrap();
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(200)).await;
++            drop(held);
++        });
++        let body = hedge_from(&client, id, Some(0)).await;
++        assert_eq!(body.data, corpus.data);
++        assert_eq!(stuck.body_commands(), 0);
++    }
++
+     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
+     fn login_provider(
+         server: &LoopbackServer,
 diff --git a/crates/nntp/src/lib.rs b/crates/nntp/src/lib.rs
 index d69fac74..ff64873d 100644
 --- a/crates/nntp/src/lib.rs

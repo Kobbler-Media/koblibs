@@ -1,4 +1,4 @@
-From 1dbf27b962b1561e400b53231b997bb16635fb1f Mon Sep 17 00:00:00 2001
+From f052b4aaaa5cc0a52b7230d382f9a5236ede9e6f Mon Sep 17 00:00:00 2001
 From: kob <kob@invalid>
 Date: Sat, 26 Dec 2026 09:12:41 +1100
 Subject: [PATCH 13/14] The test server lets a login go before it answers QUIT

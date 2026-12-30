@@ -1755,7 +1755,10 @@ impl Client {
             is_hedge,
             ramping,
             limits: &limits,
-            shunned: base.shunned,
+            // It is slow with this very article, so another connection to it seldom helps.
+            shunned: base
+                .shunned
+                .or_else(|| hint.provider.filter(|_| self.by_pace)),
         };
         let mut order: Vec<_> = providers.iter().collect();
         order.sort_by_cached_key(|entry| entry.preference(&query));
@@ -2389,6 +2392,34 @@ mod tests {
         assert_eq!(body.data, corpus.data);
         assert_eq!((a.body_commands(), b.body_commands()), (1, 0));
         drop(held);
+    }
+
+    /// The provider is slow with this article, so another connection to it is no help.
+    #[tokio::test]
+    async fn by_pace_a_hedge_waits_for_a_busy_peer_over_the_provider_it_is_stuck_on() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let stuck = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let peer = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        stuck.stall_article(id, usize::MAX, Duration::from_secs(60));
+        let busy = Downloads::new(1);
+        let client =
+            Client::new([provider(&stuck, &Downloads::new(4)), provider(&peer, &busy)]).with_pace();
+        let held = busy
+            .acquire(crate::vendor::nntp::downloads::Request::Blocking, 1)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(held);
+        });
+        let body = hedge_from(&client, id, Some(0)).await;
+        assert_eq!(body.data, corpus.data);
+        assert_eq!(stuck.body_commands(), 0);
     }
 
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
