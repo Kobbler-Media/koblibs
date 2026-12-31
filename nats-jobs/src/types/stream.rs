@@ -158,6 +158,13 @@ pub struct StreamOption {
     /// Audio languages the release name lists, in its order, as ISO 639-1 codes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_languages: Vec<String>,
+    /// Seeders as a tracker or the site itself gave them for this search. `None` when neither
+    /// was asked: the count a release was indexed with is not passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeders: Option<u32>,
+    /// The `id` of the higher-ranked option that is the same release from another listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<String>,
 }
 
 /// Response from stream search.
