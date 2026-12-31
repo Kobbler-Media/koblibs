@@ -85,28 +85,37 @@ pub fn contains_pattern(text: &str, pattern: &str) -> bool {
 /// separator) and tries every apostrophe/hyphen variant on the wanted side.
 ///
 /// Requires strictly more than half of the shorter title's tokens to match.
-/// When parsed is longer and all wanted tokens appear consecutively, any
-/// un-matched words *before* the match are treated as a distinct-show signal
-/// and reject (e.g. "Paradise" vs "Hells Paradise").
+/// When parsed is longer and holds the whole of wanted, any un-matched words
+/// *before* the match are treated as a distinct-show signal and reject (e.g.
+/// "Paradise" vs "Hells Paradise"). The match starts at wanted's first word past
+/// its article, or "The Rise And Fall Of Kings Cross" would start as "The Cross" does.
 pub fn titles_similar(wanted: &str, parsed: &str) -> bool {
-    let parsed_tokens = tokens_filtered(&canonical(parsed));
-    for w_form in pattern_forms(wanted) {
-        let w_tokens = tokens_filtered(&w_form);
-        if titles_similar_tokens(&w_tokens, &parsed_tokens) {
-            return true;
+    let parsed = canonical(parsed);
+    pattern_forms(wanted).iter().any(|wanted| {
+        let (w, p) = (tokens(wanted, 2), tokens(&parsed, 2));
+        if w.is_empty() || p.is_empty() {
+            // "V" and "9-1-1" have nothing but single characters to go by.
+            titles_similar_tokens(&tokens(wanted, 1), &tokens(&parsed, 1))
+        } else {
+            titles_similar_tokens(&w, &p)
         }
-    }
-    false
+    })
 }
 
-fn tokens_filtered(s: &str) -> Vec<String> {
+fn tokens(s: &str, min_len: usize) -> Vec<&str> {
     s.split_whitespace()
-        .filter(|t| t.len() >= 2)
-        .map(String::from)
+        .filter(|t| t.len() >= min_len)
         .collect()
 }
 
-fn titles_similar_tokens(wanted: &[String], parsed: &[String]) -> bool {
+fn without_article<'a, 's>(title: &'a [&'s str]) -> &'a [&'s str] {
+    match title {
+        ["the" | "a" | "an", rest @ ..] if !rest.is_empty() => rest,
+        _ => title,
+    }
+}
+
+fn titles_similar_tokens(wanted: &[&str], parsed: &[&str]) -> bool {
     if wanted.is_empty() || parsed.is_empty() {
         return true; // can't compare, don't reject
     }
@@ -125,20 +134,12 @@ fn titles_similar_tokens(wanted: &[String], parsed: &[String]) -> bool {
     // Parsed side: unmatched prefix words indicate a different show
     // ("Hells Paradise" ≠ "Paradise"). Wanted side having extra prefix words
     // is fine (release may drop articles — "Flash" matches "The Flash").
-    let parsed_is_longer = parsed.len() > wanted.len();
-    if parsed_is_longer
-        && overlap == shorter.len()
-        && longer.len() > shorter.len()
-        && let Some(first_short) = shorter.first()
-        && let Some(pos) = longer.iter().position(|t| t == first_short)
+    let name = without_article(wanted);
+    if parsed.len() > name.len()
+        && name.iter().all(|t| parsed.contains(t))
+        && let Some(start) = parsed.iter().position(|t| *t == name[0])
     {
-        let prefix_extra = longer[..pos]
-            .iter()
-            .filter(|t| !shorter.contains(t))
-            .count();
-        if prefix_extra > 0 {
-            return false;
-        }
+        return parsed[..start].iter().all(|t| wanted.contains(t));
     }
     true
 }
@@ -307,6 +308,26 @@ mod tests {
     fn titles_similar_rejects_release_side_extra_prefix() {
         // Release has extra leading words → different show.
         assert!(!titles_similar("The Matrix", "Enter The Matrix"));
+    }
+
+    #[test]
+    fn titles_similar_sees_extra_words_past_a_leading_article() {
+        for (wanted, parsed) in [
+            ("The Cross", "The Rise And Fall Of Kings Cross"),
+            ("The Bear", "The Little Bear"),
+            ("The Crystal Lake", "Blue Crystal Lake"),
+        ] {
+            assert!(!titles_similar(wanted, parsed), "{wanted} / {parsed}");
+        }
+        assert!(titles_similar("The Bear", "The Bear 2022"));
+        assert!(titles_similar("The Crystal Lake", "Crystal Lake"));
+    }
+
+    #[test]
+    fn titles_similar_compares_titles_of_single_characters() {
+        assert!(titles_similar("V", "V"));
+        assert!(titles_similar("9-1-1", "9 1 1"));
+        assert!(!titles_similar("X", "Frisco King"));
     }
 
     #[test]
