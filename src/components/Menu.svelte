@@ -44,17 +44,28 @@
 			el.style.left = `${left}px`;
 			el.style.top = `${anchor.top + offset.y}px`;
 		};
+		// Only once it is in the top layer: one that sticks out sideways before that makes a phone
+		// report a taller window.
+		const flip = () => {
+			const anchor = el?.parentElement?.getBoundingClientRect();
+			if (!el || !anchor) return;
+			const height = el.offsetHeight;
+			const bottom = innerHeight - 8;
+			if (anchor.top + offset.y + height <= bottom) return;
+			const above = -height - 8;
+			offset.y = anchor.top + above > 8 ? above : Math.max(8, bottom - height) - anchor.top;
+			place();
+		};
 		queueMicrotask(async () => {
 			const anchor = el?.parentElement?.getBoundingClientRect();
 			if (!el || !anchor) return;
 			const r = el.getBoundingClientRect();
 			offset = { x: r.left - anchor.left, y: r.top - anchor.top };
-			// No room below: open upwards from the anchor instead.
-			if (r.bottom > innerHeight - 8 && anchor.top - r.height - 8 > 8) offset.y = -r.height - 8;
 			lifted = true;
 			await tick();
 			el?.showPopover();
 			place();
+			flip();
 			items()[0]?.focus({ preventScroll: true });
 		});
 		const onDown = (e: PointerEvent) => {
@@ -109,6 +120,8 @@
 		position: absolute;
 		z-index: var(--z-menu);
 		max-width: calc(100vw - 24px);
+		max-height: calc(100dvh - 16px);
+		overflow-y: auto;
 		padding: 6px;
 		border-radius: var(--r3);
 		background: var(--elev1);
