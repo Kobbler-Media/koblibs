@@ -393,6 +393,23 @@ impl Swarm {
         })
     }
 
+    /// Starts an engine on another network that shares the limits of `other`: its download and
+    /// upload rates, and its memory for unfinished pieces. Peers cannot tell the two are one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::start`].
+    pub async fn start_beside(cfg: SwarmConfig, other: &Self) -> Result<Self, SwarmError> {
+        let swarm = Self::start(cfg).await?;
+        Ok(Self {
+            limiter: other.limiter.clone(),
+            upload_limiter: Arc::clone(&other.upload_limiter),
+            upload_slots: Arc::clone(&other.upload_slots),
+            piece_budget: Arc::clone(&other.piece_budget),
+            ..swarm
+        })
+    }
+
     /// Adds a torrent and starts connecting to `peers` (and its trackers, if enabled). No file
     /// is downloaded until it is selected or read.
     ///
@@ -2359,6 +2376,22 @@ mod tests {
         })
         .await;
         swarm.shutdown();
+    }
+
+    #[tokio::test]
+    async fn engines_beside_each_other_share_their_limits_but_not_who_they_are() {
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let one = Swarm::start(config(dirs.0.path())).await.unwrap();
+        let two = Swarm::start_beside(config(dirs.1.path()), &one)
+            .await
+            .unwrap();
+        one.set_download_limit(NonZeroU32::new(1_000));
+        one.set_upload_limit(NonZeroU32::new(2_000));
+        assert_eq!(two.limiter.as_ref().unwrap().rate(), Some(1_000.0));
+        assert_eq!(two.upload_limiter.rate(), Some(2_000.0));
+        assert!(Arc::ptr_eq(&one.piece_budget, &two.piece_budget));
+        assert_ne!(one.peer_id, two.peer_id);
+        assert_ne!(one.key, two.key);
     }
 
     const PIECES: [&[u8]; 3] = [b"zeroth..", b"first...", b"sec"];

@@ -35,6 +35,7 @@ workspace depends on this one.
 | 10 | Encrypted peer connections (MSE, both ways) and outgoing uTP (`SwarmConfig::enable_utp`), tried when a peer hangs up on plain TCP | Upstream speaks only plain TCP, so peers that insist on either were lost |
 | 11 | An accepted tunnel connection is known to the stack throughout, and a dropped one always sends its reset | Data arriving while a connection was being accepted reset it, and dialling right after a hang-up left that peer with an open connection |
 | 12 | `Metainfo::from_bytes_allowing_private`: private torrents stay off the DHT and peer exchange, tell one tracker at a time, and `Torrent::tracker_error` says why it turned us away | A site may take any client; kobload lets each site's settings say so |
+| 13 | `Swarm::start_beside`: a second engine on another network, with the first one's limits | Torrents that skip the VPN need a network of their own, and the user's speed limits are for both together |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 
