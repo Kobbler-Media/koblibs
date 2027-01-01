@@ -1259,6 +1259,63 @@ mod tests {
         responder.abort();
     }
 
+    /// A torrent of one piece that nobody has.
+    fn meta(name: &str, flags: &str) -> crate::Metainfo {
+        let mut bytes =
+            format!("d4:infod6:lengthi1e4:name1:{name}12:piece lengthi16384e6:pieces20:")
+                .into_bytes();
+        bytes.extend([7; 20]);
+        bytes.extend(flags.bytes());
+        bytes.extend(b"ee");
+        crate::Metainfo::from_bytes_allowing_private(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_private_torrent_is_never_looked_up() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dht = local_node(vec![socket.local_addr().unwrap().to_string()]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::SwarmConfig::new(dir.path().to_path_buf());
+        cfg.enable_trackers = false;
+        let mut swarm = crate::Swarm::start(cfg).await.unwrap();
+        let node = DhtNode::new(CancellationToken::new(), None, None);
+        *node.running.lock().await = Some((dht, CancellationToken::new(), 0));
+        swarm.dht = Some(Arc::new(node));
+
+        let private = meta("a", "7:privatei1e");
+        let public = meta("b", "");
+        let (secret, known) = (private.info_hash, public.info_hash);
+        let _private = swarm.add(private, Vec::new()).unwrap();
+        let _public = swarm.add(public, Vec::new()).unwrap();
+
+        let mut buf = [0; 1500];
+        let mut asked = HashSet::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let request = crate::bencode::decode(&buf[..len]).unwrap();
+                if let Some(hash) = request.get(b"a").and_then(|a| a.get(b"info_hash")) {
+                    asked.insert(hash.as_bytes().unwrap().to_vec());
+                }
+                let transaction = request.get(b"t").unwrap().as_bytes().unwrap();
+                let mut reply =
+                    b"d1:rd2:id20:ABCDEFGHIJKLMNOPQRST5:nodes26:ABCDEFGHIJKLMNOPQRST".to_vec();
+                reply.extend([127, 0, 0, 1]);
+                reply.extend(socket.local_addr().unwrap().port().to_be_bytes());
+                reply.extend(format!("e1:t{}:", transaction.len()).bytes());
+                reply.extend(transaction);
+                reply.extend(b"1:y1:re");
+                let _ = socket.send_to(&reply, from).await;
+            }
+        })
+        .await;
+        assert!(
+            asked.contains(known.as_slice()),
+            "the control was looked up"
+        );
+        assert!(!asked.contains(secret.as_slice()));
+        swarm.shutdown();
+    }
+
     #[tokio::test]
     async fn an_empty_node_or_a_damaged_file_is_not_used() {
         let dir = tempfile::tempdir().unwrap();

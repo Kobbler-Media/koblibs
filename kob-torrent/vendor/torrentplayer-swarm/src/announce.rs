@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Keeps a torrent's trackers told what it is doing, from `started` through `completed` to
-//! `stopped`, and passes on the peers they name.
+//! `stopped`, and passes on the peers they name. Those of a private torrent are told one at a
+//! time (BEP 12), as they usually share one account, which would count our traffic once for each.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -93,6 +94,7 @@ pub struct Announced {
 pub(crate) struct Announcer {
     pub(crate) shared: Weak<Shared>,
     pub(crate) urls: Vec<Url>,
+    pub(crate) private: bool,
     pub(crate) http: reqwest::Client,
     pub(crate) cfg: Arc<SwarmConfig>,
     /// Holds every announce task of the engine, so shutting down can wait for goodbyes.
@@ -131,14 +133,19 @@ impl Announcer {
         let (tx, peers) = mpsc::channel(256);
         let leave = CancellationToken::new();
         let mut tasks = JoinSet::new();
-        for url in &self.urls {
-            if allowed && (udp_allowed || url.scheme() != "udp") {
-                tasks.spawn(self.tasks.track_future(self.clone().run(
-                    url.clone(),
-                    leave.clone(),
-                    tx.clone(),
-                )));
-            }
+        let urls: Vec<Url> = self
+            .urls
+            .iter()
+            .filter(|url| allowed && (udp_allowed || url.scheme() != "udp"))
+            .cloned()
+            .collect();
+        let together = if self.private { urls.len().max(1) } else { 1 };
+        for urls in urls.chunks(together) {
+            tasks.spawn(self.tasks.track_future(self.clone().run(
+                urls.to_vec(),
+                leave.clone(),
+                tx.clone(),
+            )));
         }
         Announces {
             peers,
@@ -147,8 +154,10 @@ impl Announcer {
         }
     }
 
-    async fn run(self, url: Url, leave: CancellationToken, tx: mpsc::Sender<SocketAddr>) {
-        // What the tracker was told last.
+    /// Announces to the first of `urls` that answers, moving on when it stops answering.
+    async fn run(self, urls: Vec<Url>, leave: CancellationToken, tx: mpsc::Sender<SocketAddr>) {
+        let mut at = 0;
+        // What the tracker at `at` was told last.
         let mut told: Option<AnnounceRequest> = None;
         let mut retry = RETRY_FIRST;
         while let Some(shared) = self.shared.upgrade() {
@@ -162,12 +171,13 @@ impl Announcer {
             };
             let answer = tokio::select! {
                 () = leave.cancelled() => break,
-                answer = announce(&self.cfg, &self.http, &url, &request) => answer,
+                answer = announce(&self.cfg, &self.http, &urls[at], &request) => answer,
             };
             let wait = match answer {
                 Ok(answer) => {
                     told = Some(request);
                     retry = RETRY_FIRST;
+                    self.note(None);
                     for peer in answer.peers {
                         // Closed: leaving, which the wait below notices.
                         let _ = tx.send(peer).await;
@@ -175,7 +185,15 @@ impl Announcer {
                     answer.interval
                 }
                 Err(error) => {
-                    tracing::debug!(%error, tracker = url.host_str(), "announce failed");
+                    tracing::debug!(%error, tracker = urls[at].host_str(), "announce failed");
+                    self.note(Some(error));
+                    if urls.len() > 1 {
+                        told = None;
+                        at = (at + 1) % urls.len();
+                        if at > 0 {
+                            continue;
+                        }
+                    }
                     let wait = retry;
                     retry = (retry * 2).min(RETRY_LAST);
                     wait
@@ -192,8 +210,18 @@ impl Announcer {
                 event: TrackerEvent::Stopped,
                 ..self.shared.upgrade().map_or(told, |s| s.announce_request())
             };
-            let goodbye = announce(&self.cfg, &self.http, &url, &request);
+            let goodbye = announce(&self.cfg, &self.http, &urls[at], &request);
             let _ = tokio::time::timeout(GOODBYE_TIMEOUT, goodbye).await;
+        }
+    }
+
+    /// Keeps why a private torrent's tracker turned us away, for [`crate::Torrent::tracker_error`].
+    fn note(&self, error: Option<String>) {
+        if let Some(shared) = self.shared.upgrade().filter(|s| s.meta.private) {
+            *shared
+                .tracker_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = error;
         }
     }
 

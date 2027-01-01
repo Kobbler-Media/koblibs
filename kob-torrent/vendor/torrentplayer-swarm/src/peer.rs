@@ -275,7 +275,9 @@ async fn serve(
         let mut peers = shared.peers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut hello = vec![Outgoing::Bitfield(shared.bitfield())];
         if extensions {
-            hello.push(Outgoing::ExtendedHandshake);
+            hello.push(Outgoing::ExtendedHandshake {
+                private: shared.meta.private,
+            });
         }
         hello.push(Outgoing::Interested);
         hello.push(if shared.upload_enabled.load(Ordering::Relaxed) {
@@ -445,7 +447,7 @@ fn handle(
             receive_block(shared, key, piece, begin, data);
             // `receive_block` refilled the queue.
         }
-        Message::Extended { id, payload } if id == UT_PEX_ID => {
+        Message::Extended { id, payload } if id == UT_PEX_ID && !shared.meta.private => {
             if conn
                 .last_pex
                 .is_none_or(|t| now.saturating_duration_since(t) >= PEX_INTERVAL)

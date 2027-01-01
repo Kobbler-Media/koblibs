@@ -24,7 +24,7 @@ workspace depends on this one.
 
 | # | Change | Why upstream alone is not enough |
 |---|---|---|
-| 1 | `Metainfo::from_bytes` refuses a private torrent | Upstream ignores the flag and would announce itself, and look for peers on the DHT |
+| 1 | `Metainfo::from_bytes` refuses a private torrent | Upstream ignores the flag and would announce itself, and look for peers on the DHT; patch 12 is the way in |
 | 2 | Pieces are written in place into the torrent's real files, and `Torrent::file_path` says where | Upstream keeps an append-only piece cache; a finished download would need a second copy to import |
 | 3 | Our own tracker announcer (`started`, `completed`, `stopped`, true `left`) and client identity | librqbit's never sends `completed` or `stopped` over HTTP and counts a finished torrent as missing after a restart; we must not pass as TorrentPlayer |
 | 4 | `Magnet` and `Swarm::fetch_metadata` (BEP 9) on the engine's own network path | Upstream resolves magnets with a full librqbit session beside the engine |
@@ -34,6 +34,7 @@ workspace depends on this one.
 | 9 | Whom to dial next comes from the network that wasted the fewest attempts | Swarms are flooded with hundreds of addresses that accept and hang up; playback waited while they were tried in order |
 | 10 | Encrypted peer connections (MSE, both ways) and outgoing uTP (`SwarmConfig::enable_utp`), tried when a peer hangs up on plain TCP | Upstream speaks only plain TCP, so peers that insist on either were lost |
 | 11 | An accepted tunnel connection is known to the stack throughout, and a dropped one always sends its reset | Data arriving while a connection was being accepted reset it, and dialling right after a hang-up left that peer with an open connection |
+| 12 | `Metainfo::from_bytes_allowing_private`: private torrents stay off the DHT and peer exchange, tell one tracker at a time, and `Torrent::tracker_error` says why it turned us away | A site may take any client; kobload lets each site's settings say so |
 
 Work on them in a clone of upstream (branch `kob-next` at the pin), then `git format-patch`.
 

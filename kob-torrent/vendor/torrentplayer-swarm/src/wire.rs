@@ -20,6 +20,8 @@ const EXTENSION_BIT: u8 = 0x10;
 pub(crate) const UT_PEX_ID: u8 = 1;
 /// TorrentPlayer's extended handshake: it accepts `ut_pex` (and sends no extended messages itself).
 const EXTENDED_HANDSHAKE: &[u8] = b"d1:md6:ut_pexi1ee1:v17:kob-torrent 0.1.0e";
+/// The same for a private torrent, whose peers may not come from other peers.
+const PRIVATE_EXTENDED_HANDSHAKE: &[u8] = b"d1:mde1:v17:kob-torrent 0.1.0e";
 
 /// Largest frame accepted besides a bitfield: a 16 KiB block plus headers, with headroom for
 /// peers that send larger extension messages.
@@ -214,7 +216,9 @@ pub(crate) enum Outgoing {
     Choke,
     Unchoke,
     /// TorrentPlayer's extended handshake (BEP 10), sent only to peers that support extensions.
-    ExtendedHandshake,
+    ExtendedHandshake {
+        private: bool,
+    },
     Interested,
     Bitfield(Bytes),
     Have(u32),
@@ -249,11 +253,16 @@ impl Outgoing {
             }
         };
         match self {
-            Self::ExtendedHandshake => {
-                let len = u32::try_from(EXTENDED_HANDSHAKE.len() + 2).unwrap_or(0);
+            Self::ExtendedHandshake { private } => {
+                let handshake = if *private {
+                    PRIVATE_EXTENDED_HANDSHAKE
+                } else {
+                    EXTENDED_HANDSHAKE
+                };
+                let len = u32::try_from(handshake.len() + 2).unwrap_or(0);
                 out.extend_from_slice(&len.to_be_bytes());
                 out.extend_from_slice(&[20, 0]);
-                out.extend_from_slice(EXTENDED_HANDSHAKE);
+                out.extend_from_slice(handshake);
             }
             Self::KeepAlive => put(None, &[]),
             Self::Choke => put(Some(0), &[]),
@@ -372,7 +381,7 @@ mod tests {
     #[test]
     fn extended_messages() {
         let mut out = Vec::new();
-        Outgoing::ExtendedHandshake.encode(&mut out);
+        Outgoing::ExtendedHandshake { private: false }.encode(&mut out);
         let (frame, used) = split_frame(&out, MAX_FRAME).unwrap().unwrap();
         assert_eq!(used, out.len());
         let Ok(Message::Extended { id: 0, payload }) = parse(frame) else {

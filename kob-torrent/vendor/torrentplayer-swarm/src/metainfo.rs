@@ -62,6 +62,8 @@ pub struct Metainfo {
     /// Whether the torrent has a file list (and so a top-level folder named [`Metainfo::name`])
     /// rather than a single file.
     pub multi_file: bool,
+    /// Whether the torrent is private (BEP 27): its peers may come from its tracker only.
+    pub private: bool,
     piece_hashes: Vec<[u8; 20]>,
 }
 
@@ -73,8 +75,21 @@ impl Metainfo {
     ///
     /// # Errors
     ///
-    /// Returns an error if the data is not a valid v1 torrent.
+    /// Returns an error if the data is not a valid v1 torrent, or is private.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MetainfoError> {
+        let meta = Self::from_bytes_allowing_private(bytes)?;
+        if meta.private {
+            return Err(MetainfoError::Private);
+        }
+        Ok(meta)
+    }
+
+    /// [`Self::from_bytes`] for a torrent whose tracker is known to take this client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data is not a valid v1 torrent.
+    pub fn from_bytes_allowing_private(bytes: &[u8]) -> Result<Self, MetainfoError> {
         let meta =
             torrent_from_bytes(bytes).map_err(|e| MetainfoError::Malformed(format!("{e:#}")))?;
         check_info(&meta.info.data)?;
@@ -95,9 +110,6 @@ impl Metainfo {
             .data
             .validate()
             .map_err(|e| MetainfoError::Invalid(format!("{e:#}")))?;
-        if info.info().private {
-            return Err(MetainfoError::Private);
-        }
         let lengths = info.lengths();
         let piece_len = lengths.default_piece_length();
         let total_len = lengths.total_length();
@@ -150,6 +162,7 @@ impl Metainfo {
             trackers,
             web_seeds: web_seeds(bytes),
             multi_file,
+            private: info.info().private,
             piece_hashes,
         })
     }

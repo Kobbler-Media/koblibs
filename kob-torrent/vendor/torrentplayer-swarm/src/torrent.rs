@@ -454,6 +454,7 @@ impl Swarm {
             next_interest: AtomicU64::new(PLAYHEAD + 1),
             downloaded: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
+            tracker_error: Mutex::new(None),
             web_seeds: AtomicUsize::new(0),
             downloaded_web: AtomicU64::new(0),
             cancel: self.cancel.child_token(),
@@ -470,7 +471,7 @@ impl Swarm {
         // Before any peer connects, so pieces kept from an earlier session are not requested.
         self.rechecker.start(&shared);
         shared.add_candidates(peers);
-        if let Some(node) = &self.dht {
+        if let Some(node) = self.dht.as_ref().filter(|_| !meta.private) {
             tokio::spawn(crate::dht::discover(
                 Arc::clone(node),
                 Arc::downgrade(&shared),
@@ -495,6 +496,7 @@ impl Swarm {
         let announcer = self.cfg.enable_trackers.then(|| Announcer {
             shared: Arc::downgrade(&shared),
             urls: allowed_trackers(&meta.trackers, self.cfg.allow_local_trackers),
+            private: meta.private,
             http: self.http.clone(),
             cfg: Arc::clone(&self.cfg),
             tasks: self.announce_tasks.clone(),
@@ -877,6 +879,17 @@ impl Torrent {
         }
     }
 
+    /// Why no tracker of a private torrent lets us in, in the last one's words. `None` once one
+    /// answers, and always for a public torrent, which has other ways to find peers.
+    #[must_use]
+    pub fn tracker_error(&self) -> Option<String> {
+        self.shared
+            .tracker_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Disconnects all peers and stops the torrent. The piece cache stays on disk.
     pub fn stop(&self) {
         self.shared.cancel.cancel();
@@ -1215,6 +1228,8 @@ pub(crate) struct Shared {
     /// The upload rate behind [`SwarmStats::upload_bps`].
     upload_smoothed: Mutex<Smoothed>,
     candidates: Mutex<Candidates>,
+    /// See [`Torrent::tracker_error`].
+    pub(crate) tracker_error: Mutex<Option<String>>,
     next_peer: AtomicU64,
     next_interest: AtomicU64,
     pub(crate) downloaded: AtomicU64,
